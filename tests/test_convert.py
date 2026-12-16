@@ -11,6 +11,7 @@ from unittest import mock
 
 from omni import bridge
 from omni.cli import _is_deb_input
+from omni.cli import _upgrade_converted_installs
 from omni.convert import (
     _choose_debian_entry,
     _map_dependency_field,
@@ -19,6 +20,7 @@ from omni.convert import (
     _sanitize_version,
     _translate_maintainer_scripts,
     convert_deb_to_arch_package,
+    is_newer_debian_version,
 )
 from omni.mappings import load_mappings
 
@@ -104,6 +106,13 @@ class TestConvertDebToArch(unittest.TestCase):
         self.assertEqual(alts[0], ("libc6", ">=", "2.31"))
         deps, _unmapped = _map_dependency_field("libc6 (>= 2.31)", load_mappings())
         self.assertEqual(deps, ["glibc>=2.31"])
+        # Debian soname packages map to the unversioned Arch library.
+        deps, _unmapped = _map_dependency_field("libgit2-1.9 (>= 1.9.0)", load_mappings())
+        self.assertEqual(deps, ["libgit2>=1.9.0"])
+        # Upstream version comparison for converted-package upgrades.
+        self.assertTrue(is_newer_debian_version("2.0", "1.0-1"))
+        self.assertFalse(is_newer_debian_version("1.0", "1.0-1"))
+        self.assertTrue(is_newer_debian_version("0.25.0-3", "0.25.0.2+b2-1"))
 
     def test_maintainer_script_translation(self):
         with tempfile.TemporaryDirectory() as td:
@@ -304,6 +313,46 @@ class TestConvertedRemoval(unittest.TestCase):
                 # must never fall through to manual file deletion
                 self.assertFalse(any("rm" in part for cmd in calls for part in cmd))
                 self.assertEqual(bridge.list_installs(), [])
+
+    def test_converted_record_replaces_on_reconvert(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                bridge.record_converted_install(
+                    "hello-omni-test", "1.0-1", "https://example.com/hello_1.0.deb", "/tmp/hello-1-1.pkg.tar.zst", [], debian_name="hello-omni-test"
+                )
+                bridge.record_converted_install(
+                    "hello-omni-test", "2.0-1", "https://example.com/hello_2.0.deb", "/tmp/hello-2-1.pkg.tar.zst", [], debian_name="hello-omni-test"
+                )
+                installs = bridge.list_installs()
+                self.assertEqual(len(installs), 1)
+                self.assertEqual(installs[0]["pkgver"], "2.0-1")
+
+    def test_upgrade_converted_when_upstream_newer(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                bridge.record_converted_install(
+                    "hello-omni-test", "1.0-1", "https://example.com/hello_1.0.deb", "/tmp/hello-1-1.pkg.tar.zst", [], debian_name="hello-omni-test"
+                )
+                seen = {}
+
+                def fake_convert(path, **kwargs):
+                    seen["path"] = path
+                    seen.update(kwargs)
+                    return 0
+
+                with (
+                    mock.patch(
+                        "omni.convert.find_debian_package",
+                        return_value=("https://example.com/hello_2.0.deb", "2.0", "hello-omni-test"),
+                    ),
+                    mock.patch("omni.convert._download_deb", return_value="/tmp/hello_2.0.deb"),
+                    mock.patch("omni.cli._convert_and_maybe_install", side_effect=fake_convert),
+                ):
+                    upgraded = _upgrade_converted_installs()
+                self.assertEqual(upgraded, ["hello-omni-test"])
+                self.assertEqual(seen["record_source"], "https://example.com/hello_2.0.deb")
+                self.assertEqual(seen["debian_name"], "hello-omni-test")
+                self.assertTrue(seen["yes"])
 
 
 if __name__ == "__main__":

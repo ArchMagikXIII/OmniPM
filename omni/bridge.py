@@ -341,16 +341,20 @@ def _collect_installed_files(result: BuildResult) -> list[str]:
 
 def _record_entry(entry: dict[str, Any]) -> None:
     data = _load_manifest()
-    installs = [
-        e
-        for e in data.get("installs", [])
-        if not (
-            e.get("type") == entry.get("type")
-            and e.get("project") == entry.get("project")
-            and e.get("source_url") == entry.get("source_url")
-            and e.get("pacman_name") == entry.get("pacman_name")
+
+    def _same(a: dict[str, Any]) -> bool:
+        if a.get("type") == "converted" and entry.get("type") == "converted":
+            # A converted package may be re-converted from a newer upstream
+            # source; it still represents the same installed pacman package.
+            return bool(entry.get("pacman_name")) and a.get("pacman_name") == entry.get("pacman_name")
+        return (
+            a.get("type") == entry.get("type")
+            and a.get("project") == entry.get("project")
+            and a.get("source_url") == entry.get("source_url")
+            and a.get("pacman_name") == entry.get("pacman_name")
         )
-    ]
+
+    installs = [e for e in data.get("installs", []) if not _same(e)]
     installs.append(entry)
     data["installs"] = installs[-100:]
     _save_manifest(data)
@@ -377,6 +381,8 @@ def record_converted_install(
     source: str,
     package_file: Optional[str],
     installed_files: Optional[List[str]] = None,
+    debian_name: Optional[str] = None,
+    debian_url: Optional[str] = None,
 ) -> None:
     entry = {
         "type": "converted",
@@ -384,6 +390,8 @@ def record_converted_install(
         "pacman_name": pkgname,
         "pkgver": pkgver,
         "source_url": source,
+        "debian_name": debian_name,
+        "debian_url": debian_url,
         "package_file": package_file,
         "build_dir": os.path.dirname(package_file) if package_file else None,
         "install_prefix": "/",

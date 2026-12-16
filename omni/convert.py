@@ -66,6 +66,16 @@ DEB_TO_ARCH_DEP = {
     "libcurl4": "curl",
     "libcurl4-openssl-dev": "curl",
     "libcurl3-gnutls": "curl",
+    "libgit2-1.9": "libgit2",
+    "libgit2-1.8": "libgit2",
+    "libgit2-1.7": "libgit2",
+    "libgit2-1.6": "libgit2",
+    "libgit2-1.5": "libgit2",
+    "libgit2-1.4": "libgit2",
+    "libgit2-1.3": "libgit2",
+    "libgit2-1.1": "libgit2",
+    "libgit2-1.0": "libgit2",
+    "libgit2-dev": "libgit2",
     "libpng16-16": "libpng",
     "libpng-dev": "libpng",
     "libjpeg62-turbo": "libjpeg-turbo",
@@ -228,6 +238,34 @@ def _map_one_arch_name(deb_name: str, mappings: Optional[Dict[str, object]] = No
                 return candidates
         except Exception:
             pass
+
+    # Debian soname packages (e.g. libgit2-1.9, libfoo1.4) usually correspond
+    # to the unversioned Arch library package (libgit2, libfoo).
+    stripped_bases: List[str] = []
+    m = re.match(r"^(.+?)-\d+(?:\.\d+)*$", name)
+    if m:
+        stripped_bases.append(m.group(1))
+    m = re.match(r"^(.+?)\d+(?:\.\d+)*$", name)
+    if m:
+        stripped_bases.append(m.group(1))
+    for base in dict.fromkeys(stripped_bases):
+        if base == name:
+            continue
+        if base in DEB_TO_ARCH_DEP:
+            return [DEB_TO_ARCH_DEP[base]]
+        if mappings:
+            try:
+                from .mappings import translate_with_mappings
+
+                _canon, candidates, _desc = translate_with_mappings(
+                    mappings, base, "debian", "arch", profile="runtime"
+                )
+                if candidates:
+                    return candidates
+            except Exception:
+                pass
+        if _host_arch_exists(base):
+            return [base]
     return [name]
 
 
@@ -585,8 +623,10 @@ def _debian_index_map(suite: str, arch: str) -> Dict[str, List[Dict[str, str]]]:
     return by_name
 
 
-def find_debian_package_url(binary_name: str, host_arch: str = "x86_64") -> Optional[str]:
-    """Find the current Debian pool URL for a binary package name (exact match)."""
+def find_debian_package(
+    binary_name: str, host_arch: str = "x86_64"
+) -> Optional[Tuple[str, str, str]]:
+    """Find (url, version, binary_name) for a Debian binary package (exact match)."""
     deb_arch = {
         "x86_64": "amd64",
         "aarch64": "arm64",
@@ -603,8 +643,28 @@ def find_debian_package_url(binary_name: str, host_arch: str = "x86_64") -> Opti
             chosen = _choose_debian_entry(entries, binary_name, deb_arch)
             if chosen:
                 filename = (chosen.get("Filename") or "").strip().lstrip("/")
-                return f"https://deb.debian.org/debian/{filename}"
+                url = f"https://deb.debian.org/debian/{filename}"
+                version = (chosen.get("Version") or "").strip()
+                return url, version, binary_name.strip().lower()
     return None
+
+
+def find_debian_package_url(binary_name: str, host_arch: str = "x86_64") -> Optional[str]:
+    """Find the current Debian pool URL for a binary package name (exact match)."""
+    found = find_debian_package(binary_name, host_arch=host_arch)
+    return found[0] if found else None
+
+
+def is_newer_debian_version(new_version: str, recorded_pkgver: str) -> bool:
+    """True if an upstream Debian version is newer than a converted pkgver.
+
+    Recorded pkgvers look like ``2.01.5+nmu1-1`` (upstream + Arch rel); the
+    upstream part is compared with a tolerant numeric/string key.
+    """
+    old = (recorded_pkgver or "").strip()
+    if "-" in old:
+        old = old.rsplit("-", 1)[0]
+    return _deb_version_key(new_version) > _deb_version_key(old)
 
 
 def fetch_debian_package_by_name(

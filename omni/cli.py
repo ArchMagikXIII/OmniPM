@@ -981,6 +981,57 @@ def _update_steps(info) -> List[tuple[str, List[str]]]:
     return steps
 
 
+def _upgrade_converted_installs() -> List[str]:
+    """Re-fetch/re-convert converted packages whose Debian upstream advanced.
+
+    Returns pacman names that were upgraded. Best-effort: entries without a
+    known Debian binary name are skipped.
+    """
+    try:
+        from .bridge import list_installs
+        from .convert import _download_deb, find_debian_package, is_newer_debian_version
+    except Exception:
+        return []
+
+    upgraded: List[str] = []
+    for entry in list_installs():
+        if entry.get("type") != "converted":
+            continue
+        pacman_name = str(entry.get("pacman_name") or entry.get("project") or "")
+        deb_name = str(entry.get("debian_name") or pacman_name or "")
+        if not pacman_name or not deb_name:
+            continue
+        try:
+            found = find_debian_package(deb_name)
+        except Exception:
+            continue
+        if not found:
+            continue
+        url, version, used_name = found
+        if not is_newer_debian_version(version, str(entry.get("pkgver") or "")):
+            continue
+        print(f"\n[converted:{pacman_name}] upstream Debian {used_name} {version} is newer; upgrading...")
+        dl_dir = os.path.expanduser("~/.cache/omnipkg/deb-downloads")
+        os.makedirs(dl_dir, exist_ok=True)
+        try:
+            deb_path = _download_deb(url, dl_dir)
+            rc = _convert_and_maybe_install(
+                deb_path,
+                out_dir=dl_dir,
+                install=True,
+                yes=True,  # user already confirmed `omni update`
+                record_source=url,
+                debian_name=used_name,
+                debian_url=url,
+            )
+        except Exception as e:
+            print(f"[converted:{pacman_name}] upgrade failed: {e}")
+            continue
+        if rc == 0:
+            upgraded.append(pacman_name)
+    return upgraded
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     info = detect_system()
     steps = _update_steps(info)
@@ -1006,6 +1057,15 @@ def cmd_update(args: argparse.Namespace) -> int:
         p = subprocess.run(cmd)
         if p.returncode != 0:
             failed.append(name)
+
+    upgraded: List[str] = []
+    try:
+        upgraded = _upgrade_converted_installs()
+    except Exception as e:
+        print(f"\n[converted] upgrade check failed: {e}")
+    if upgraded:
+        print(f"\nUpgraded converted packages: {', '.join(upgraded)}")
+
     if failed:
         print(f"\nDone (some updates failed: {', '.join(failed)})")
         return 1
@@ -1119,6 +1179,9 @@ def _convert_and_maybe_install(
     yes: bool,
     dry_run: bool = False,
     json_out: bool = False,
+    record_source: Optional[str] = None,
+    debian_name: Optional[str] = None,
+    debian_url: Optional[str] = None,
 ) -> int:
     from .convert import convert_deb_to_arch_package
 
@@ -1182,9 +1245,11 @@ def _convert_and_maybe_install(
         record_converted_install(
             out.pkgname or "",
             out.pkgver,
-            src,
+            record_source or src,
             out.target_package,
             _pacman_file_list(out.pkgname or ""),
+            debian_name=debian_name,
+            debian_url=debian_url,
         )
         print("Recorded converted install for `omni remove`.")
     except Exception:
@@ -1241,6 +1306,9 @@ def _fetch_and_convert_deb(
         yes=yes,
         dry_run=dry_run,
         json_out=json_out,
+        record_source=deb_url,
+        debian_name=used_name,
+        debian_url=deb_url,
     )
 
 

@@ -172,7 +172,7 @@ Notes:
 ### Update, setup, remove, and convert
 
 ```bash
-omni update                    # update host packages (like a lightweight topgrade)
+omni update                    # update host packages + converted packages with newer upstream versions
 omni setup                     # install common build tools for source builds
 omni remove                    # list tracked installs (source builds + converted packages)
 omni remove -U recent          # remove the last tracked install
@@ -244,7 +244,7 @@ tests/                # Unit tests
 - Package name translation is not always 1:1 (binary vs source packages, split packages, different naming conventions).
 - Repology provides cross-distro index data, but not every package/repo is perfectly represented.
 - Installing packages still depends on the native package manager and your system's configured repos.
-- `omni convert` handles Debian → Arch conversion (metadata, mapped dependencies/provides, usrmerge, gzipped `.MTREE`, simple maintainer scripts) and is proven end-to-end for a data package (`fortunes-debian-hints`: converted, registered with pacman, verified with `pacman -Qkk`, removable) and a tiny gcc-compiled binary. Complex maintainer scripts (debconf/ucf/systemd helpers, `$1`-conditional logic) are skipped with a warning and need a manual port; larger binaries may still fail if their libraries/paths are incompatible.
+- `omni convert` handles Debian → Arch conversion (metadata, mapped dependencies/provides including soname libraries e.g. `libgit2-1.9` → `libgit2`, usrmerge, gzipped `.MTREE`, simple maintainer scripts) and is proven end-to-end for a data package (`fortunes-debian-hints`), a tiny gcc-compiled binary, and Debian’s `bat` binary (`batcat` runs, `pacman -Qkk` clean). Complex maintainer scripts (debconf/ucf/systemd helpers, `$1`-conditional logic) are skipped with a warning and need a manual port; larger binaries may still fail if their libraries/paths are incompatible.
 - Source builds are best-effort and depend on the upstream build system and dependencies being discoverable.
 
 ## License
