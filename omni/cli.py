@@ -866,6 +866,47 @@ def cmd_update(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_setup(args: argparse.Namespace) -> int:
+    info = detect_system()
+    mgr = info.primary_manager or ("pacman" if info.distro_family=="arch" else "dnf" if info.distro_family=="fedora" else "apt" if info.distro_family=="debian" else "xbps-install" if info.distro_family=="void" else None)
+    if not mgr:
+        print("No supported package manager detected.")
+        return 1
+    common = ["git", "cmake", "meson", "ninja", "make", "gcc", "cargo", "go", "python3-pip"]
+    # map package names per family
+    pkgs = {
+        "debian": ["git","cmake","meson","ninja-build","make","gcc","g++","cargo","golang-go","python3-pip"],
+        "arch":   ["git","cmake","meson","ninja","make","gcc","rust","go","python-pip"],
+        "fedora": ["git","cmake","meson","ninja-build","make","gcc","gcc-c++","cargo","golang","python3-pip"],
+        "void":   ["git","cmake","meson","ninja","make","gcc","cargo","go","python3-pip"],
+    }.get(info.distro_family, common)
+    cmd = {
+        "pacman": "sudo pacman -S --needed " + " ".join(pkgs),
+        "yay": "sudo pacman -S --needed " + " ".join(pkgs),
+        "paru": "sudo pacman -S --needed " + " ".join(pkgs),
+        "apt": "sudo apt install -y " + " ".join(pkgs),
+        "apt-get": "sudo apt-get install -y " + " ".join(pkgs),
+        "dnf": "sudo dnf install -y " + " ".join(pkgs),
+        "xbps-install": "sudo xbps-install -Sy " + " ".join(pkgs),
+    }.get(mgr)
+    if not cmd:
+        print(f"No setup command for manager: {mgr}")
+        return 1
+    print("Omni setup (build tools)")
+    print(f"Installing: {' '.join(pkgs)}")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("Run `omni setup -y` to proceed non-interactively.")
+            return 0
+        ok = _confirm("Install build tools now? [y/N] ")
+        if not ok:
+            print("Aborted.")
+            return 0
+    print()
+    p = subprocess.run(cmd, shell=True)
+    return p.returncode
+
+
 def cmd_remove(args: argparse.Namespace) -> int:
     from .bridge import list_installs, remove_install
     target = args.name
@@ -1091,6 +1132,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--recent", action="store_true", help="Remove the most recent tracked source install")
     r.set_defaults(func=cmd_remove)
 
+    st = sub.add_parser("setup", help="Install common build tools for source builds (cmake/meson/make/cargo/go/python)")
+    st.add_argument("-y", "--yes", action="store_true", help="Run without prompt")
+    st.set_defaults(func=cmd_setup)
+
     v = sub.add_parser("versions", help="List package versions across Debian/Arch/Fedora/Void and show newest")
     v.add_argument("package", nargs="?", help="Package/project name")
     v.add_argument("--json", action="store_true", help="Output JSON")
@@ -1126,6 +1171,8 @@ def _normalize_argv(argv: List[str]) -> List[str]:
         "remove": "remove",
         "uninstall": "remove",
         "rm": "remove",
+        "setup": "setup",
+        "doctor": "setup",
     }
     # normalize first positional token if it's a command/alias
     first = args[0].lower()
