@@ -1,0 +1,1097 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from typing import Any, List, Optional
+
+from . import __version__
+from .backend import is_installed, local_package_exists, search_native
+from .detect import detect_system, family_to_manager
+from .mappings import load_mappings
+from .translate import FAMILY_PREFERRED_REPOS, FAMILY_REPOS, normalize_family, resolve_package, search as search_projects
+
+
+def _print_kv(key: str, value: str, indent: int = 0) -> None:
+    pad = " " * indent
+    print(f"{pad}{key}: {value}")
+
+
+def _require_package_arg(value: Optional[str], action: str) -> str:
+    if value and value.strip():
+        return value.strip()
+    if not sys.stdin.isatty():
+        raise SystemExit(f"Missing package name. Usage: omni {action} <package>")
+    try:
+        entered = input(f"Package name to {action}: ").strip()
+    except EOFError:
+        entered = ""
+    if not entered:
+        raise SystemExit("No package name provided.")
+    return entered
+
+
+def _infer_project_from_url(url: str) -> str:
+    u = (url or "").strip().rstrip("/")
+    if not u:
+        return "project"
+    name = u.split("/")[-1]
+    if name.endswith(".git"):
+        name = name[:-4]
+    return name or "project"
+
+
+def _emit_json(data: Any) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def cmd_detect(args: argparse.Namespace) -> int:
+    info = detect_system()
+    data = {
+        "os": info.name,
+        "id": info.os_id,
+        "id_like": info.os_id_like,
+        "version": info.version,
+        "arch": info.arch,
+        "distro_family": info.distro_family,
+        "primary_manager": info.primary_manager,
+        "package_managers": info.package_managers,
+    }
+    if args.json:
+        _emit_json(data)
+        return 0
+    print("OmniPackageManager - System Detection")
+    print("=" * 40)
+    _print_kv("OS", info.name)
+    _print_kv("ID", info.os_id)
+    _print_kv("ID_LIKE", " ".join(info.os_id_like) or "(none)")
+    _print_kv("Version", info.version or "(unknown)")
+    _print_kv("Arch", info.arch)
+    _print_kv("Distro family", info.distro_family)
+    _print_kv("Primary package manager", info.primary_manager or "(none found)")
+    _print_kv("Available managers", ", ".join(info.package_managers) or "(none found)")
+    print()
+    print("Supported translation targets: debian/apt, arch/pacman+aur, fedora/dnf, void/xbps")
+    return 0
+
+
+def _target_family_from_args(args: argparse.Namespace, system_family: str) -> str:
+    target = getattr(args, "to", None)
+    if target:
+        fam = normalize_family(target)
+        if not fam:
+            raise SystemExit(f"Unknown target ecosystem: {target}")
+        return fam
+    return system_family
+
+
+def _source_family_from_args(args: argparse.Namespace) -> Optional[str]:
+    src = getattr(args, "from_", None) or getattr(args, "source", None)
+    if src:
+        return normalize_family(src)
+    return None
+
+
+def _resolution_to_dict(res) -> dict:
+    return {
+        "query": res.query,
+        "source_family": res.source_family,
+        "target_family": res.target_family,
+        "canonical": res.canonical,
+        "description": res.description,
+        "source": res.source,
+        "confidence": getattr(res, "confidence", "unknown"),
+        "target_names": res.target_names,
+        "repology_project": res.repology_project,
+        "profile": res.profile,
+        "alternatives": res.alternatives,
+        "notes": res.notes,
+    }
+
+
+def _print_resolution(res) -> None:
+    print(f"Query:           {res.query}")
+    print(f"Source family:   {res.source_family or '(auto/unknown)'}")
+    print(f"Target family:   {res.target_family}")
+    print(f"Profile:         {res.profile}")
+    print(f"Canonical:       {res.canonical or '(unknown)'}")
+    if res.description:
+        print(f"Description:     {res.description}")
+    print(f"Source:          {res.source}")
+    print(f"Confidence:      {getattr(res, 'confidence', 'unknown')}")
+    if res.target_names:
+        print("Target package(s):")
+        for name in res.target_names:
+            print(f"  - {name}")
+    else:
+        print("Target package(s): (none found)")
+    if res.repology_project:
+        print(f"Repology:        https://repology.org/project/{res.repology_project}/versions")
+    if res.alternatives:
+        print("Alternatives (target repos):")
+        for alt in res.alternatives[:8]:
+            repo = alt.get("repo") or "?"
+            name = alt.get("name") or "?"
+            ver = alt.get("version") or "?"
+            print(f"  - [{repo}] {name} {ver}")
+    if res.notes:
+        print("Notes:")
+        for note in res.notes:
+            print(f"  - {note}")
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    args.query = _require_package_arg(args.query, "search")
+    info = detect_system()
+    target_family = None
+    if args.to:
+        target_family = normalize_family(args.to)
+    elif args.native:
+        target_family = info.distro_family
+
+    if args.local:
+        manager = args.manager or info.primary_manager
+        # For arch users with yay/paru, prefer them for local search to include AUR when requested
+        if not args.manager and info.distro_family == "arch":
+            if "yay" in info.package_managers:
+                manager = "yay"
+            elif "paru" in info.package_managers:
+                manager = "paru"
+        results = search_native(args.query, manager=manager, limit=args.limit)
+        if args.json:
+            _emit_json({"query": args.query, "mode": "local", "manager": manager, "results": results})
+            return 0 if results else 1
+        if not results:
+            print(f"No local results found (manager: {manager or 'none'}).")
+            return 1
+        print(f"Local search results for: {args.query}")
+        print(f"Manager: {manager}")
+        print("=" * 60)
+        for p in results:
+            repo = p.get("repo") or p.get("manager") or "?"
+            name = p.get("name") or "?"
+            ver = p.get("version") or ""
+            desc = p.get("description") or ""
+            line = f"  - [{repo}] {name}"
+            if ver:
+                line += f" ({ver})"
+            if desc:
+                line += f" — {desc}"
+            print(line)
+        return 0
+
+    results = search_projects(args.query, target_family=target_family, limit=args.limit)
+
+    # Ensure exact project match is included (common case for `omni search <name>`)
+    exact_project = None
+    if not target_family:
+        try:
+            from .repology import get_project
+            exact_name = args.query.lower().strip()
+            pkgs = get_project(exact_name)
+            if pkgs:
+                exact_project = {"project": exact_name, "packages": []}
+                # build compact package list in same shape as search() output
+                seen = set()
+                for p in pkgs:
+                    key = (p.get("repo"), p.get("visiblename") or p.get("srcname"))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    exact_project["packages"].append({
+                        "repo": p.get("repo"),
+                        "name": p.get("visiblename") or p.get("srcname") or p.get("binname"),
+                        "version": p.get("version"),
+                        "summary": p.get("summary"),
+                    })
+        except Exception:
+            exact_project = None
+
+    if exact_project:
+        # remove duplicate project if present
+        results = [r for r in results if r.get("project") != exact_project["project"]]
+        results.insert(0, exact_project)
+
+    if args.json:
+        _emit_json({"query": args.query, "mode": "repology", "target_family": target_family, "results": results})
+        return 0 if results else 1
+    if not results:
+        print("No results found.")
+        return 1
+
+    # Simple default view: focus on the 4 main families unless a specific target was requested.
+    families = [target_family] if target_family else ["debian", "arch", "fedora", "void"]
+    print(f"Search: {args.query}")
+    print("Repos: " + ", ".join(families))
+    print("=" * 60)
+
+    # Pick the most relevant project first (exact-ish name match)
+    def proj_score(name: str) -> int:
+        q = args.query.lower().strip()
+        n = name.lower().strip()
+        if n == q:
+            return 100
+        if n.startswith(q) or q.startswith(n):
+            return 50
+        if q in n:
+            return 20
+        return 0
+
+    sorted_results = sorted(results, key=lambda r: proj_score(r.get("project", "")), reverse=True)
+
+    shown = 0
+    for r in sorted_results:
+        project = r.get("project", "?")
+        pkgs = r.get("packages", [])
+        # collect per-family best names
+        family_hits: dict[str, list[str]] = {}
+        for fam in families:
+            fam_repos = set(FAMILY_REPOS.get(fam, []))
+            names = []
+            for p in pkgs:
+                if p.get("repo") not in fam_repos:
+                    continue
+                nm = p.get("name") or p.get("visiblename") or p.get("srcname")
+                if nm and nm not in names:
+                    names.append(str(nm))
+            if names:
+                family_hits[fam] = names[:3]
+
+        if not family_hits and not target_family:
+            # skip unrelated projects in default simple view
+            continue
+
+        print(f"\n{project}")
+        if family_hits:
+            for fam in families:
+                names = family_hits.get(fam)
+                if names:
+                    print(f"  {fam:7} -> {', '.join(names)}")
+                else:
+                    print(f"  {fam:7} -> (not found)")
+        else:
+            # target-filtered case with no family hits but project matched
+            for p in pkgs[:5]:
+                repo = p.get("repo") or "?"
+                name = p.get("name") or "?"
+                ver = p.get("version") or "?"
+                print(f"  - [{repo}] {name} ({ver})")
+
+        shown += 1
+        if shown >= min(args.limit, 10):
+            break
+
+    if shown == 0:
+        print("\nNo matching packages found for the selected repos.")
+        return 1
+    return 0
+
+
+def _local_status(names: List[str], manager: Optional[str]) -> List[dict[str, Any]]:
+    out = []
+    for name in names[:5]:
+        out.append(
+            {
+                "name": name,
+                "installed": is_installed(name, manager),
+                "exists_in_repos": local_package_exists(name, manager),
+            }
+        )
+    return out
+
+
+def cmd_translate(args: argparse.Namespace) -> int:
+    args.package = _require_package_arg(args.package, "translate")
+    info = detect_system()
+    target_family = _target_family_from_args(args, info.distro_family)
+    source_family = _source_family_from_args(args)
+    res = resolve_package(
+        args.package,
+        target_family=target_family,
+        source_family=source_family,
+        use_repology=not args.offline,
+        profile=args.profile,
+    )
+
+    manager = family_to_manager(target_family)
+    if target_family == info.distro_family and info.primary_manager:
+        manager = info.primary_manager
+
+    # Native local fallback: if unresolved/heuristic on local target, try local search suggestions.
+    local_suggestions = []
+    needs_native_help = (
+        target_family == info.distro_family
+        and (
+            (res.source in ("heuristic", "unknown") and bool(res.target_names))
+            or (res.source == "repology" and not res.target_names)  # found project but no host-native pkg
+        )
+    )
+    if needs_native_help:
+        search_manager = manager
+        if info.distro_family == "arch":
+            if "yay" in info.package_managers:
+                search_manager = "yay"
+            elif "paru" in info.package_managers:
+                search_manager = "paru"
+        hits = search_native(res.query, manager=search_manager, limit=8)
+        # also try canonical/query-derived names
+        if not hits and res.query != res.query.lower():
+            hits = search_native(res.query.lower(), manager=search_manager, limit=8)
+        if not hits and res.canonical and res.canonical != res.query.lower():
+            hits = search_native(res.canonical, manager=search_manager, limit=8)
+        # try stripping common foreign prefixes (rust-ripgrep -> ripgrep)
+        stripped_query = None
+        if not hits:
+            ql = res.query.lower().strip()
+            for prefix in ("rust-", "python-", "python3-", "lib", "go-", "node-"):
+                if ql.startswith(prefix) and len(ql) > len(prefix) + 2:
+                    stripped_query = ql[len(prefix):]
+                    hits = search_native(stripped_query, manager=search_manager, limit=8)
+                    if hits:
+                        break
+        # try common source/build package variants
+        if not hits:
+            for variant in (f"{res.query}-git", f"{res.query}-bin", res.query.replace("-", "")):
+                if variant and variant != res.query:
+                    hits = search_native(variant, manager=search_manager, limit=8)
+                    if hits:
+                        break
+        seen = set()
+        for h in hits:
+            name = h.get("name")
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            local_suggestions.append(h)
+        if local_suggestions:
+            # Prefer exact package name match if present
+            exact = [h for h in local_suggestions if h.get("name", "").lower() in (res.query.lower(), (res.canonical or "").lower(), (stripped_query or "").lower())]
+            if exact:
+                chosen = exact[0]
+                res.target_names = [chosen["name"]]
+                res.source = "native-search"
+                res.confidence = "medium"
+                res.notes = [n for n in res.notes if "Using the input name as-is" not in n and "No native package name found" not in n]
+                res.notes.append(f"Found exact local/native package match via {search_manager}.")
+                if search_manager in ("yay", "paru") and (chosen.get("repo") == "aur" or chosen.get("manager") in ("yay", "paru")):
+                    if getattr(args, "manager", None) in (None, "", "pacman"):
+                        manager = search_manager
+            else:
+                res.notes.append(f"Local/native search suggestions found via {search_manager} (not exact match).")
+    suggested = install_command(manager, res.target_names, include_aur=(target_family == "arch")) if (res.target_names and manager) else None
+
+    status = []
+    if target_family == info.distro_family and res.target_names:
+        status = _local_status(res.target_names, manager)
+
+    verification = None
+    if args.verify and res.target_names:
+        # Verify against local/native repo metadata when possible
+        if target_family == info.distro_family:
+            exists_any = False
+            checked = []
+            for name in res.target_names[:5]:
+                exists = local_package_exists(name, manager)
+                checked.append({"name": name, "exists_in_repos": exists})
+                if exists is True:
+                    exists_any = True
+            verification = {"mode": "local-repo", "manager": manager, "checked": checked, "any_exists": exists_any}
+            if exists_any:
+                if res.confidence == "low":
+                    res.confidence = "medium"
+                res.notes.append("Verification: at least one candidate exists in local/native repos.")
+            else:
+                if any(c["exists_in_repos"] is False for c in checked):
+                    res.notes.append("Verification: candidate(s) were not found in local/native repos.")
+                    if res.confidence == "high":
+                        res.confidence = "medium"
+                    elif res.confidence == "medium":
+                        res.confidence = "low"
+        else:
+            verification = {"mode": "unsupported-target", "reason": "verify currently supports local target system only"}
+            res.notes.append("Verification skipped: --verify currently supports only the detected local target system.")
+
+    if args.json:
+        data = _resolution_to_dict(res)
+        data["suggested_install_command"] = suggested
+        data["local_status"] = status
+        data["verification"] = verification
+        data["local_suggestions"] = local_suggestions
+        _emit_json(data)
+        return 0 if res.target_names else 2
+
+    _print_resolution(res)
+    if status:
+        print("Local status:")
+        for s in status:
+            inst = s["installed"]
+            exists = s["exists_in_repos"]
+            inst_s = "unknown" if inst is None else ("yes" if inst else "no")
+            exists_s = "unknown" if exists is None else ("yes" if exists else "no")
+            print(f"  - {s['name']}: installed={inst_s}, exists_in_repos={exists_s}")
+    if verification:
+        print("Verification:")
+        print(f"  - mode: {verification.get('mode')}")
+        if verification.get("manager"):
+            print(f"  - manager: {verification.get('manager')}")
+        for c in verification.get("checked", []):
+            v = c["exists_in_repos"]
+            vs = "unknown" if v is None else ("yes" if v else "no")
+            print(f"  - {c['name']}: exists_in_repos={vs}")
+        if "any_exists" in verification:
+            print(f"  - any_exists: {'yes' if verification['any_exists'] else 'no'}")
+    if local_suggestions and res.source != "native-search":
+        print("Local/native suggestions:")
+        for h in local_suggestions[:8]:
+            name = h.get("name", "?")
+            repo = h.get("repo") or h.get("manager") or "?"
+            desc = h.get("description") or ""
+            line = f"  - [{repo}] {name}"
+            if desc:
+                line += f" — {desc}"
+            print(line)
+    if suggested:
+        print()
+        print("Suggested install command:")
+        print(f"  {suggested}")
+    return 0 if res.target_names else 2
+
+
+def install_command(manager: str, packages: List[str], include_aur: bool = False) -> str:
+    pkgs = " ".join(packages)
+    if manager == "apt":
+        return f"sudo apt install {pkgs}"
+    if manager == "apt-get":
+        return f"sudo apt-get install {pkgs}"
+    if manager == "pacman":
+        return f"sudo pacman -S {pkgs}"
+    if manager == "yay":
+        return f"yay -S {pkgs}"
+    if manager == "paru":
+        return f"paru -S {pkgs}"
+    if manager == "dnf":
+        return f"sudo dnf install {pkgs}"
+    if manager == "yum":
+        return f"sudo yum install {pkgs}"
+    if manager == "xbps-install":
+        return f"sudo xbps-install -S {pkgs}"
+    if manager == "zypper":
+        return f"sudo zypper install {pkgs}"
+    return f"{manager} install {pkgs}"
+
+
+def _confirm(prompt: str) -> bool:
+    try:
+        ans = input(prompt).strip().lower()
+    except EOFError:
+        return False
+    return ans in ("y", "yes")
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    source_url = getattr(args, "source_url", None)
+    direct_source_mode = bool(source_url and not args.package)
+    if not args.package and source_url:
+        args.package = _infer_project_from_url(source_url)
+
+    args.package = _require_package_arg(args.package, "install")
+    info = detect_system()
+    target_family = _target_family_from_args(args, info.distro_family)
+    source_family = _source_family_from_args(args)
+
+    # Direct source URL mode: skip package-manager resolution and go straight to build/install.
+    if direct_source_mode:
+        from .bridge import build_from_source
+        print(f"Source install mode (-U): {source_url}")
+        print(f"Project: {args.package}")
+        system_install = bool(getattr(args, "system", False))
+        prefix = getattr(args, "prefix", None)
+        # Automatic mode: execute directly (use --yes for consistency; -U implies auto)
+        print("Auto-detecting build system (CMake/Meson/Make/Cargo/Go/Python)...")
+        built = build_from_source(args.package, source_url=source_url, execute=True, system_install=system_install, prefix=prefix)
+        if built.source_url:
+            print(f"Source: {built.source_url}")
+        if built.build_dir:
+            print(f"Build dir: {built.build_dir}")
+        if built.install_prefix:
+            print(f"Install prefix: {built.install_prefix}")
+        for s in built.steps:
+            print(f"> {s}")
+        if not built.ok:
+            print(f"Build/install failed: {built.error}")
+            return 2
+        print("Build/install completed.")
+        return 0
+
+    res = resolve_package(
+        args.package,
+        target_family=target_family,
+        source_family=source_family,
+        use_repology=not args.offline,
+        profile=args.profile,
+    )
+
+    manager = args.manager or (info.primary_manager if target_family == info.distro_family else None) or family_to_manager(target_family)
+
+    # Native local fallback for unresolved names on local system
+    needs_native_help = (
+        target_family == info.distro_family
+        and (
+            (res.source in ("heuristic", "unknown") and bool(res.target_names))
+            or (res.source == "repology" and not res.target_names)
+        )
+    )
+    if needs_native_help:
+        search_manager = manager
+        if info.distro_family == "arch":
+            if "yay" in info.package_managers:
+                search_manager = "yay"
+            elif "paru" in info.package_managers:
+                search_manager = "paru"
+        hits = search_native(res.query, manager=search_manager, limit=8)
+        if not hits and res.canonical and res.canonical != res.query.lower():
+            hits = search_native(res.canonical, manager=search_manager, limit=8)
+        stripped_query = None
+        if not hits:
+            ql = res.query.lower().strip()
+            for prefix in ("rust-", "python-", "python3-", "lib", "go-", "node-"):
+                if ql.startswith(prefix) and len(ql) > len(prefix) + 2:
+                    stripped_query = ql[len(prefix):]
+                    hits = search_native(stripped_query, manager=search_manager, limit=8)
+                    if hits:
+                        break
+        if not hits:
+            for variant in (f"{res.query}-git", f"{res.query}-bin", res.query.replace("-", "")):
+                if variant and variant != res.query:
+                    hits = search_native(variant, manager=search_manager, limit=8)
+                    if hits:
+                        break
+        exact = [h for h in hits if h.get("name", "").lower() in (res.query.lower(), (res.canonical or "").lower(), (stripped_query or "").lower())]
+        if exact:
+            chosen = exact[0]
+            res.target_names = [chosen["name"]]
+            res.source = "native-search"
+            res.confidence = "medium"
+            res.notes = [n for n in res.notes if "Using the input name as-is" not in n and "No native package name found" not in n]
+            res.notes.append(f"Found exact local/native package match via {search_manager}.")
+            # If found via AUR helper or marked as AUR repo, switch manager
+            if search_manager in ("yay", "paru") and (chosen.get("repo") == "aur" or chosen.get("manager") in ("yay","paru")):
+                if args.manager in (None, "", "pacman"):
+                    manager = search_manager
+
+    if args.json:
+        # In JSON mode, don't execute; just return resolution + command.
+        cmd_str = install_command(manager, res.target_names) if (manager and res.target_names) else None
+        data = _resolution_to_dict(res)
+        data["manager"] = manager
+        data["install_command"] = cmd_str
+        _emit_json(data)
+        return 0 if res.target_names else 2
+    _print_resolution(res)
+
+    if not res.target_names:
+        # Best-effort fallback: build from source for host system
+        from .bridge import build_from_source
+        print("\nNo native package equivalent found. Attempting host source-build fallback...")
+        source_url = getattr(args, "source_url", None)
+        system_install = bool(getattr(args, "system", False))
+        prefix = getattr(args, "prefix", None)
+        plan = build_from_source(res.canonical or res.query, source_url=source_url, execute=False, system_install=system_install, prefix=prefix)
+        if plan.source_url:
+            print(f"Source: {plan.source_url}")
+        if plan.build_dir:
+            print(f"Build dir: {plan.build_dir}")
+        if plan.install_prefix:
+            print(f"Install prefix: {plan.install_prefix}")
+        print("Planned steps:")
+        for s in plan.steps:
+            print(f"  - {s}")
+        if not plan.ok:
+            print(f"Build fallback unavailable: {plan.error}")
+            return 2
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print("Non-interactive shell: re-run with --yes to execute source build/install.")
+                return 0
+            ok = _confirm("Proceed with source build/install? [y/N] ")
+            if not ok:
+                print("Aborted.")
+                return 0
+        print()
+        print("Running source build/install...")
+        built = build_from_source(res.canonical or res.query, source_url=plan.source_url, execute=True, system_install=system_install, prefix=prefix)
+        for s in built.steps:
+            print(f"> {s}")
+        if not built.ok:
+            print(f"Build/install failed: {built.error}")
+            return 2
+        print("Build/install completed.")
+        return 0
+
+    # Choose manager (preserve earlier auto-switch, e.g. AUR helper)
+    if not args.manager:
+        # keep manager if already selected by fallback; otherwise default
+        if not manager:
+            manager = info.primary_manager or family_to_manager(target_family)
+    else:
+        manager = args.manager
+    if not manager:
+        print("\nNo package manager detected/selected. Cannot install automatically.")
+        return 2
+
+    # If target is arch and package may be AUR-only, prefer yay/paru when available.
+    if target_family == "arch" and manager == "pacman":
+        # If repology indicates AUR only (no arch repo alternative), use helper if present.
+        repos = {a.get("repo") for a in res.alternatives if isinstance(a, dict)}
+        if repos and repos == {"aur"}:
+            if "yay" in info.package_managers:
+                manager = "yay"
+            elif "paru" in info.package_managers:
+                manager = "paru"
+            else:
+                print("\nPackage appears to be AUR-only, but no AUR helper (yay/paru) was found.")
+                print("Install an AUR helper or install manually from AUR.")
+                return 2
+
+    cmd_str = install_command(manager, res.target_names)
+    print()
+    print("Install command:")
+    print(f"  {cmd_str}")
+
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("Non-interactive shell: re-run with --yes to execute.")
+            return 0
+        ok = _confirm("Proceed? [y/N] ")
+        if not ok:
+            print("Aborted.")
+            return 0
+
+    # Execute. Use shell=False with split where safe; but commands are simple.
+    # We'll run via shell for sudo friendliness.
+    print()
+    print(f"Running: {cmd_str}")
+    proc = subprocess.run(cmd_str, shell=True)
+    return proc.returncode
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    # Show raw-ish project info from repology
+    res = resolve_package(
+        args.package,
+        target_family=normalize_family(args.to) or detect_system().distro_family,
+        source_family=_source_family_from_args(args),
+        use_repology=not args.offline,
+        profile=args.profile,
+    )
+    # For info, also show broader view by searching and printing per-family candidates
+    from .repology import get_project, search_projects
+    from .translate import FAMILY_REPOS
+
+    query = args.package
+    project_name = res.repology_project or res.canonical or query.lower().strip()
+    packages = []
+    try:
+        try:
+            packages = get_project(project_name)
+        except Exception:
+            sr = search_projects(query, limit=10)
+            if sr:
+                # pick exact or first
+                if project_name in sr:
+                    packages = sr[project_name]
+                else:
+                    project_name, packages = next(iter(sr.items()))
+    except Exception as e:
+        if args.json:
+            _emit_json({"error": str(e), "query": query})
+        else:
+            print(f"Failed to fetch Repology info: {e}")
+        return 1
+
+    if not packages:
+        if args.json:
+            _emit_json({"query": query, "project": project_name, "packages": []})
+        else:
+            print("No project information found.")
+        return 1
+
+    summary = None
+    for p in packages:
+        if p.get("summary"):
+            summary = p.get("summary")
+            break
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for fam, repos in FAMILY_REPOS.items():
+        fam_pkgs = [p for p in packages if p.get("repo") in set(repos)]
+        if not fam_pkgs:
+            continue
+        items = []
+        seen = set()
+        for p in fam_pkgs:
+            name = p.get("visiblename") or p.get("srcname") or p.get("binname")
+            repo = p.get("repo")
+            ver = p.get("version")
+            key = (repo, name, ver)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({"name": name, "version": ver, "repo": repo})
+        grouped[fam] = items
+
+    if args.json:
+        _emit_json({"query": query, "project": project_name, "summary": summary, "families": grouped})
+        return 0
+
+    print(f"Project: {project_name}")
+    print(f"Repology: https://repology.org/project/{project_name}/versions")
+    if summary:
+        print(f"Summary: {summary}")
+    print()
+    for fam, items in grouped.items():
+        print(f"[{fam}]")
+        for it in items:
+            print(f"  - {it['name']} ({it['version']}) [{it['repo']}]")
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    info = detect_system()
+    # Build update steps (like a lightweight topgrade)
+    steps = []
+    mgrs = set(info.package_managers)
+    if "pacman" in mgrs:
+        steps.append(("pacman", "sudo pacman -Syu"))
+    # AUR helpers
+    if "yay" in mgrs:
+        steps.append(("yay", "yay -Syu"))
+    elif "paru" in mgrs:
+        steps.append(("paru", "paru -Syu"))
+    if "apt" in mgrs or "apt-get" in mgrs:
+        steps.append(("apt", "sudo apt update && sudo apt upgrade"))
+    if "dnf" in mgrs:
+        steps.append(("dnf", "sudo dnf upgrade"))
+    if "xbps-install" in mgrs:
+        steps.append(("xbps", "sudo xbps-install -Su"))
+    if shutil.which("flatpak"):
+        steps.append(("flatpak", "flatpak update"))
+    if shutil.which("snap"):
+        steps.append(("snap", "sudo snap refresh"))
+
+    if not steps:
+        print("No supported package managers detected to update.")
+        return 1
+
+    print("Omni Update")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            # still run in non-interactive contexts only when explicitly confirmed by flag
+            print("Run `omni update -y` to proceed non-interactively.")
+            return 0
+        ok = _confirm("Update your system now? [y/N] ")
+        if not ok:
+            print("Aborted.")
+            return 0
+
+    failed = []
+    for name, cmd in steps:
+        print(f"\n[{name}]")
+        p = subprocess.run(cmd, shell=True)
+        if p.returncode != 0:
+            failed.append(name)
+    if failed:
+        print(f"\nDone (some updates failed: {', '.join(failed)})")
+        return 1
+    print("\nDone.")
+    return 0
+
+
+def cmd_remove(args: argparse.Namespace) -> int:
+    from .bridge import list_installs, remove_install
+    target = args.name
+    recent = False
+    if args.url == "recent" or (args.recent):
+        recent = True
+        target = target or "recent"
+    elif args.url:
+        target = args.url
+
+    if not target and not recent:
+        # show tracked installs
+        installs = list_installs()
+        if not installs:
+            print("No tracked source installs.")
+            return 1
+        print("Tracked source installs:")
+        for e in installs[-10:]:
+            print(f"- {e.get('project')}  ({e.get('source_url')})")
+        print("\nUse: omni remove <name>  or  omni remove -U recent")
+        return 0
+
+    ok, msg = remove_install(target or "", recent=recent)
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_mappings(args: argparse.Namespace) -> int:
+    mappings = load_mappings()
+    query = (args.query or "").lower().strip()
+    rows = []
+    for canonical, entry in sorted(mappings.items()):
+        desc = entry.get("description") if isinstance(entry.get("description"), str) else ""
+        families = {k: v for k, v in entry.items() if k in ("debian", "arch", "fedora", "void", "suse")}
+        blob = json.dumps(families, ensure_ascii=False).lower()
+        if query and query not in canonical.lower() and query not in desc.lower() and query not in blob:
+            continue
+        rows.append({"canonical": canonical, "description": desc, "families": families})
+
+    if args.json:
+        _emit_json({"count": len(rows), "mappings": rows})
+        return 0
+
+    print(f"Known mappings: {len(rows)}")
+    for r in rows:
+        print(f"\n- {r['canonical']}")
+        if r["description"]:
+            print(f"  description: {r['description']}")
+        for fam in ("debian", "arch", "fedora", "void", "suse"):
+            vals = r["families"].get(fam)
+            if vals:
+                if isinstance(vals, list):
+                    print(f"  {fam}: {', '.join(map(str, vals))}")
+                else:
+                    print(f"  {fam}: {vals}")
+    return 0
+
+
+def _version_key(v: str):
+    # Best-effort version key for sorting (not perfect across all distro schemes).
+    import re
+    parts = re.split(r"[^0-9A-Za-z]+", v or "")
+    key = []
+    for p in parts:
+        if not p:
+            continue
+        if p.isdigit():
+            key.append((0, int(p), ""))
+        else:
+            key.append((1, 0, p))
+    return tuple(key)
+
+
+def cmd_versions(args: argparse.Namespace) -> int:
+    from .repology import get_project, search_projects
+    query = _require_package_arg(args.package, "versions")
+    info = detect_system()
+    families = ["debian", "arch", "fedora", "void"]
+    # resolve project name
+    project_name = query.lower().strip()
+    packages = []
+    try:
+        try:
+            packages = get_project(project_name)
+        except Exception:
+            sr = search_projects(query, limit=10)
+            if sr:
+                # prefer exact
+                for k, v in sr.items():
+                    if k.lower() == query.lower():
+                        project_name, packages = k, v
+                        break
+                else:
+                    project_name, packages = next(iter(sr.items()))
+    except Exception as e:
+        print(f"Failed to fetch versions: {e}")
+        return 1
+
+    if not packages:
+        print("No package/project found.")
+        return 1
+
+    grouped = {}
+    for fam in families:
+        fam_repos = set(FAMILY_REPOS.get(fam, []))
+        rows = []
+        seen = set()
+        for p in packages:
+            if p.get("repo") not in fam_repos:
+                continue
+            name = p.get("visiblename") or p.get("srcname") or p.get("binname") or "?"
+            ver = str(p.get("version") or "?")
+            repo = p.get("repo") or "?"
+            key = (repo, name, ver)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append({"name": name, "version": ver, "repo": repo, "status": p.get("status")})
+        # pick "latest" by rough version key
+        rows_sorted = sorted(rows, key=lambda r: _version_key(r["version"]), reverse=True)
+        grouped[fam] = rows_sorted
+
+    # determine overall newest across all families (rough)
+    all_rows = []
+    for fam, rows in grouped.items():
+        for r in rows:
+            all_rows.append({"family": fam, **r})
+    all_rows_sorted = sorted(all_rows, key=lambda r: _version_key(r["version"]), reverse=True)
+    newest = all_rows_sorted[0] if all_rows_sorted else None
+
+    if args.json:
+        _emit_json({"project": project_name, "families": grouped, "newest_overall": newest, "host_family": info.distro_family})
+        return 0
+
+    print(f"Project: {project_name}")
+    print(f"Host system: {info.distro_family} ({info.primary_manager or 'no manager detected'})")
+    print("Rule: translation targets host system; versions list shows latest available across repos.")
+    print("=" * 60)
+    for fam in families:
+        rows = grouped.get(fam, [])
+        marker = "*" if fam == info.distro_family else " "
+        print(f"\n{marker} [{fam}]")
+        if not rows:
+            print("  - (not found)")
+            continue
+        for r in rows[:5]:
+            star = " (newest overall)" if newest and r["name"] == newest["name"] and r["version"] == newest["version"] and r["repo"] == newest["repo"] else ""
+            print(f"  - {r['name']} {r['version']} [{r['repo']}]{star}")
+    if newest:
+        print(f"\nNewest overall (rough): {newest['family']} -> {newest['name']} {newest['version']} [{newest['repo']}]")
+        print("Note: 'newest overall' is informational. Install uses the host-native package (translated) for compatibility.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="omni",
+        description="OmniPackageManager - translate and resolve packages across Linux distros (Debian/Arch/AUR/Fedora/Void).",
+    )
+    p.add_argument("--version", action="version", version=f"omni {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    d = sub.add_parser("detect", help="Detect the current system and package manager")
+    d.add_argument("--json", action="store_true", help="Output JSON")
+    d.set_defaults(func=cmd_detect)
+
+    s = sub.add_parser("search", help="Search for a package across repos (Repology) or locally (--local)")
+    s.add_argument("query", nargs="?", help="Package name or search term")
+    s.add_argument("--to", help="Filter to target ecosystem/family (debian, arch, fedora, void, apt, pacman, dnf, xbps)")
+    s.add_argument("--native", action="store_true", help="Filter to the detected native distro family")
+    s.add_argument("--local", action="store_true", help="Search using the local/native package manager instead of Repology")
+    s.add_argument("--manager", help="Package manager to use for --local (pacman/yay/paru/apt/dnf/xbps-install)")
+    s.add_argument("--limit", type=int, default=20, help="Max results to show")
+    s.add_argument("--json", action="store_true", help="Output JSON")
+    s.set_defaults(func=cmd_search)
+
+    t = sub.add_parser("translate", help="Translate a package name to the target system's package name")
+    t.add_argument("package", nargs="?", help="Package name to translate")
+    t.add_argument("--from", dest="from_", help="Source ecosystem (deb/apt, pacman/aur/arch, dnf/fedora, xbps/void)")
+    t.add_argument("--to", help="Target ecosystem/family (defaults to detected system)")
+    t.add_argument("--profile", choices=["default", "dev", "runtime"], default="default", help="Prefer dev/runtime package variants when available")
+    t.add_argument("--offline", action="store_true", help="Do not query Repology; use local mappings only")
+    t.add_argument("--verify", action="store_true", help="Verify candidate existence in local/native repos (local target only)")
+    t.add_argument("--json", action="store_true", help="Output JSON")
+    t.set_defaults(func=cmd_translate)
+
+    i = sub.add_parser("install", help="Resolve and install a package using the native package manager")
+    i.add_argument("package", nargs="?", help="Package name to install")
+    i.add_argument("--from", dest="from_", help="Source ecosystem (deb/apt, pacman/aur/arch, dnf/fedora, xbps/void)")
+    i.add_argument("--to", help="Target ecosystem/family (defaults to detected system)")
+    i.add_argument("--manager", help="Override package manager (apt, pacman, yay, dnf, xbps-install, etc.)")
+    i.add_argument("--profile", choices=["default", "dev", "runtime"], default="default", help="Prefer dev/runtime package variants when available")
+    i.add_argument("--offline", action="store_true", help="Do not query Repology; use local mappings only")
+    i.add_argument("-U", "--source-url", help="Source git URL (or repo URL) to build/install from directly")
+    i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
+    i.add_argument("--system", action="store_true", help="Use system-wide install for source-build fallback (may use sudo)")
+    i.add_argument("--json", action="store_true", help="Output JSON (does not execute install)")
+    i.add_argument("-y", "--yes", action="store_true", help="Do not prompt before installing")
+    i.set_defaults(func=cmd_install)
+
+    info = sub.add_parser("info", help="Show cross-distro package info for a project")
+    info.add_argument("package", help="Package/project name")
+    info.add_argument("--from", dest="from_", help="Source ecosystem hint")
+    info.add_argument("--to", help="Target ecosystem/family (defaults to detected system)")
+    info.add_argument("--profile", choices=["default", "dev", "runtime"], default="default", help="Profile hint for resolution")
+    info.add_argument("--offline", action="store_true", help="Do not query Repology")
+    info.add_argument("--json", action="store_true", help="Output JSON")
+    info.set_defaults(func=cmd_info)
+
+    m = sub.add_parser("mappings", help="List/search built-in and user package name mappings")
+    m.add_argument("query", nargs="?", help="Optional filter text")
+    m.add_argument("--json", action="store_true", help="Output JSON")
+    m.set_defaults(func=cmd_mappings)
+
+    u = sub.add_parser("update", help="Update system packages across detected package managers (like topgrade)")
+    u.add_argument("-y", "--yes", action="store_true", help="Do not prompt / pass non-interactive flags where supported")
+    u.set_defaults(func=cmd_update)
+
+    r = sub.add_parser("remove", help="Remove a tracked source-build install")
+    r.add_argument("name", nargs="?", help="Project name to remove (or omit to list tracked installs)")
+    r.add_argument("-U", "--url", help="Source URL to remove, or 'recent' for the last source install")
+    r.add_argument("--recent", action="store_true", help="Remove the most recent tracked source install")
+    r.set_defaults(func=cmd_remove)
+
+    v = sub.add_parser("versions", help="List package versions across Debian/Arch/Fedora/Void and show newest")
+    v.add_argument("package", nargs="?", help="Package/project name")
+    v.add_argument("--json", action="store_true", help="Output JSON")
+    v.set_defaults(func=cmd_versions)
+
+    return p
+
+
+def _normalize_argv(argv: List[str]) -> List[str]:
+    if not argv:
+        return argv
+    args = list(argv)
+    aliases = {
+        "s": "search",
+        "search": "search",
+        "find": "search",
+        "i": "install",
+        "install": "install",
+        "add": "install",
+        "t": "translate",
+        "translate": "translate",
+        "d": "detect",
+        "detect": "detect",
+        "info": "info",
+        "mappings": "mappings",
+        "map": "mappings",
+        "versions": "versions",
+        "v": "versions",
+        "list": "versions",
+        "update": "update",
+        "upgrade": "update",
+        "u": "update",
+        "remove": "remove",
+        "uninstall": "remove",
+        "rm": "remove",
+    }
+    # normalize first positional token if it's a command/alias
+    first = args[0].lower()
+    if first in aliases:
+        args[0] = aliases[first]
+        return args
+    # If user typed `omni <package>` (no subcommand), default to search.
+    if not first.startswith("-"):
+        known = set(aliases.keys())
+        if first not in known:
+            args = ["search"] + args
+    return args
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    raw = _normalize_argv(raw)
+    parser = build_parser()
+    args = parser.parse_args(raw)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+        return 130
+    except BrokenPipeError:
+        return 0

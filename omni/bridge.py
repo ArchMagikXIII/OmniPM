@@ -1,0 +1,536 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, List, Optional
+
+
+@dataclass
+class BuildResult:
+    ok: bool
+    project: str
+    source_url: Optional[str] = None
+    build_dir: Optional[str] = None
+    steps: List[str] = field(default_factory=list)
+    error: Optional[str] = None
+    install_prefix: Optional[str] = None
+
+
+def _run(cmd: List[str], cwd: Optional[str] = None, timeout: int = 900, stream: bool = False) -> tuple[int, str, str]:
+    if stream:
+        p = subprocess.run(cmd, cwd=cwd, text=True, timeout=timeout)
+        return p.returncode, "", ""
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout or "", p.stderr or ""
+
+
+def _which(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def _detect_manager() -> Optional[str]:
+    for m in ("pacman", "apt", "dnf", "xbps-install"):
+        if _which(m):
+            return m
+    return None
+
+
+def _ensure_tool(tool: str) -> tuple[bool, str]:
+    if _which(tool):
+        return True, f"{tool} already present"
+    mgr = _detect_manager()
+    if not mgr:
+        return False, f"{tool} missing and no supported package manager found"
+    pkg = {
+        "cmake": "cmake",
+        "meson": "meson",
+        "ninja": "ninja",
+        "make": "make",
+        "cargo": "cargo",
+        "go": "go",
+        "python3": "python",
+        "git": "git",
+    }.get(tool, tool)
+    # map package name per manager where needed
+    pkg_map = {
+        ("apt", "go"): "golang-go",
+        ("apt", "cargo"): "cargo",
+        ("dnf", "go"): "golang",
+        ("xbps-install", "go"): "go",
+        ("pacman", "go"): "go",
+    }
+    pkg = pkg_map.get((mgr, pkg), pkg)
+    if mgr == "pacman":
+        cmd = ["sudo", "pacman", "-S", "--needed", "--noconfirm", pkg]
+    elif mgr == "apt":
+        cmd = ["sudo", "apt", "install", "-y", pkg]
+    elif mgr == "dnf":
+        cmd = ["sudo", "dnf", "install", "-y", pkg]
+    elif mgr == "xbps-install":
+        cmd = ["sudo", "xbps-install", "-Sy", pkg]
+    else:
+        return False, f"Unsupported manager for auto-install: {mgr}"
+    code, out, err = _run(cmd, timeout=600)
+    if code == 0:
+        return True, f"installed {pkg} via {mgr}"
+    return False, (err or out).strip()[-400:]
+
+
+def _http_json(url: str, timeout: int = 15):
+    req = urllib.request.Request(url, headers={"User-Agent": "OmniPackageManager/0.1", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _github_repo_guess(name: str) -> Optional[str]:
+    # Best-effort GitHub repo search (unauthenticated, rate-limited).
+    candidates = [name, name.replace("-", "_"), name.replace("_", "-")]
+    seen = set()
+    for cand in candidates:
+        cand = cand.strip()
+        if not cand or cand.lower() in seen:
+            continue
+        seen.add(cand.lower())
+        q = urllib.parse.quote(cand)
+        url = f"https://api.github.com/search/repositories?q={q}+in:name&sort=stars&order=desc&per_page=5"
+        try:
+            data = _http_json(url)
+        except Exception:
+            continue
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            continue
+        name_l = cand.lower()
+        for it in items:
+            if isinstance(it, dict) and str(it.get("name", "")).lower() == name_l and it.get("clone_url"):
+                return str(it["clone_url"])
+        for it in items:
+            if isinstance(it, dict) and it.get("clone_url"):
+                full = str(it.get("full_name", "")).lower()
+                if name_l in full:
+                    return str(it["clone_url"])
+    return None
+
+
+def _guess_source_urls(project: str) -> List[str]:
+    urls = []
+    gh = _github_repo_guess(project)
+    if gh:
+        urls.append(gh)
+    # common guess patterns (may or may not exist)
+    base = project.strip().lower()
+    for owner_guess in (base, f"{base}-project", "project"):
+        urls.append(f"https://github.com/{owner_guess}/{base}.git")
+    # de-dupe
+    out = []
+    seen = set()
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def _detect_build_commands(src_dir: str, prefix: str, system_install: bool) -> List[List[str]]:
+    # Best-effort command plans. Prefer user prefix unless system_install requested.
+    bin_dir = os.path.join(prefix, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+
+    if os.path.exists(os.path.join(src_dir, "CMakeLists.txt")) and _which("cmake"):
+        build_dir = os.path.join(src_dir, "build")
+        os.makedirs(build_dir, exist_ok=True)
+        cmds = [
+            ["cmake", "-S", src_dir, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_INSTALL_PREFIX={prefix}"],
+            ["cmake", "--build", build_dir, "-j"],
+        ]
+        install_cmd = ["cmake", "--install", build_dir]
+        if system_install and _which("sudo"):
+            install_cmd = ["sudo"] + install_cmd
+        cmds.append(install_cmd)
+        return cmds
+
+    if os.path.exists(os.path.join(src_dir, "meson.build")) and _which("meson"):
+        build_dir = os.path.join(src_dir, "builddir")
+        setup = ["meson", "setup", build_dir, src_dir, "--buildtype=release", f"--prefix={prefix}"]
+        cmds = [setup, ["meson", "compile", "-C", build_dir]]
+        install_cmd = ["meson", "install", "-C", build_dir]
+        if system_install and _which("sudo"):
+            install_cmd = ["sudo"] + install_cmd
+        cmds.append(install_cmd)
+        return cmds
+
+    if os.path.exists(os.path.join(src_dir, "Cargo.toml")) and _which("cargo"):
+        if system_install:
+            # install to /usr/local/bin via cargo build + install binary
+            return [
+                ["cargo", "build", "--release"],
+                # best-effort: install first executable-like artifact name matching project
+                ["sh", "-lc", f"BIN={os.path.basename(src_dir)!s}; if [ -x target/release/$BIN ]; then sudo install -Dm755 target/release/$BIN /usr/local/bin/$BIN; else echo 'Built, but no obvious binary named '$BIN; fi"],
+            ]
+        return [["cargo", "install", "--path", ".", "--root", prefix]]
+
+    if os.path.exists(os.path.join(src_dir, "go.mod")) and _which("go"):
+        # build main packages to prefix/bin when possible
+        if system_install:
+            return [["sh", "-lc", f"GOBIN=/usr/local/bin go install ./... || (go build -o /tmp/{os.path.basename(src_dir)} ./... )"]]
+        return [["sh", "-lc", f"mkdir -p {shlex_quote(bin_dir)} && GOBIN={shlex_quote(bin_dir)} go install ./..."]]
+
+    if os.path.exists(os.path.join(src_dir, "pyproject.toml")) and _which("python3"):
+        if system_install:
+            return [["sudo", "python3", "-m", "pip", "install", "."]]
+        return [["python3", "-m", "pip", "install", "--user", "."]]
+
+    if os.path.exists(os.path.join(src_dir, "setup.py")) and _which("python3"):
+        if system_install:
+            return [["sudo", "python3", "setup.py", "install"]]
+        return [["python3", "setup.py", "install", "--user"]]
+
+    if os.path.exists(os.path.join(src_dir, "configure")) and _which("make"):
+        cmds = [["./configure", f"--prefix={prefix}"], ["make", "-j"]]
+        install_cmd = ["make", "install"]
+        if system_install and _which("sudo"):
+            install_cmd = ["sudo"] + install_cmd
+        cmds.append(install_cmd)
+        return cmds
+
+    if os.path.exists(os.path.join(src_dir, "Makefile")) and _which("make"):
+        cmds = [["make", "-j"]]
+        install_cmd = ["make", f"PREFIX={prefix}", "install"]
+        if system_install and _which("sudo"):
+            install_cmd = ["sudo"] + install_cmd
+        cmds.append(install_cmd)
+        return cmds
+
+    return []
+
+
+def shlex_quote(s: str) -> str:
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+def _manifest_path() -> str:
+    return os.path.expanduser("~/.local/share/omnipkg/installs.json")
+
+
+def _load_manifest() -> dict[str, Any]:
+    p = _manifest_path()
+    if not os.path.exists(p):
+        return {"installs": []}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("installs"), list):
+            return data
+    except Exception:
+        pass
+    return {"installs": []}
+
+
+def _save_manifest(data: dict[str, Any]) -> None:
+    p = _manifest_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def _collect_installed_files(result: BuildResult) -> list[str]:
+    files: list[str] = []
+    # CMake install manifest
+    if result.build_dir:
+        manifest = os.path.join(result.build_dir, "build", "install_manifest.txt")
+        if os.path.exists(manifest):
+            try:
+                for line in open(manifest, "r", encoding="utf-8", errors="ignore"):
+                    p = line.strip()
+                    if p:
+                        files.append(p)
+            except Exception:
+                pass
+    # Common binary locations
+    prefixes = []
+    if result.install_prefix:
+        prefixes.append(result.install_prefix)
+    prefixes.extend([os.path.expanduser("~/.local"), "/usr/local"])
+    names = {result.project, os.path.basename((result.source_url or "").rstrip('/').replace('.git',''))}
+    for prefix in prefixes:
+        bindir = os.path.join(prefix, "bin")
+        for name in names:
+            if not name:
+                continue
+            p = os.path.join(bindir, name)
+            if os.path.exists(p) and p not in files:
+                files.append(p)
+    # dedupe
+    out=[]
+    seen=set()
+    for f in files:
+        if f not in seen:
+            seen.add(f); out.append(f)
+    return out
+
+
+def record_install(result: BuildResult, system_install: bool = False) -> None:
+    data = _load_manifest()
+    entry = {
+        "project": result.project,
+        "source_url": result.source_url,
+        "build_dir": result.build_dir,
+        "install_prefix": result.install_prefix,
+        "system_install": system_install,
+        "installed_at": datetime.now(timezone.utc).isoformat(),
+        "steps": result.steps[-10:],
+        "installed_files": _collect_installed_files(result),
+    }
+    # remove prior entries for same project+source
+    installs = [e for e in data.get("installs", []) if not (e.get("project")==result.project and e.get("source_url")==result.source_url)]
+    installs.append(entry)
+    data["installs"] = installs[-100:]
+    _save_manifest(data)
+
+
+def list_installs() -> list[dict[str, Any]]:
+    data = _load_manifest()
+    installs = data.get("installs", [])
+    return installs if isinstance(installs, list) else []
+
+
+def _remove_path(p: str) -> bool:
+    if not p:
+        return False
+    if os.path.islink(p) or os.path.isfile(p):
+        try:
+            os.remove(p)
+            return True
+        except Exception:
+            return False
+    if os.path.isdir(p):
+        shutil.rmtree(p, ignore_errors=True)
+        return True
+    return False
+
+
+def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
+    data = _load_manifest()
+    installs = list(data.get("installs", []))
+    if not installs:
+        return False, "No tracked source installs found."
+
+    target = None
+    if recent:
+        target = installs[-1]
+    else:
+        key = (name_or_url or "").strip().lower()
+        # match by project name or source url
+        for e in reversed(installs):
+            if str(e.get("project","")) .lower() == key or str(e.get("source_url","")) .lower() == key:
+                target = e
+                break
+        if target is None:
+            # try basename of url
+            for e in reversed(installs):
+                su = str(e.get("source_url",""))
+                if su.rstrip("/").split("/")[-1].replace('.git','').lower() == key:
+                    target = e
+                    break
+    if not target:
+        return False, f"No tracked install found for '{name_or_url}'."
+
+    project = str(target.get("project") or "")
+    prefix = str(target.get("install_prefix") or os.path.expanduser("~/.local"))
+    build_dir = str(target.get("build_dir") or "")
+    removed = []
+
+    # recorded installed files (preferred)
+    recorded = target.get("installed_files")
+    if isinstance(recorded, list):
+        for p in recorded:
+            if not isinstance(p, str) or not p.strip():
+                continue
+            p = p.strip()
+            if not os.path.exists(p) and not os.path.islink(p):
+                continue
+            try:
+                if os.access(p, os.W_OK) or os.access(os.path.dirname(p) or ".", os.W_OK):
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        os.remove(p)
+                else:
+                    subprocess.run(["sudo", "rm", "-rf", p], check=False)
+                removed.append(p)
+            except Exception:
+                pass
+
+    # cmake install manifest fallback
+    manifest = os.path.join(build_dir, "build", "install_manifest.txt") if build_dir else ""
+    if manifest and os.path.exists(manifest):
+        try:
+            for line in open(manifest, "r", encoding="utf-8", errors="ignore"):
+                p = line.strip()
+                if p and (os.path.exists(p) or os.path.islink(p)) and p not in removed:
+                    try:
+                        if os.access(p, os.W_OK):
+                            os.remove(p)
+                        else:
+                            subprocess.run(["sudo", "rm", "-f", p], check=False)
+                        removed.append(p)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    # best-effort common binary removal fallback
+    for bindir in (os.path.join(prefix, "bin"), "/usr/local/bin"):
+        cand = os.path.join(bindir, project)
+        if (os.path.exists(cand) or os.path.islink(cand)) and cand not in removed:
+            try:
+                if os.access(cand, os.W_OK):
+                    os.remove(cand)
+                else:
+                    subprocess.run(["sudo", "rm", "-f", cand], check=False)
+                removed.append(cand)
+            except Exception:
+                pass
+
+    # remove build dir
+    if build_dir and os.path.exists(build_dir):
+        shutil.rmtree(build_dir, ignore_errors=True)
+        removed.append(build_dir)
+
+    # update manifest
+    new_installs = [e for e in installs if e is not target]
+    data["installs"] = new_installs
+    _save_manifest(data)
+
+    msg = f"Removed tracked install '{project}'."
+    if removed:
+        msg += " Deleted: " + ", ".join(removed[:6])
+        if len(removed) > 6:
+            msg += f" (+{len(removed)-6} more)"
+    else:
+        msg += " No files removed automatically (but tracking entry was cleared)."
+    return True, msg
+
+
+def _normalize_source_url(url: str) -> str:
+    u = (url or "").strip()
+    if not u:
+        return u
+    if u.startswith("github.com/") or u.startswith("gitlab.com/"):
+        u = "https://" + u
+    # allow shorthand owner/repo
+    if u.count("/") == 1 and not u.startswith("http") and not u.startswith("git@"):
+        u = "https://github.com/" + u
+    if u.startswith("https://github.com/") and not u.endswith(".git"):
+        # keep as-is; git clone works either way
+        pass
+    return u
+
+
+def build_from_source(
+    project: str,
+    source_url: Optional[str] = None,
+    execute: bool = False,
+    system_install: bool = False,
+    prefix: Optional[str] = None,
+) -> BuildResult:
+    result = BuildResult(ok=False, project=project)
+    if not prefix:
+        prefix = "/usr/local" if system_install else os.path.expanduser("~/.local")
+    result.install_prefix = prefix
+
+    tried: List[str] = []
+    if source_url:
+        source_url = _normalize_source_url(source_url)
+    candidates = [source_url] if source_url else _guess_source_urls(project)
+    candidates = [c for c in candidates if c]
+    if not candidates:
+        result.error = "No source URL found (best-effort lookup failed)."
+        return result
+
+    if not _which("git"):
+        result.error = "git is required to clone source."
+        return result
+
+    base = os.path.expanduser("~/.cache/omnipkg/builds")
+    os.makedirs(base, exist_ok=True)
+    safe = "".join(c for c in project if c.isalnum() or c in "._-") or "project"
+    src_dir = os.path.join(base, safe)
+    if os.path.exists(src_dir):
+        shutil.rmtree(src_dir, ignore_errors=True)
+    result.build_dir = src_dir
+
+    # plan mode: pick first candidate and show generic plan
+    if not execute:
+        result.source_url = candidates[0]
+        result.steps.append(f"git clone --depth 1 {candidates[0]} {src_dir}")
+        result.steps.append("# detect build system (cmake/meson/cargo/go/python/make) and build/install")
+        result.steps.append(f"# install prefix: {prefix} (system_install={system_install})")
+        result.ok = True
+        return result
+
+    clone_ok = False
+    last_err = None
+    for url in candidates:
+        tried.append(url)
+        clone_cmd = ["git", "clone", "--depth", "1", url, src_dir]
+        result.steps.append(" ".join(clone_cmd))
+        print(f"[omni] Cloning source: {url}")
+        code, out, err = _run(clone_cmd, timeout=300, stream=True)
+        if code == 0:
+            result.source_url = url
+            clone_ok = True
+            break
+        last_err = (err or out).strip()[-800:] or "clone failed"
+        # cleanup for next attempt
+        shutil.rmtree(src_dir, ignore_errors=True)
+    if not clone_ok:
+        result.error = f"Could not clone source. Tried: {', '.join(tried)}. Last error: {last_err}"
+        return result
+
+    # Auto-install missing build tools (best-effort)
+    needed = []
+    if os.path.exists(os.path.join(src_dir, "CMakeLists.txt")):
+        needed += ["cmake", "make"]
+    if os.path.exists(os.path.join(src_dir, "meson.build")):
+        needed += ["meson", "ninja"]
+    if os.path.exists(os.path.join(src_dir, "Cargo.toml")):
+        needed += ["cargo"]
+    if os.path.exists(os.path.join(src_dir, "go.mod")):
+        needed += ["go"]
+    if os.path.exists(os.path.join(src_dir, "pyproject.toml")) or os.path.exists(os.path.join(src_dir, "setup.py")):
+        needed += ["python3"]
+    if os.path.exists(os.path.join(src_dir, "Makefile")) or os.path.exists(os.path.join(src_dir, "configure")):
+        needed += ["make"]
+    for tool in dict.fromkeys(needed):
+        ok, msg = _ensure_tool(tool)
+        result.steps.append(f"[deps] {tool}: {msg}")
+        if not ok and tool in ("cmake", "meson", "cargo", "go", "python3", "make"):
+            # continue; detect may still fail with clear error
+            pass
+
+    cmds = _detect_build_commands(src_dir, prefix=prefix, system_install=system_install)
+    if not cmds:
+        result.error = "Source cloned, but no supported build system detected."
+        return result
+
+    total = len(cmds)
+    for i, cmd in enumerate(cmds, 1):
+        result.steps.append(" ".join(cmd))
+        print(f"[omni] Building/installing ({i}/{total}): {' '.join(cmd)}")
+        code, out, err = _run(cmd, cwd=src_dir, timeout=1200, stream=True)
+        if code != 0:
+            result.error = ((err or out).strip()[-1500:]) or f"Command failed: {' '.join(cmd)}"
+            return result
+
+    result.ok = True
+    try:
+        record_install(result, system_install=system_install)
+    except Exception:
+        pass
+    return result

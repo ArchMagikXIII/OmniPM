@@ -1,0 +1,84 @@
+{
+  "canonical": {
+    "libglvnd": {
+      "description": "GL Vendor-Neutral Dispatch library",
+      "debian": {
+        "dev": ["libglvnd-dev"],
+        "runtime": ["libglvnd0"]
+      },
+      "arch": ["libglvnd"],
+      "fedora": {
+        "dev": ["libglvnd-devel"],
+        "runtime": ["libglvnd"]
+      },
+      "void": {
+        "dev": ["libglvnd-devel"],
+        "runtime": ["libglvnd"]
+      }
+    },
+    "gtk3": {
+      "description": "GTK 3 toolkit",
+      "debian": {
+        "dev": ["libgtk-3-dev"],
+        "runtime": ["libgtk-3-0"]
+      },
+      "arch": ["gtk3"],
+      "fedora": {
+        "dev": ["gtk3-devel"],
+        "runtime": ["gtk3"]
+      },
+      "void": {
+        "dev": ["gtk+3-devel"],
+        "runtime": ["gtk+3"]
+      }
+    },
+    "qt6-base": {
+      "description": "Qt 6 base",
+      "debian": {
+        "dev": ["qt6-base-dev"],
+        "runtime": ["libqt6core6"]
+      },
+      "arch": ["qt6-base"],
+      "fedora": {
+        "dev": ["qt6-qtbase-devel"],
+        "runtime": ["qt6-qtbase"]
+      },
+      "void": {
+        "dev": ["qt6-base-devel"],
+        "runtime": ["qt6-base"]
+      }
+    },
+    "sdl2": {
+      "description": "Simple DirectMedia Layer 2",
+      "debian": {
+        "dev": ["libsdl2-dev"],
+        "runtime": ["libsdl2-2.0-0"]
+      },
+      "arch": ["sdl2"],
+      "fedora": {
+        "dev": ["SDL2-devel"],
+        "runtime": ["SDL2"]
+      },
+      "void": {
+        "dev": ["SDL2-devel"],
+        "runtime": ["SDL2"]
+      }
+    },
+    "openal": {
+      "description": "OpenAL audio library",
+      "debian": {
+        "dev": ["libopenal-dev"],
+        "runtime": ["libopenal1"]
+      },
+      "arch": ["openal"],
+      "fedora": {
+        "dev": ["openal-soft-devel"],
+        "runtime": ["openal-soft"]
+      },
+      "void": {
+        "dev": ["libopenal-devel"],
+        "runtime": ["libopenal"]
+      }
+    }
+  }
+}
