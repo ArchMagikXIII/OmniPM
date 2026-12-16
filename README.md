@@ -178,7 +178,9 @@ omni remove                    # list tracked installs (source builds + converte
 omni remove -U recent          # remove the last tracked install
 omni versions ripgrep          # list versions across Debian/Arch/Fedora/Void
 omni convert package.deb --install  # convert a .deb into a native Arch package and install it
+omni convert package.rpm --install  # convert an RPM into a native Arch package and install it
 omni install package.deb       # same conversion flow, via install
+omni install package.rpm       # RPM conversion flow, via install
 omni install https://example.com/package.deb  # download, convert, and install
 omni install fortunes-debian-hints --deb  # fetch by name from Debian, convert, install
 omni install fortunes-debian-hints  # auto: no Arch equivalent -> fetch Debian .deb, convert, install
@@ -189,7 +191,7 @@ omni install fortunes-debian-hints  # auto: no Arch equivalent -> fetch Debian .
 1. **Exact local package check** (for host installs): asks the native manager/AUR helper for the exact package before using ranked search results.
 2. **Local mappings** (`omni/mappings.py` + bundled `omni/data/mappings.json` / `~/.config/omnipkg/mappings.json`) for common name differences (e.g. `libssl-dev` <-> `openssl-devel`). Fuzzy mapping matches are reported as medium confidence.
 3. **Repology lookup** (when online and cached) to find the canonical project and the installable **binary** package name in the target distro repos (Debian/Arch/AUR/Fedora/Void). Stable release repos are preferred over unstable/rawhide/backports.
-4. **Foreign package conversion** when the input is a `.deb` file/URL (`omni install <file.deb>`), when requested by name (`omni install <pkg> --deb`, fetched from Debian’s pool), or automatically when a package has no Arch equivalent: builds a native Arch package with mapped dependencies and installs it through pacman.
+4. **Foreign package conversion** when the input is a `.deb`/`.rpm` file or URL (`omni install <file.deb|file.rpm>`), when requested by name (`omni install <pkg> --deb`, fetched from Debian’s pool), or automatically when a package has no Arch equivalent: builds a native Arch package with mapped dependencies and installs it through pacman.
 5. **Source-build fallback** when no verified native equivalent exists, or directly with `omni install -U <url>`.
 6. **Heuristic result** for display/translation output when nothing is confirmed; install treats this as unresolved rather than passing a guessed name to the host manager.
 
@@ -244,7 +246,7 @@ tests/                # Unit tests
 - Package name translation is not always 1:1 (binary vs source packages, split packages, different naming conventions).
 - Repology provides cross-distro index data, but not every package/repo is perfectly represented.
 - Installing packages still depends on the native package manager and your system's configured repos.
-- `omni convert` handles Debian → Arch conversion (metadata, mapped dependencies/provides including soname libraries e.g. `libgit2-1.9` → `libgit2`, usrmerge, gzipped `.MTREE`, simple maintainer scripts) and is proven end-to-end for a data package (`fortunes-debian-hints`), a tiny gcc-compiled binary, and Debian’s `bat` binary (`batcat` runs, `pacman -Qkk` clean). Complex maintainer scripts (debconf/ucf/systemd helpers, `$1`-conditional logic) are skipped with a warning and need a manual port; larger binaries may still fail if their libraries/paths are incompatible.
+- `omni convert` handles Debian/RPM → Arch conversion (metadata, mapped dependencies/provides including soname libraries e.g. `libgit2-1.9` → `libgit2` and ELF sonames like `libncurses.so.6` → `ncurses`, usrmerge, gzipped `.MTREE`, simple maintainer scripts/scriptlets) and is proven end-to-end for a Debian data package (`fortunes-debian-hints`), a tiny gcc-compiled binary, Debian’s `bat` binary, and Fedora’s `hello` RPM (`Hello, world!`, `pacman -Qkk` clean). Complex scripts (debconf/ucf/systemd helpers, `$1`-conditional logic) are skipped with a warning and need a manual port; binaries may still fail if their libraries are incompatible (e.g. Fedora’s `sl` needs narrow `libncurses.so.6`, which Arch doesn’t ship). Source RPMs (`.src.rpm`) are rejected.
 - Source builds are best-effort and depend on the upstream build system and dependencies being discoverable.
 
 ## License

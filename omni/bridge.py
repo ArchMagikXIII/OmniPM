@@ -383,9 +383,11 @@ def record_converted_install(
     installed_files: Optional[List[str]] = None,
     debian_name: Optional[str] = None,
     debian_url: Optional[str] = None,
+    source_kind: str = "deb",
 ) -> None:
     entry = {
         "type": "converted",
+        "source_kind": source_kind,
         "project": pkgname,
         "pacman_name": pkgname,
         "pkgver": pkgver,

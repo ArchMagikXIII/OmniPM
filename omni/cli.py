@@ -568,13 +568,16 @@ def cmd_install(args: argparse.Namespace) -> int:
     target_family = _target_family_from_args(args, info.distro_family)
     source_family = _source_family_from_args(args)
 
-    # Debian package input: convert to a native Arch package and install it
-    # through pacman (on Arch hosts). This is the foreign-package path for
-    # packages that only exist as .deb files.
-    deb_input = source_url if _is_deb_input(source_url) else args.package if _is_deb_input(args.package) else None
-    if deb_input:
+    # Foreign package input (.deb/.rpm): convert to a native Arch package
+    # and install it through pacman (on Arch hosts).
+    foreign_input = None
+    for cand in (source_url, args.package):
+        if _is_deb_input(cand) or _is_rpm_input(cand):
+            foreign_input = cand
+            break
+    if foreign_input:
         return _convert_and_maybe_install(
-            deb_input,
+            foreign_input,
             out_dir=getattr(args, "out", None),
             install=True,
             yes=bool(args.yes or direct_source_mode),
@@ -997,8 +1000,13 @@ def _upgrade_converted_installs() -> List[str]:
     for entry in list_installs():
         if entry.get("type") != "converted":
             continue
+        if entry.get("source_kind") == "rpm":
+            continue  # RPM-upgrade tracking is not implemented yet
         pacman_name = str(entry.get("pacman_name") or entry.get("project") or "")
-        deb_name = str(entry.get("debian_name") or pacman_name or "")
+        source_url = str(entry.get("source_url") or "")
+        deb_name = str(entry.get("debian_name") or "")
+        if not deb_name and source_url.lower().split("?", 1)[0].endswith(".deb"):
+            deb_name = pacman_name
         if not pacman_name or not deb_name:
             continue
         try:
@@ -1155,6 +1163,13 @@ def _is_deb_input(value: Optional[str]) -> bool:
     return clean.endswith(".deb")
 
 
+def _is_rpm_input(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    clean = value.split("?", 1)[0].split("#", 1)[0].strip().lower()
+    return clean.endswith(".rpm")
+
+
 def _pacman_file_list(pkgname: str) -> List[str]:
     if not pkgname or shutil.which("pacman") is None:
         return []
@@ -1183,11 +1198,13 @@ def _convert_and_maybe_install(
     debian_name: Optional[str] = None,
     debian_url: Optional[str] = None,
 ) -> int:
-    from .convert import convert_deb_to_arch_package
+    from .convert import convert_deb_to_arch_package, convert_rpm_to_arch_package
 
-    out = convert_deb_to_arch_package(src, out_dir=out_dir)
+    converter = convert_rpm_to_arch_package if _is_rpm_input(src) else convert_deb_to_arch_package
+    out = converter(src, out_dir=out_dir)
     payload = {
-        "mode": "converted-deb-arch",
+        "mode": f"converted-{out.source_kind}-arch",
+        "source_kind": out.source_kind,
         "source": src,
         "ok": out.ok,
         "error": out.error,
@@ -1250,6 +1267,7 @@ def _convert_and_maybe_install(
             _pacman_file_list(out.pkgname or ""),
             debian_name=debian_name,
             debian_url=debian_url,
+            source_kind=out.source_kind,
         )
         print("Recorded converted install for `omni remove`.")
     except Exception:
@@ -1583,8 +1601,8 @@ def build_parser() -> argparse.ArgumentParser:
     su = sub.add_parser("self-update", help="Update Omni (git pull / pipx refresh)")
     su.set_defaults(func=cmd_self_update)
 
-    cv = sub.add_parser("convert", help="Convert a foreign package (currently .deb -> Arch) into a host-native package")
-    cv.add_argument("file", help="Path or URL of package file (e.g. package.deb or https://.../package.deb)")
+    cv = sub.add_parser("convert", help="Convert a foreign package (.deb or .rpm -> Arch) into a host-native package")
+    cv.add_argument("file", help="Path or URL of package file (e.g. package.deb, package.rpm, or https://.../package.rpm)")
     cv.add_argument("--out", help="Output directory")
     cv.add_argument("--deb", action="store_true", help="Treat the argument as a Debian package name to fetch and convert")
     cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman)")

@@ -116,6 +116,7 @@ class ConvertResult:
     pkgname: Optional[str] = None
     pkgver: Optional[str] = None
     arch: Optional[str] = None
+    source_kind: str = "deb"
     depends: List[str] = field(default_factory=list)
     optdepends: List[str] = field(default_factory=list)
     provides: List[str] = field(default_factory=list)
@@ -689,15 +690,42 @@ def fetch_debian_package_by_name(
     return None
 
 
-def _download_deb(url: str, out_dir: str) -> str:
-    name = os.path.basename(urllib.parse.urlparse(url).path) or "package.deb"
-    if not name.endswith(".deb"):
-        name += ".deb"
+def _download_file(url: str, out_dir: str) -> str:
+    name = os.path.basename(urllib.parse.urlparse(url).path) or "package.pkg"
+    if not (name.endswith(".deb") or name.endswith(".rpm")):
+        name += ".pkg"
     dest = os.path.join(out_dir, name)
     req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
     with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as f:
         shutil.copyfileobj(resp, f)
     return dest
+
+
+def _download_deb(url: str, out_dir: str) -> str:
+    return _download_file(url, out_dir)
+
+
+def _archive_package(
+    pkgroot: str, out_dir: str, pkgname: str, pkgver: str, arch: str
+) -> Tuple[Optional[str], Optional[str], bool]:
+    """Create a pacman package archive from pkgroot. Returns (path, error, used_fallback)."""
+    pkgfile = os.path.join(out_dir, f"{pkgname}-{pkgver}-{arch}.pkg.tar.zst")
+    top_entries = sorted(os.listdir(pkgroot))
+    order = {".BUILDINFO": 0, ".MTREE": 1, ".PKGINFO": 2, ".INSTALL": 3}
+    top_entries.sort(key=lambda e: (order.get(e, 4), e))
+    code, _out, err = _run(["bsdtar", "--zstd", "-cf", pkgfile, "-C", pkgroot, *top_entries])
+    if code == 0:
+        return pkgfile, None, False
+    pkgfile2 = os.path.join(out_dir, f"{pkgname}-{pkgver}-{arch}.pkg.tar")
+    code2, _out2, err2 = _run(["bsdtar", "-cf", pkgfile2, "-C", pkgroot, *top_entries])
+    if code2 != 0:
+        return (
+            None,
+            f"Failed to create package: {err.decode('utf-8', 'ignore').strip()[-300:]} / "
+            f"{err2.decode('utf-8', 'ignore').strip()[-300:]}",
+            False,
+        )
+    return pkgfile2, None, True
 
 
 def convert_deb_to_arch_package(
@@ -898,21 +926,11 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
         if not _write_mtree(pkgroot, builddate):
             res.notes.append("Warning: could not generate .MTREE (package still contains .PKGINFO/.BUILDINFO).")
 
-        pkgfile = os.path.join(out_dir, f"{pkgname}-{pkgver}-{arch}.pkg.tar.zst")
-        top_entries = sorted(os.listdir(pkgroot))
-        order = {".BUILDINFO": 0, ".MTREE": 1, ".PKGINFO": 2, ".INSTALL": 3}
-        top_entries.sort(key=lambda e: (order.get(e, 4), e))
-        code, _nout, err = _run(["bsdtar", "--zstd", "-cf", pkgfile, "-C", pkgroot, *top_entries])
-        if code != 0:
-            pkgfile2 = os.path.join(out_dir, f"{pkgname}-{pkgver}-{arch}.pkg.tar")
-            code2, _nout2, err2 = _run(["bsdtar", "-cf", pkgfile2, "-C", pkgroot, *top_entries])
-            if code2 != 0:
-                res.error = (
-                    f"Failed to create package: {err.decode('utf-8', 'ignore').strip()[-300:]} / "
-                    f"{err2.decode('utf-8', 'ignore').strip()[-300:]}"
-                )
-                return res
-            pkgfile = pkgfile2
+        pkgfile, archive_error, used_fallback = _archive_package(pkgroot, out_dir, pkgname, pkgver, arch)
+        if archive_error or not pkgfile:
+            res.error = archive_error or "Failed to create package."
+            return res
+        if used_fallback:
             res.notes.append("Created uncompressed .pkg.tar (bsdtar --zstd unavailable).")
 
         res.ok = True
@@ -921,4 +939,514 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
         res.notes.append(f"Converted {pkgname} ({deb_arch}) -> {arch} pacman package")
         if not kept_scripts and not skipped_scripts:
             res.notes.append("No maintainer scripts required translation.")
+        return res
+
+
+# ---------------------------------------------------------------------------
+# RPM -> Arch conversion
+# ---------------------------------------------------------------------------
+
+# RPM header tags used by the converter.
+_RPM_NAME = 1000
+_RPM_VERSION = 1001
+_RPM_RELEASE = 1002
+_RPM_SUMMARY = 1004
+_RPM_SIZE = 1009
+_RPM_LICENSE = 1014
+_RPM_URL = 1020
+_RPM_ARCH = 1022
+_RPM_PREIN = 1023
+_RPM_POSTIN = 1024
+_RPM_PREUN = 1025
+_RPM_POSTUN = 1026
+_RPM_PROVIDENAME = 1047
+_RPM_REQUIREFLAGS = 1048
+_RPM_REQUIRENAME = 1049
+_RPM_REQUIREVERSION = 1050
+_RPM_PROVIDEFLAGS = 1112
+_RPM_PROVIDEVERSION = 1113
+
+_RPM_SONAME_DEP = {
+    "libc": "glibc",
+    "libm": "glibc",
+    "libpthread": "glibc",
+    "libdl": "glibc",
+    "librt": "glibc",
+    "libutil": "glibc",
+    "libstdc++": "gcc-libs",
+    "libgcc_s": "gcc-libs",
+    "libssl": "openssl",
+    "libcrypto": "openssl",
+    "libz": "zlib",
+    "libbz2": "bzip2",
+    "liblzma": "xz",
+    "libncurses": "ncurses",
+    "libncursesw": "ncurses",
+    "libtinfo": "ncurses",
+    "libreadline": "readline",
+    "libhistory": "readline",
+    "libffi": "libffi",
+    "libcurl": "curl",
+    "libgit2": "libgit2",
+    "libpng": "libpng",
+    "libpng16": "libpng",
+    "libjpeg": "libjpeg-turbo",
+    "libturbojpeg": "libjpeg-turbo",
+    "libfreetype": "freetype2",
+    "libfontconfig": "fontconfig",
+    "libexpat": "expat",
+    "libxml2": "libxml2",
+    "libsqlite3": "sqlite",
+    "libsystemd": "systemd-libs",
+    "libdbus-1": "dbus",
+    "libcap": "libcap",
+    "liblz4": "lz4",
+    "libzstd": "zstd",
+    "libbrotlidec": "brotli",
+    "libbrotlicommon": "brotli",
+    "libbrotlienc": "brotli",
+    "libudev": "systemd-libs",
+    "libblkid": "util-linux-libs",
+    "libmount": "util-linux-libs",
+    "libuuid": "util-linux-libs",
+    "libpcre2-8": "pcre2",
+    "libpcre": "pcre",
+    "libselinux": "libselinux",
+    "libargon2": "libargon2",
+    "libcryptsetup": "cryptsetup",
+    "libdevmapper": "device-mapper",
+    "libgpgme": "gpgme",
+    "libassuan": "libassuan",
+    "libgcrypt": "libgcrypt",
+    "libgpg-error": "libgpg-error",
+    "libsodium": "libsodium",
+    "liblzma": "xz",
+}
+
+
+def _rpm_parse_header(data: bytes, offset: int):
+    import struct as _struct
+
+    if data[offset : offset + 3] != bytes.fromhex("8eade8"):
+        raise ValueError(f"Bad RPM header magic at offset {offset}")
+    nindex, hlen = _struct.unpack_from(">II", data, offset + 8)
+    entries = []
+    for i in range(nindex):
+        tag, typ, o, cnt = _struct.unpack_from(">IIII", data, offset + 16 + i * 16)
+        entries.append((tag, typ, o, cnt))
+    store_off = offset + 16 + nindex * 16
+    store = data[store_off : store_off + hlen]
+    return entries, store, store_off + hlen
+
+
+def _rpm_decode(typ: int, store: bytes, off: int, cnt: int):
+    import struct as _struct
+
+    if typ == 6:  # STRING
+        end = store.index(b"\x00", off)
+        return store[off:end].decode("utf-8", "ignore")
+    if typ in (8, 9):  # STRING_ARRAY / I18NSTRING
+        vals: List[str] = []
+        p = off
+        for _ in range(cnt):
+            end = store.index(b"\x00", p)
+            vals.append(store[p:end].decode("utf-8", "ignore"))
+            p = end + 1
+        return vals
+    if typ == 4:
+        return list(_struct.unpack_from(f">{cnt}I", store, off))
+    if typ == 5:
+        return list(_struct.unpack_from(f">{cnt}Q", store, off))
+    if typ == 3:
+        return list(_struct.unpack_from(f">{cnt}H", store, off))
+    if typ == 2:
+        return list(store[off : off + cnt])
+    if typ == 7:
+        return f"<bin {cnt} bytes>"
+    return None
+
+
+def parse_rpm_header(data: bytes) -> Tuple[Dict[int, object], int]:
+    """Parse an RPM file's main header. Returns (tags, payload_offset)."""
+    if len(data) < 96 or data[:4] != b"\xed\xab\xee\xdb":
+        raise ValueError("Not an RPM file (bad lead magic)")
+    _sig_entries, _sig_store, sig_end = _rpm_parse_header(data, 96)
+    # Signature header is padded to an 8-byte boundary.
+    main_off = 96 + ((sig_end - 96 + 7) // 8) * 8
+    entries, store, payload_off = _rpm_parse_header(data, main_off)
+    tags: Dict[int, object] = {}
+    for tag, typ, o, cnt in entries:
+        try:
+            tags[tag] = _rpm_decode(typ, store, o, cnt)
+        except Exception:
+            continue
+    return tags, payload_off
+
+
+def _rpm_first_str(tags: Dict[int, object], tag: int, default: str = "") -> str:
+    v = tags.get(tag)
+    if isinstance(v, list):
+        return str(v[0]) if v else default
+    return str(v) if v is not None else default
+
+
+def _rpm_str_list(tags: Dict[int, object], tag: int) -> List[str]:
+    v = tags.get(tag)
+    if isinstance(v, list):
+        return [str(x) for x in v]
+    if isinstance(v, str) and v:
+        return [v]
+    return []
+
+
+def _rpm_int_list(tags: Dict[int, object], tag: int) -> List[int]:
+    v = tags.get(tag)
+    if isinstance(v, list):
+        out: List[int] = []
+        for x in v:
+            try:
+                out.append(int(x))  # type: ignore[arg-type]
+            except Exception:
+                out.append(0)
+        return out
+    if isinstance(v, int):
+        return [v]
+    return []
+
+
+def _map_rpm_plain_name(name: str, mappings: Optional[Dict[str, object]] = None) -> List[str]:
+    n = (name or "").strip().lower()
+    if not n:
+        return []
+    if n in _RPM_SONAME_DEP:
+        return [_RPM_SONAME_DEP[n]]
+    if n in DEB_TO_ARCH_DEP:
+        return [DEB_TO_ARCH_DEP[n]]
+    if mappings:
+        try:
+            from .mappings import translate_with_mappings
+
+            _canon, candidates, _desc = translate_with_mappings(mappings, n, "fedora", "arch", profile="runtime")
+            if candidates:
+                return candidates
+        except Exception:
+            pass
+    return [n]
+
+
+def _rpm_dep_to_arch(raw: str, mappings) -> Optional[Tuple[str, bool]]:
+    """Map one RPM requirement name to (arch_name, is_soname). None means skip."""
+    name = (raw or "").strip()
+    if not name or name.startswith("rpmlib(") or name.startswith("/"):
+        return None
+    if any(ch in name for ch in (" ", "<", ">")):
+        return None  # rich/boolean deps are not directly portable
+    base = name.split("(", 1)[0].strip()
+    if not base or base.startswith("rpmlib") or base.lower() == "rtld":
+        return None
+    m = re.match(r"^(.+?)\.so(?:\.\d+(?:\.\d+)*)?$", base)
+    if m:
+        libbase = m.group(1).strip().lower()
+        if libbase in _RPM_SONAME_DEP:
+            return _RPM_SONAME_DEP[libbase], True
+        cands = _map_rpm_plain_name(libbase, mappings)
+        return (cands[0], True) if cands else None
+    cands = _map_rpm_plain_name(base, mappings)
+    return (cands[0], False) if cands else None
+
+
+def _map_rpm_dependencies(
+    names: List[str], flags_list: List[int], versions: List[str], mappings
+) -> Tuple[List[str], List[str]]:
+    depends: List[str] = []
+    skipped: List[str] = []
+    sense_map = {8: "=", 12: ">=", 10: "<=", 4: ">", 2: "<"}
+    for i, raw in enumerate(names):
+        mapped = _rpm_dep_to_arch(raw, mappings)
+        if mapped is None:
+            if raw and not raw.strip().startswith(("rpmlib(", "rtld(")):
+                skipped.append(raw.strip())
+            continue
+        arch_name, is_soname = mapped
+        dep = arch_name
+        if not is_soname and i < len(versions) and versions[i]:
+            flag = flags_list[i] if i < len(flags_list) else 0
+            op = sense_map.get(flag & 0xF, "")
+            if op:
+                dep = f"{arch_name}{op}{_sanitize_version(versions[i])}"
+        if dep not in depends:
+            depends.append(dep)
+    return depends, skipped
+
+
+def _map_rpm_provides(names: List[str], mappings, pkgname: str) -> List[str]:
+    provides: List[str] = []
+    for raw in names:
+        name = (raw or "").strip()
+        if not name or "(" in name or ".so" in name or name.startswith("/") or name.startswith("rpmlib("):
+            continue
+        cands = _map_rpm_plain_name(name, mappings)
+        if not cands:
+            continue
+        cand = cands[0]
+        if cand and cand != pkgname and cand not in provides:
+            provides.append(cand)
+    return provides
+
+
+def _translate_rpm_scripts(tags: Dict[int, object]) -> Tuple[Optional[str], List[str], List[str]]:
+    bodies: Dict[str, str] = {}
+    skipped: List[str] = []
+    field_map = {_RPM_PREIN: "preinst", _RPM_POSTIN: "postinst", _RPM_PREUN: "prerm", _RPM_POSTUN: "postrm"}
+    skip_markers = ("update-ca-trust", "debconf", "%{", "/sbin/ldconfig")
+    for tag, label in field_map.items():
+        body = _rpm_first_str(tags, tag, "")
+        if not body.strip():
+            continue
+        if _script_body_is_trivial(body):
+            continue
+        if any(marker in body for marker in skip_markers) or re.search(r"\$1[^\n]*( -eq | -ne | -gt | -lt )", body):
+            skipped.append(label)
+            continue
+        bodies[label] = _strip_shebang(body)
+    if not bodies:
+        return None, [], skipped
+
+    def fn(fname: str, *bs: str) -> str:
+        chunks = [f"{fname}() {{"]
+        for b in bs:
+            for line in b.splitlines():
+                chunks.append(f"    {line}" if line.strip() else "")
+        chunks.append("}")
+        chunks.append("")
+        return "\n".join(chunks)
+
+    parts: List[str] = []
+    if "preinst" in bodies:
+        parts.append(fn("pre_install", bodies["preinst"]))
+    if "postinst" in bodies:
+        parts.append(fn("post_install", bodies["postinst"]))
+    pre_up = [bodies[k] for k in ("preinst", "prerm") if k in bodies]
+    if pre_up:
+        parts.append(fn("pre_upgrade", *pre_up))
+    post_up = [bodies[k] for k in ("postinst", "postrm") if k in bodies]
+    if post_up:
+        parts.append(fn("post_upgrade", *post_up))
+    if "prerm" in bodies:
+        parts.append(fn("pre_remove", bodies["prerm"]))
+    if "postrm" in bodies:
+        parts.append(fn("post_remove", bodies["postrm"]))
+    return "\n".join(parts).strip() + "\n", sorted(bodies.keys()), skipped
+
+
+def _extract_rpm_payload(rpm_path: str, pkgroot: str) -> Tuple[bool, str]:
+    code, _out, err = _run(["bsdtar", "-xf", os.path.abspath(rpm_path), "-C", pkgroot])
+    if code == 0:
+        return True, ""
+    if _which("rpm2cpio"):
+        code2, cpio, err2 = _run(["rpm2cpio", os.path.abspath(rpm_path)])
+        if code2 == 0 and cpio:
+            code3, _o3, err3 = _run(["bsdtar", "-xf", "-", "-C", pkgroot], input_data=cpio)
+            if code3 == 0:
+                return True, ""
+            return False, err3.decode("utf-8", "ignore").strip()[-400:]
+        return False, err2.decode("utf-8", "ignore").strip()[-400:]
+    return False, err.decode("utf-8", "ignore").strip()[-400:]
+
+
+def _map_rpm_arch(rpm_arch: str) -> Tuple[str, bool]:
+    m = {
+        "x86_64": ("x86_64", True),
+        "noarch": ("any", True),
+        "aarch64": ("aarch64", True),
+        "i386": ("i686", True),
+        "i586": ("i686", True),
+        "i686": ("i686", True),
+        "armhfp": ("armv7h", True),
+        "armv7hl": ("armv7h", True),
+        "ppc64le": ("ppc64le", True),
+        "s390x": ("s390x", True),
+        "src": ("src", False),
+    }
+    return m.get((rpm_arch or "").strip().lower(), ("x86_64", False))
+
+
+def convert_rpm_to_arch_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:
+    """Convert a local .rpm path or http(s) .rpm URL into an Arch package file."""
+    is_url = source.startswith(("http://", "https://"))
+    out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
+    os.makedirs(out_dir, exist_ok=True)
+    if is_url:
+        try:
+            local = _download_file(source, out_dir)
+        except Exception as e:
+            return ConvertResult(ok=False, source=source, source_kind="rpm", error=f"Download failed: {e}")
+        return _convert_local_rpm(local, out_dir, source_label=source)
+    return _convert_local_rpm(source, out_dir, source_label=source)
+
+
+def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] = None) -> ConvertResult:
+    res = ConvertResult(ok=False, source=source_label or rpm_path, source_kind="rpm")
+    if not os.path.exists(rpm_path):
+        res.error = f"File not found: {rpm_path}"
+        return res
+    if not _which("bsdtar") and not _which("rpm2cpio"):
+        res.error = "Required tool missing: bsdtar (or rpm2cpio)"
+        return res
+
+    try:
+        with open(rpm_path, "rb") as f:
+            data = f.read()
+        tags, _payload_off = parse_rpm_header(data)
+    except Exception as e:
+        res.error = f"Failed to parse RPM header: {e}"
+        return res
+
+    pkgname = _single_line(_rpm_first_str(tags, _RPM_NAME, "")).lower()
+    version = _rpm_first_str(tags, _RPM_VERSION, "").strip()
+    release = _rpm_first_str(tags, _RPM_RELEASE, "").strip()
+    rpm_arch_raw = _rpm_first_str(tags, _RPM_ARCH, "").strip()
+    arch, arch_ok = _map_rpm_arch(rpm_arch_raw)
+    desc = _single_line(_rpm_first_str(tags, _RPM_SUMMARY, "") or pkgname) or pkgname
+    url = _single_line(_rpm_first_str(tags, _RPM_URL, ""))
+    license_text = _single_line(_rpm_first_str(tags, _RPM_LICENSE, ""))
+    src_name = _rpm_first_str(tags, 1044, "")
+
+    if not _PKGNAME_RE.match(pkgname):
+        res.error = f"Invalid RPM package name for conversion: {pkgname!r}"
+        return res
+    if not version:
+        res.error = "RPM header missing Version."
+        return res
+    if rpm_arch_raw.lower() == "src" or (src_name and rpm_path.lower().endswith(".src.rpm")):
+        res.error = "Source RPMs are not supported (binary RPM required)."
+        return res
+
+    pkgver_core = _sanitize_version(version)
+    if release:
+        pkgver_core = f"{pkgver_core}.{_sanitize_version(release)}"
+    pkgver = f"{pkgver_core}-1"
+    res.pkgname = pkgname
+    res.pkgver = pkgver
+    res.arch = arch
+    if not arch_ok:
+        res.notes.append(f"Unknown RPM architecture {rpm_arch_raw!r}; assuming x86_64.")
+
+    try:
+        from .mappings import load_mappings
+
+        mappings = load_mappings()
+    except Exception:
+        mappings = {}
+
+    with tempfile.TemporaryDirectory(prefix="omni-rpm-") as td:
+        pkgroot = os.path.join(td, "pkgroot")
+        os.makedirs(pkgroot)
+        ok, extract_err = _extract_rpm_payload(rpm_path, pkgroot)
+        if not ok:
+            res.error = f"Failed to extract RPM payload: {extract_err}"
+            return res
+
+        # Fedora/RHEL ship debuginfo link files under .build-id; Arch does
+        # not use them, so drop that directory from the converted package.
+        build_id_dir = os.path.join(pkgroot, "usr", "lib", ".build-id")
+        if os.path.isdir(build_id_dir):
+            shutil.rmtree(build_id_dir, ignore_errors=True)
+            res.notes.append("Dropped Fedora .build-id link directory (not used on Arch).")
+
+        res.notes.extend(_usrmerge(pkgroot))
+
+        depends, skipped_deps = _map_rpm_dependencies(
+            _rpm_str_list(tags, _RPM_REQUIRENAME),
+            _rpm_int_list(tags, _RPM_REQUIREFLAGS),
+            _rpm_str_list(tags, _RPM_REQUIREVERSION),
+            mappings,
+        )
+        provides = _map_rpm_provides(_rpm_str_list(tags, _RPM_PROVIDENAME), mappings, pkgname)
+        res.depends = depends
+        res.provides = provides
+        if skipped_deps:
+            res.notes.append(f"Skipped RPM dependencies (not portable): {', '.join(skipped_deps[:8])}")
+
+        install_text, kept_scripts, skipped_scripts = _translate_rpm_scripts(tags)
+        res.scripts = kept_scripts
+        if install_text:
+            with open(os.path.join(pkgroot, ".INSTALL"), "w", encoding="utf-8") as f:
+                f.write(install_text)
+            res.notes.append(f"Translated RPM scriptlets to .INSTALL: {', '.join(kept_scripts)}")
+        if skipped_scripts:
+            res.notes.append(
+                f"Skipped RPM scriptlets (need manual Arch port): {', '.join(skipped_scripts)}"
+            )
+
+        size_list = _rpm_int_list(tags, _RPM_SIZE)
+        size_bytes = size_list[0] if size_list and size_list[0] > 0 else 0
+        if not size_bytes:
+            for root, _dirs, files in os.walk(pkgroot):
+                for fname in files:
+                    p = os.path.join(root, fname)
+                    if os.path.islink(p):
+                        continue
+                    try:
+                        size_bytes += os.path.getsize(p)
+                    except OSError:
+                        pass
+
+        builddate = int(time.time())
+        packager = "OmniPM Convert (from RPM)"
+        pkginfo_lines = [
+            f"pkgname = {pkgname}",
+            f"pkgbase = {pkgname}",
+            "xdata = pkgtype=pkg",
+            f"pkgver = {pkgver}",
+            f"pkgdesc = {desc}",
+        ]
+        if url:
+            pkginfo_lines.append(f"url = {url}")
+        pkginfo_lines.extend(
+            [
+                f"builddate = {builddate}",
+                f"packager = {packager}",
+                f"size = {size_bytes}",
+                f"arch = {arch}",
+                f"license = {license_text or 'unknown'}",
+            ]
+        )
+        for dep in depends:
+            pkginfo_lines.append(f"depend = {dep}")
+        for prov in provides:
+            pkginfo_lines.append(f"provides = {prov}")
+        with open(os.path.join(pkgroot, ".PKGINFO"), "w", encoding="utf-8") as f:
+            f.write("\n".join(pkginfo_lines) + "\n")
+
+        buildinfo_lines = [
+            "format = 2",
+            f"pkgname = {pkgname}",
+            f"pkgbase = {pkgname}",
+            f"pkgver = {pkgver}",
+            f"pkgarch = {arch}",
+            f"packager = {packager}",
+            f"builddate = {builddate}",
+            f"buildtool = omnipm",
+            f"buildtoolver = {__version__}",
+        ]
+        with open(os.path.join(pkgroot, ".BUILDINFO"), "w", encoding="utf-8") as f:
+            f.write("\n".join(buildinfo_lines) + "\n")
+
+        if not _write_mtree(pkgroot, builddate):
+            res.notes.append("Warning: could not generate .MTREE (package still contains .PKGINFO/.BUILDINFO).")
+
+        pkgfile, archive_error, used_fallback = _archive_package(pkgroot, out_dir, pkgname, pkgver, arch)
+        if archive_error or not pkgfile:
+            res.error = archive_error or "Failed to create package."
+            return res
+        if used_fallback:
+            res.notes.append("Created uncompressed .pkg.tar (bsdtar --zstd unavailable).")
+
+        res.ok = True
+        res.target_package = pkgfile
+        res.install_path = pkgfile
+        res.notes.append(f"Converted {pkgname} ({rpm_arch_raw}) -> {arch} pacman package")
+        if not kept_scripts and not skipped_scripts:
+            res.notes.append("No RPM scriptlets required translation.")
         return res

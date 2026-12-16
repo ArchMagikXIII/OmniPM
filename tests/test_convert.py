@@ -2,6 +2,7 @@ import gzip
 import io
 import os
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -11,16 +12,19 @@ from unittest import mock
 
 from omni import bridge
 from omni.cli import _is_deb_input
-from omni.cli import _upgrade_converted_installs
+from omni.cli import _is_rpm_input, _upgrade_converted_installs
 from omni.convert import (
     _choose_debian_entry,
     _map_dependency_field,
+    _map_rpm_dependencies,
     _parse_dep_alternatives,
     _parse_packages_index,
     _sanitize_version,
     _translate_maintainer_scripts,
     convert_deb_to_arch_package,
+    convert_rpm_to_arch_package,
     is_newer_debian_version,
+    parse_rpm_header,
 )
 from omni.mappings import load_mappings
 
@@ -96,6 +100,66 @@ def _make_deb(path: Path) -> None:
         ]
     )
     path.write_bytes(deb)
+
+
+def _rpm_header_bytes(entries):
+    store = bytearray()
+    index = []
+    for tag, typ, count, encoded in entries:
+        offset = len(store)
+        store += encoded
+        index.append(struct.pack(">IIII", tag, typ, offset, count))
+    intro = bytes.fromhex("8eade80100000000") + struct.pack(">II", len(index), len(store))
+    return intro + b"".join(index) + bytes(store)
+
+
+def _make_rpm(path: Path, payload_cpio: bytes) -> bytes:
+    def s(v: str) -> bytes:
+        return v.encode() + b"\x00"
+
+    def arr(vals) -> bytes:
+        return b"\x00".join(v.encode() for v in vals) + b"\x00"
+
+    lead = (
+        b"\xed\xab\xee\xdb"
+        + bytes([3, 0])
+        + struct.pack(">HH", 0, 1)
+        + b"hello-rpm".ljust(66, b"\x00")
+        + struct.pack(">HH", 1, 5)
+        + b"\x00" * 16
+    )
+    assert len(lead) == 96
+    sig = _rpm_header_bytes([(62, 7, 16, b"\x00" * 16)])
+    sig += b"\x00" * ((-len(sig)) % 8)
+    requires = [
+        "libc.so.6()(64bit)",
+        "libncurses.so.6()(64bit)",
+        "rpmlib(FileDigests)",
+        "rtld(GNU_HASH)",
+        "hello-dep",
+    ]
+    main = _rpm_header_bytes(
+        [
+            (1000, 6, 1, s("hello-rpm")),
+            (1001, 6, 1, s("1.0")),
+            (1002, 6, 1, s("1.fc42")),
+            (1004, 9, 1, s("Test RPM package")),
+            (1009, 4, 1, struct.pack(">I", 1234)),
+            (1014, 6, 1, s("MIT")),
+            (1020, 6, 1, s("https://example.com/hello-rpm")),
+            (1022, 6, 1, s("x86_64")),
+            (1024, 6, 1, s("echo installed\n")),
+            (1047, 8, 1, arr(["hello-rpm"])),
+            (1048, 4, len(requires), struct.pack(">5I", 16384, 16384, 16777226, 16384, 8)),
+            (1049, 8, len(requires), arr(requires)),
+            (1050, 8, len(requires), arr(["", "", "4.0-1", "", "2.0"])),
+            (1112, 4, 1, struct.pack(">I", 8)),
+            (1113, 8, 1, arr(["1.0-1.fc42"])),
+        ]
+    )
+    data = lead + sig + main + payload_cpio
+    path.write_bytes(data)
+    return data
 
 
 @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required for converter integration test")
@@ -242,6 +306,81 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertTrue(installed.exists())
             run = subprocess.run([str(installed)], capture_output=True, text=True, check=True)
             self.assertIn("hello converted", run.stdout)
+
+
+@unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required for RPM converter test")
+class TestConvertRpmToArch(unittest.TestCase):
+    def test_is_rpm_input(self):
+        self.assertTrue(_is_rpm_input("https://example.com/x.rpm?dl=1"))
+        self.assertTrue(_is_rpm_input("/tmp/x.rpm"))
+        self.assertFalse(_is_rpm_input("ripgrep"))
+
+    def test_rpm_dependency_mapping(self):
+        deps, skipped = _map_rpm_dependencies(
+            [
+                "libc.so.6()(64bit)",
+                "libssl.so.3()(64bit)",
+                "rpmlib(FileDigests)",
+                "rtld(GNU_HASH)",
+                "/bin/sh",
+                "hello-dep",
+            ],
+            [16384, 16384, 16777226, 16384, 0, 8],
+            ["", "", "4.0-1", "", "", "2.0"],
+            load_mappings(),
+        )
+        self.assertEqual(deps, ["glibc", "openssl", "hello-dep=2.0"])
+        self.assertIn("/bin/sh", skipped)
+        self.assertNotIn("rtld(GNU_HASH)", skipped)
+
+    def test_synthetic_rpm_converts_to_valid_arch_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            (stage / "usr/bin").mkdir(parents=True)
+            (stage / "usr/share").mkdir(parents=True)
+            binary = stage / "usr/bin/hello-rpm"
+            binary.write_bytes(b"#!/bin/sh\necho hello-rpm\n")
+            binary.chmod(0o755)
+            (stage / "usr/share/hello.txt").write_text("hello\n")
+            payload_path = root / "payload.cpio"
+            subprocess.run(
+                ["bsdtar", "--format=newc", "-cf", str(payload_path), "-C", str(stage), "."],
+                check=True,
+            )
+            rpm_path = root / "hello-rpm-1.0-1.fc42.x86_64.rpm"
+            rpm_bytes = _make_rpm(rpm_path, payload_path.read_bytes())
+
+            tags, payload_off = parse_rpm_header(rpm_bytes)
+            self.assertEqual(tags[1000], "hello-rpm")
+            self.assertEqual(rpm_bytes[payload_off : payload_off + 6], b"070701")
+
+            out_dir = root / "out"
+            result = convert_rpm_to_arch_package(str(rpm_path), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.source_kind, "rpm")
+            self.assertEqual(result.pkgname, "hello-rpm")
+            self.assertEqual(result.pkgver, "1.0.1.fc42-1")
+            self.assertEqual(result.depends, ["glibc", "ncurses", "hello-dep=2.0"])
+            self.assertIn("postinst", result.scripts)
+
+            pkg = Path(result.target_package)
+            listing = subprocess.run(
+                ["bsdtar", "-tf", str(pkg)], capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+            self.assertIn(".PKGINFO", listing)
+            self.assertIn(".MTREE", listing)
+            self.assertIn(".INSTALL", listing)
+            self.assertIn("usr/bin/hello-rpm", listing)
+
+            pkginfo = subprocess.run(
+                ["bsdtar", "-xOf", str(pkg), ".PKGINFO"], capture_output=True, text=True, check=True
+            ).stdout
+            self.assertIn("pkgname = hello-rpm", pkginfo)
+            self.assertIn("depend = glibc", pkginfo)
+            self.assertIn("depend = ncurses", pkginfo)
+            self.assertIn("depend = hello-dep=2.0", pkginfo)
+            self.assertIn("license = MIT", pkginfo)
 
 
 class TestConvertedRemoval(unittest.TestCase):
