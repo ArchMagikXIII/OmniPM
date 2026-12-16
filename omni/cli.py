@@ -714,6 +714,9 @@ def cmd_install(args: argparse.Namespace) -> int:
     print("Install command:")
     print(f"  {cmd_str}")
 
+    if args.dry_run:
+        print("Dry run: no changes made.")
+        return 0
     if not args.yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to execute.")
@@ -1060,6 +1063,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
     i.add_argument("--system", action="store_true", help="Use system-wide install for source-build fallback (may use sudo)")
     i.add_argument("--json", action="store_true", help="Output JSON (does not execute install)")
+    i.add_argument("--dry-run", action="store_true", help="Show what would be installed without executing")
     i.add_argument("-y", "--yes", action="store_true", help="Do not prompt before installing")
     i.set_defaults(func=cmd_install)
 
