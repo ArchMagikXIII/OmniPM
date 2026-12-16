@@ -493,6 +493,142 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def _deb_version_key(version: str) -> tuple:
+    v = (version or "").strip()
+    if ":" in v and v.split(":", 1)[0].isdigit():
+        v = v.split(":", 1)[1]
+    parts = re.split(r"[^0-9A-Za-z]+", v)
+    key = []
+    for p in parts:
+        if not p:
+            continue
+        key.append((0, int(p), "") if p.isdigit() else (1, 0, p))
+    return tuple(key)
+
+
+def _parse_packages_index(text: str) -> List[Dict[str, str]]:
+    entries: List[Dict[str, str]] = []
+    stanza: Dict[str, str] = {}
+    last_key: Optional[str] = None
+    for line in text.splitlines():
+        if not line.strip():
+            if stanza:
+                entries.append(stanza)
+            stanza = {}
+            last_key = None
+            continue
+        if line[:1] in (" ", "\t") and last_key:
+            stanza[last_key] = stanza.get(last_key, "") + "\n" + line.strip()
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            k = k.strip()
+            stanza[k] = v.strip()
+            last_key = k
+    if stanza:
+        entries.append(stanza)
+    return entries
+
+
+def _choose_debian_entry(
+    entries: List[Dict[str, str]], binary_name: str, preferred_arch: str
+) -> Optional[Dict[str, str]]:
+    matches = [
+        e
+        for e in entries
+        if (e.get("Package") or "").strip().lower() == binary_name.strip().lower()
+        and (e.get("Filename") or "").strip()
+    ]
+    if not matches:
+        return None
+
+    def rank(e: Dict[str, str]):
+        arch = (e.get("Architecture") or "").strip().lower()
+        arch_rank = 0 if arch == preferred_arch else 1 if arch == "all" else 2
+        return (_deb_version_key(e.get("Version", "")), -arch_rank)
+
+    return max(matches, key=rank)
+
+
+def _debian_index_text(suite: str, arch: str) -> str:
+    cache_dir = os.path.expanduser("~/.cache/omnipkg/debian-index")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(cache_dir, f"{suite}-{arch}.Packages.gz")
+    fresh = os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path) < 86400)
+    if not fresh:
+        url = f"https://deb.debian.org/debian/dists/{suite}/main/binary-{arch}/Packages.gz"
+        req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = resp.read()
+        tmp_path = cache_path + ".tmp"
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, cache_path)
+    with open(cache_path, "rb") as f:
+        return gzip.decompress(f.read()).decode("utf-8", "ignore")
+
+
+_INDEX_CACHE: Dict[tuple[str, str], Dict[str, List[Dict[str, str]]]] = {}
+
+
+def _debian_index_map(suite: str, arch: str) -> Dict[str, List[Dict[str, str]]]:
+    key = (suite, arch)
+    if key in _INDEX_CACHE:
+        return _INDEX_CACHE[key]
+    entries = _parse_packages_index(_debian_index_text(suite, arch))
+    by_name: Dict[str, List[Dict[str, str]]] = {}
+    for e in entries:
+        name = (e.get("Package") or "").strip().lower()
+        if name:
+            by_name.setdefault(name, []).append(e)
+    _INDEX_CACHE[key] = by_name
+    return by_name
+
+
+def find_debian_package_url(binary_name: str, host_arch: str = "x86_64") -> Optional[str]:
+    """Find the current Debian pool URL for a binary package name (exact match)."""
+    deb_arch = {
+        "x86_64": "amd64",
+        "aarch64": "arm64",
+        "arm64": "arm64",
+        "i686": "i386",
+        "armv7h": "armhf",
+    }.get((host_arch or "x86_64").strip().lower(), "amd64")
+    for suite in ("stable", "testing"):
+        for arch in dict.fromkeys([deb_arch, "all"]):
+            try:
+                entries = _debian_index_map(suite, arch).get(binary_name.strip().lower(), [])
+            except Exception:
+                continue
+            chosen = _choose_debian_entry(entries, binary_name, deb_arch)
+            if chosen:
+                filename = (chosen.get("Filename") or "").strip().lstrip("/")
+                return f"https://deb.debian.org/debian/{filename}"
+    return None
+
+
+def fetch_debian_package_by_name(
+    name: str,
+    out_dir: str,
+    host_arch: Optional[str] = None,
+) -> Optional[Tuple[str, str, str]]:
+    """Download a Debian package by binary name. Returns (path, url, used_name)."""
+    import platform
+
+    arch = host_arch or platform.machine() or "x86_64"
+    variants: List[str] = []
+    for cand in (name, f"rust-{name}", f"python3-{name}", f"python-{name}", f"lib{name}"):
+        c = (cand or "").strip().lower()
+        if c and c not in variants:
+            variants.append(c)
+    os.makedirs(out_dir, exist_ok=True)
+    for cand in variants:
+        url = find_debian_package_url(cand, host_arch=arch)
+        if url:
+            return _download_deb(url, out_dir), url, cand
+    return None
+
+
 def _download_deb(url: str, out_dir: str) -> str:
     name = os.path.basename(urllib.parse.urlparse(url).path) or "package.deb"
     if not name.endswith(".deb"):

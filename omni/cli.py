@@ -582,6 +582,20 @@ def cmd_install(args: argparse.Namespace) -> int:
             json_out=bool(getattr(args, "json", False)),
         )
 
+    if getattr(args, "deb", False):
+        return (
+            _fetch_and_convert_deb(
+                args.package,
+                out_dir=getattr(args, "out", None),
+                install=True,
+                yes=bool(args.yes or direct_source_mode),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                json_out=bool(getattr(args, "json", False)),
+                auto=False,
+            )
+            or 0
+        )
+
     # Direct source URL mode: skip package-manager resolution and go straight to build/install.
     if direct_source_mode:
         from .bridge import build_from_source
@@ -720,7 +734,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                     manager = "pacman"
 
     if res.source == "heuristic":
-        res.notes.append("No verified native equivalent was found; Omni will use the source-build fallback instead of installing a guessed name.")
+        res.notes.append("No verified native equivalent was found; Omni will try conversion/source-build fallbacks instead of installing a guessed name.")
 
     if args.json:
         # In JSON mode, don't execute; just return resolution + command.
@@ -744,6 +758,22 @@ def cmd_install(args: argparse.Namespace) -> int:
         return 0 if args.dry_run else 2
 
     if not res.target_names or res.source == "heuristic":
+        # Debian-only packages: fetch the .deb, convert it to Arch, and install.
+        if target_family == "arch" and res.source in ("repology", "heuristic"):
+            print("\nNo native Arch equivalent found. Trying Debian conversion...")
+            rc = _fetch_and_convert_deb(
+                res.canonical or res.query,
+                out_dir=getattr(args, "out", None),
+                install=True,
+                yes=bool(args.yes),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                json_out=False,
+                auto=True,
+            )
+            if rc is not None:
+                return rc
+            print("No convertible Debian package found; falling back to source build...")
+
         # Best-effort fallback: build from source for host system
         from .bridge import build_from_source
         print("\nNo native package equivalent found. Attempting host source-build fallback...")
@@ -1162,10 +1192,73 @@ def _convert_and_maybe_install(
     return 0
 
 
+def _fetch_and_convert_deb(
+    name: str,
+    *,
+    out_dir: Optional[str],
+    install: bool,
+    yes: bool,
+    dry_run: bool = False,
+    json_out: bool = False,
+    auto: bool = False,
+) -> Optional[int]:
+    """Fetch a Debian package by name, convert it, and optionally install it.
+
+    Returns None only in auto mode when no Debian package was found (caller
+    may fall through to the source-build fallback).
+    """
+    from .convert import fetch_debian_package_by_name
+
+    dl_dir = out_dir or (
+        os.path.expanduser("~/.cache/omnipkg/deb-downloads") if auto else os.getcwd()
+    )
+    os.makedirs(dl_dir, exist_ok=True)
+    if not json_out:
+        print(f"[omni] Looking up Debian package: {name}")
+    fetched = fetch_debian_package_by_name(name, out_dir=dl_dir)
+    if not fetched:
+        msg = f"Debian package not found: {name}"
+        if json_out:
+            _emit_json(
+                {
+                    "mode": "converted-deb-arch",
+                    "source": name,
+                    "ok": False,
+                    "error": msg,
+                    "installed": False,
+                }
+            )
+            return 1
+        print(msg)
+        return None if auto else 1
+    deb_path, deb_url, used_name = fetched
+    if not json_out:
+        print(f"[omni] Found Debian package {used_name}: {deb_url}")
+    return _convert_and_maybe_install(
+        deb_path,
+        out_dir=out_dir,
+        install=install,
+        yes=yes,
+        dry_run=dry_run,
+        json_out=json_out,
+    )
+
+
 def cmd_convert(args: argparse.Namespace) -> int:
     src = args.file
     if not src:
-        raise SystemExit("Usage: omni convert <file.deb|https://.../package.deb>")
+        raise SystemExit("Usage: omni convert <file.deb|https://.../package.deb|--deb package-name>")
+    if getattr(args, "deb", False):
+        return (
+            _fetch_and_convert_deb(
+                src,
+                out_dir=args.out,
+                install=bool(args.install),
+                yes=bool(args.yes),
+                auto=False,
+            )
+            or 0
+        )
     return _convert_and_maybe_install(
         src,
         out_dir=args.out,
@@ -1382,6 +1475,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--profile", choices=["default", "dev", "runtime"], default="default", help="Prefer dev/runtime package variants when available")
     i.add_argument("--offline", action="store_true", help="Do not query Repology; use local mappings only")
     i.add_argument("-U", "--source-url", help="Source git URL (or repo URL) to build/install from directly")
+    i.add_argument("--deb", action="store_true", help="Fetch this package from Debian by name, convert it to Arch, and install it")
     i.add_argument("--out", help="Output directory for converted .deb packages")
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
     i.add_argument("--system", action="store_true", help="Use system-wide install for source-build fallback (may use sudo)")
@@ -1424,6 +1518,7 @@ def build_parser() -> argparse.ArgumentParser:
     cv = sub.add_parser("convert", help="Convert a foreign package (currently .deb -> Arch) into a host-native package")
     cv.add_argument("file", help="Path or URL of package file (e.g. package.deb or https://.../package.deb)")
     cv.add_argument("--out", help="Output directory")
+    cv.add_argument("--deb", action="store_true", help="Treat the argument as a Debian package name to fetch and convert")
     cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
     cv.set_defaults(func=cmd_convert)

@@ -12,8 +12,10 @@ from unittest import mock
 from omni import bridge
 from omni.cli import _is_deb_input
 from omni.convert import (
+    _choose_debian_entry,
     _map_dependency_field,
     _parse_dep_alternatives,
+    _parse_packages_index,
     _sanitize_version,
     _translate_maintainer_scripts,
     convert_deb_to_arch_package,
@@ -31,6 +33,12 @@ def _tar_xz(files):
                 info.linkname = data[1]
                 info.mode = 0o777
                 tf.addfile(info)
+            elif isinstance(data, tuple) and len(data) == 2 and isinstance(data[0], (bytes, bytearray)):
+                payload = bytes(data[0])
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                info.mode = int(data[1])
+                tf.addfile(info, io.BytesIO(payload))
             else:
                 payload = data if isinstance(data, bytes) else str(data).encode()
                 info = tarfile.TarInfo(name)
@@ -155,6 +163,76 @@ class TestConvertDebToArch(unittest.TestCase):
             mtree = gzip.decompress(mtree_raw).decode("utf-8", "ignore")
             self.assertIn("sha256digest=", mtree)
             self.assertIn("./usr/lib/libhello.so", mtree)
+    def test_debian_index_parsing_and_entry_choice(self):
+        text = (
+            "Package: bat\n"
+            "Source: rust-bat\n"
+            "Version: 0.24.0-1\n"
+            "Architecture: amd64\n"
+            "Filename: pool/main/r/rust-bat/bat_0.24.0-1_amd64.deb\n"
+            "\n"
+            "Package: bat\n"
+            "Version: 0.25.0-1\n"
+            "Architecture: all\n"
+            "Filename: pool/main/r/rust-bat/bat_0.25.0-1_all.deb\n"
+            "\n"
+            "Package: hello\n"
+            "Version: 1.0-1\n"
+            "Architecture: amd64\n"
+            "Filename: pool/main/h/hello/hello_1.0-1_amd64.deb\n"
+        )
+        entries = _parse_packages_index(text)
+        self.assertEqual(len(entries), 3)
+        # Higher version wins even when it is the arch-independent build.
+        chosen = _choose_debian_entry(entries, "bat", "amd64")
+        self.assertEqual(chosen["Version"], "0.25.0-1")
+        # Exact binary-name matching only.
+        self.assertIsNone(_choose_debian_entry(entries, "rust-bat", "amd64"))
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc required for compiled-binary test")
+    def test_compiled_binary_deb_converts_and_runs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "hello.c"
+            src.write_text('#include <stdio.h>\nint main(void){puts("hello converted");return 0;}\n')
+            binary = root / "hello-omni-test"
+            subprocess.run(["gcc", "-O2", "-o", str(binary), str(src)], check=True)
+            control = (
+                "Package: hello-omni-test\n"
+                "Version: 1.0-1\n"
+                "Architecture: amd64\n"
+                "Maintainer: Test <test@example.com>\n"
+                "Description: Tiny compiled test\n"
+                "Depends: libc6 (>= 2.31)\n"
+            )
+            deb = root / "hello-omni-test.deb"
+            deb.write_bytes(
+                _ar(
+                    [
+                        ("debian-binary", b"2.0\n"),
+                        ("control.tar.xz", _tar_xz({"control": control})),
+                        (
+                            "data.tar.xz",
+                            _tar_xz({"usr/bin/hello-omni-test": (binary.read_bytes(), 0o755)}),
+                        ),
+                    ]
+                )
+            )
+            out_dir = root / "out"
+            result = convert_deb_to_arch_package(str(deb), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.arch, "x86_64")
+            self.assertTrue(any(d.startswith("glibc>=") for d in result.depends))
+
+            extract_dir = root / "extract"
+            extract_dir.mkdir()
+            subprocess.run(
+                ["bsdtar", "-xf", result.target_package, "-C", str(extract_dir)], check=True
+            )
+            installed = extract_dir / "usr/bin/hello-omni-test"
+            self.assertTrue(installed.exists())
+            run = subprocess.run([str(installed)], capture_output=True, text=True, check=True)
+            self.assertIn("hello converted", run.stdout)
 
 
 class TestConvertedRemoval(unittest.TestCase):
