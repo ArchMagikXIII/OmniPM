@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 
 def _run(cmd: List[str], timeout: int = 20) -> tuple[int, str, str]:
@@ -104,11 +104,12 @@ def search_dnf(query: str, limit: int = 30) -> List[Dict[str, str]]:
         line = line.rstrip()
         if not line or line.startswith("=") or line.lower().startswith("last metadata"):
             continue
-        # name.arch : summary
-        m = re.match(r"^(\S+)\s*:\s*(.*)$", line)
+        # name.arch : summary -- strip only the final .arch suffix so dotted
+        # package names (e.g. python3.11.x86_64) stay intact.
+        m = re.match(r"^(.+)\.([^\s:]+)\s*:\s*(.*)$", line)
         if m:
-            name = m.group(1).split(".")[0]
-            results.append({"manager": "dnf", "repo": "dnf", "name": name, "version": "", "description": m.group(2)})
+            name = m.group(1).strip()
+            results.append({"manager": "dnf", "repo": "dnf", "name": name, "version": "", "description": m.group(3)})
             if len(results) >= limit:
                 break
     return results
@@ -220,3 +221,39 @@ def local_package_exists(package: str, manager: Optional[str]) -> Optional[bool]
     except Exception:
         return None
     return None
+
+
+def local_package_info(package: str, manager: Optional[str]) -> Dict[str, Any]:
+    """Exact native-repo lookup returning existence plus repo/manager when known.
+
+    This is preferred over search ranking for exact-name install fast paths:
+    search results can bury an exact package below fuzzy matches.
+    """
+    result: Dict[str, Any] = {"name": package, "exists": None, "repo": None, "manager": manager}
+    if not manager or not package:
+        return result
+    try:
+        if manager in ("pacman", "yay", "paru"):
+            if _which("pacman"):
+                p = subprocess.run(["pacman", "-Si", package], capture_output=True, text=True)
+                if p.returncode == 0:
+                    m = re.search(r"^Repository\s*:\s*(\S+)", p.stdout or "", re.MULTILINE)
+                    result.update(exists=True, repo=m.group(1) if m else "arch", manager="pacman")
+                    return result
+            if manager in ("yay", "paru") and _which(manager):
+                p = subprocess.run([manager, "-Si", package], capture_output=True, text=True)
+                if p.returncode == 0:
+                    m = re.search(r"^Repository\s*:\s*(\S+)", p.stdout or "", re.MULTILINE)
+                    result.update(exists=True, repo=m.group(1) if m else "aur", manager=manager)
+                    return result
+            if _which("pacman"):
+                result["exists"] = False
+            return result
+
+        exists = local_package_exists(package, manager)
+        result["exists"] = exists
+        if exists:
+            result["repo"] = manager
+        return result
+    except Exception:
+        return result

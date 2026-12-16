@@ -19,3 +19,7 @@ jobs:
         run: python -m py_compile omni/*.py
       - name: Run tests
         run: python -m unittest discover -s tests -v
+      - name: CLI smoke test
+        run: python -m omni --help
+      - name: Build wheel (verifies packaged data)
+        run: python -m pip wheel . --no-deps -w dist

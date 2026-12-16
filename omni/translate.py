@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from .detect import SystemInfo, family_to_repology_repos
-from .mappings import load_mappings, translate_with_mappings
+from .detect import is_repo_in_family, repo_preference_key
+from .mappings import load_mappings, translate_with_mappings_detailed
 from .repology import get_project, search_projects, summarize_packages
 
 
@@ -32,30 +32,7 @@ ECOSYSTEM_TO_FAMILY = {
     "opensuse": "suse",
 }
 
-# Repology repo names we care about per family (broad but relevant)
-FAMILY_REPOS = {
-    "debian": [
-        "debian_13",
-        "debian_12",
-        "debian_unstable",
-        "ubuntu_24_04",
-        "ubuntu_24_10",
-        "ubuntu_22_04",
-    ],
-    "arch": ["arch", "aur"],
-    "fedora": ["fedora_rawhide", "fedora_41", "fedora_40"],
-    "void": ["void_x86_64"],
-    "suse": ["opensuse_tumbleweed", "opensuse_leap_15_6"],
-}
-
-# Preferred repo order for picking a "best" candidate
-FAMILY_PREFERRED_REPOS = {
-    "debian": ["debian_unstable", "debian_13", "debian_12", "ubuntu_24_04"],
-    "arch": ["arch", "aur"],
-    "fedora": ["fedora_41", "fedora_40", "fedora_rawhide"],
-    "void": ["void_x86_64"],
-    "suse": ["opensuse_tumbleweed", "opensuse_leap_15_6"],
-}
+SUPPORTED_FAMILIES = ("debian", "arch", "fedora", "void", "suse")
 
 
 @dataclass
@@ -119,31 +96,19 @@ def _apply_profile(names: List[str], profile: str) -> List[str]:
 
 
 def _pick_best_package_name(packages: List[Dict[str, Any]], family: str, profile: str = "default") -> List[str]:
-    repos_pref = FAMILY_PREFERRED_REPOS.get(family, [])
-    filtered = [p for p in packages if p.get("repo") in set(FAMILY_REPOS.get(family, []))]
+    filtered = [p for p in packages if is_repo_in_family(p.get("repo"), family)]
     if not filtered:
         return []
-    # Prefer binname/visiblename from preferred repos
-    names: List[str] = []
-    def add_name(n: Optional[str]):
-        if not n:
-            return
-        n = str(n)
-        if n not in names:
-            names.append(n)
+    # Stable/release repos first; unstable/rawhide/backports are discovery fallback.
+    filtered.sort(key=lambda p: repo_preference_key(p.get("repo"), family))
 
-    # First pass: preferred repos, prefer binname
-    for repo in repos_pref:
-        for p in filtered:
-            if p.get("repo") != repo:
-                continue
-            add_name(p.get("binname") or p.get("visiblename") or p.get("srcname"))
-    # Second pass: any filtered repo
+    names: List[str] = []
     for p in filtered:
-        add_name(p.get("binname") or p.get("visiblename") or p.get("srcname"))
+        n = p.get("binname") or p.get("visiblename") or p.get("srcname")
+        if n and str(n) not in names:
+            names.append(str(n))
 
     names = _apply_profile(names, profile)
-    # Limit to a few sensible candidates
     return names[:5]
 
 
@@ -166,7 +131,7 @@ def _score_project_match(project_name: str, query: str, packages: List[Dict[str,
                 continue
             if v == q:
                 score += 80
-                if source_family and p.get("repo") in set(FAMILY_REPOS.get(source_family, [])):
+                if source_family and is_repo_in_family(p.get("repo"), source_family):
                     score += 20
             elif v.replace("-dev", "").replace("-devel", "") == q:
                 score += 25
@@ -189,14 +154,19 @@ def resolve_package(
     )
 
     # 1) Local mappings
-    canonical, candidates, desc = translate_with_mappings(mappings, query, source_family, target_family, profile=profile)
+    canonical, candidates, desc, quality = translate_with_mappings_detailed(
+        mappings, query, source_family, target_family, profile=profile
+    )
     if canonical and candidates:
         result.canonical = canonical
         result.target_names = _apply_profile(list(candidates), profile)
         result.description = desc
         result.source = "mappings"
-        result.confidence = "high"
-        # Don't return yet if we want to enrich from repology? We have enough.
+        if quality == "exact":
+            result.confidence = "high"
+        else:
+            result.confidence = "medium"
+            result.notes.append(f"Mapping matched by {quality}; verify the result before installing.")
         return result
 
     if not use_repology:
@@ -269,7 +239,7 @@ def resolve_package(
                 result.confidence = "medium" if target_names else "low"
                 # also collect alternatives summary
                 result.alternatives = summarize_packages(
-                    [p for p in packages if p.get("repo") in set(FAMILY_REPOS.get(target_family, []))]
+                    [p for p in packages if is_repo_in_family(p.get("repo"), target_family)]
                 )[:10]
                 # description
                 for p in packages:
@@ -282,10 +252,10 @@ def resolve_package(
                     )
                     # Show where it exists and suggest bridge options
                     available = []
-                    for fam, repos in FAMILY_REPOS.items():
+                    for fam in SUPPORTED_FAMILIES:
                         if fam == target_family:
                             continue
-                        if any(p.get("repo") in set(repos) for p in packages):
+                        if any(is_repo_in_family(p.get("repo"), fam) for p in packages):
                             available.append(fam)
                     if available:
                         result.notes.append(f"Available in other ecosystems: {', '.join(available)}.")
@@ -331,18 +301,22 @@ def search(query: str, target_family: Optional[str] = None, limit: int = 20) -> 
         entry: Dict[str, Any] = {"project": project_name, "packages": []}
         filtered = packages
         if target_family:
-                filtered = [p for p in packages if p.get("repo") in set(FAMILY_REPOS.get(target_family, []))]
-        # show a small cross-section
+                filtered = [p for p in packages if is_repo_in_family(p.get("repo"), target_family)]
+        # show a small cross-section, preferring installable binary names
         seen = set()
         for p in (filtered or packages):
-                key = (p.get("repo"), p.get("visiblename") or p.get("srcname"))
+                display_name = p.get("binname") or p.get("visiblename") or p.get("srcname")
+                key = (p.get("repo"), display_name)
                 if key in seen:
                     continue
                 seen.add(key)
                 entry["packages"].append(
                     {
                         "repo": p.get("repo"),
-                        "name": p.get("visiblename") or p.get("srcname") or p.get("binname"),
+                        "name": display_name,
+                        "binname": p.get("binname"),
+                        "visiblename": p.get("visiblename"),
+                        "srcname": p.get("srcname"),
                         "version": p.get("version"),
                         "summary": p.get("summary"),
                     }

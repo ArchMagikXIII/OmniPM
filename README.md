@@ -34,8 +34,8 @@ python3 -m omni install ripgrep
 ### Run directly (no install)
 
 ```bash
-git clone <your-repo-url> OmniPackageManager
-cd OmniPackageManager
+git clone https://github.com/ArchMagikXIII/OmniPM.git
+cd OmniPM
 python3 -m omni detect
 ```
 
@@ -45,7 +45,24 @@ Or use the wrapper script:
 ./scripts/omni detect
 ```
 
-### Install locally (editable)
+### Install with pipx (recommended)
+
+On Arch/Fedora, system Python is externally managed (PEP 668), so `pip install --user` is blocked. Use pipx from the clone:
+
+```bash
+git clone https://github.com/ArchMagikXIII/OmniPM.git
+cd OmniPM
+pipx install .
+omni detect
+```
+
+For development, reinstall editable after pulling changes:
+
+```bash
+pipx install -e . --force
+```
+
+### Install locally (editable, where pip policy allows)
 
 ```bash
 python3 -m pip install --user -e .
@@ -149,12 +166,27 @@ omni install openssl --yes
 Notes:
 - On Arch, if a package is AUR-only and `yay`/`paru` is available, `omni` will prefer the AUR helper.
 - Automatic execution uses your system's package manager (may prompt for `sudo`).
+- `omni install --dry-run` shows the translation without installing.
+- `omni install --to <other-distro>` is preview-only; installs run for the detected host system.
+
+### Update, setup, remove, and convert
+
+```bash
+omni update                    # update host packages (like a lightweight topgrade)
+omni setup                     # install common build tools for source builds
+omni remove                    # list tracked source-build installs
+omni remove -U recent          # remove the last tracked source install
+omni versions ripgrep          # list versions across Debian/Arch/Fedora/Void
+omni convert package.deb --install  # experimental .deb -> Arch package slice
+```
 
 ## How translation works
 
-1. **Local mappings** (`omni/mappings.py` + optional `data/mappings.json` / `~/.config/omnipkg/mappings.json`) for common name differences (e.g. `libssl-dev` <-> `openssl-devel`).
-2. **Repology lookup** (when online) to find the canonical project and the corresponding package name in the target distro repos (Debian/Arch/AUR/Fedora/Void).
-3. **Heuristic fallback** when no confirmed mapping exists (shows a warning so you can verify).
+1. **Exact local package check** (for host installs): asks the native manager/AUR helper for the exact package before using ranked search results.
+2. **Local mappings** (`omni/mappings.py` + bundled `omni/data/mappings.json` / `~/.config/omnipkg/mappings.json`) for common name differences (e.g. `libssl-dev` <-> `openssl-devel`). Fuzzy mapping matches are reported as medium confidence.
+3. **Repology lookup** (when online and cached) to find the canonical project and the installable **binary** package name in the target distro repos (Debian/Arch/AUR/Fedora/Void). Stable release repos are preferred over unstable/rawhide/backports.
+4. **Source-build fallback** when no verified native equivalent exists, or directly with `omni install -U <url>`.
+5. **Heuristic result** for display/translation output when nothing is confirmed; install treats this as unresolved rather than passing a guessed name to the host manager.
 
 ## Configuration
 
@@ -194,10 +226,12 @@ Advanced profile-aware schema (optional):
 ## Project layout
 
 ```text
-omni/           # Python package (CLI, detection, repology client, translation)
-data/           # Optional local mapping data
-scripts/omni    # Source-checkout wrapper script
-tests/          # Unit tests
+omni/                 # Python package (CLI, detection, repology client, translation)
+omni/data/            # Bundled mapping data (included in wheels/sdists)
+scripts/omni          # Source-checkout wrapper script
+completions/          # fish/bash completions
+tests/                # Unit tests
+.github/workflows/    # CI
 ```
 
 ## Limitations (MVP)
@@ -205,7 +239,9 @@ tests/          # Unit tests
 - Package name translation is not always 1:1 (binary vs source packages, split packages, different naming conventions).
 - Repology provides cross-distro index data, but not every package/repo is perfectly represented.
 - Installing packages still depends on the native package manager and your system's configured repos.
+- `omni convert` is an experimental Debian-data-package-to-Arch slice; dependency and maintainer-script translation are not complete.
+- Source builds are best-effort and depend on the upstream build system and dependencies being discoverable.
 
 ## License
 
-MIT (add a LICENSE file if you plan to distribute). 
+MIT. See `LICENSE`.

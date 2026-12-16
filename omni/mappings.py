@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import difflib
 import json
 import os
@@ -397,15 +398,14 @@ BUILTIN_MAPPINGS: Dict[str, Dict[str, object]] = {
 
 
 def load_mappings(extra_path: Optional[str] = None) -> Dict[str, Dict[str, object]]:
-    mappings = json.loads(json.dumps(BUILTIN_MAPPINGS))  # deep-ish copy
+    mappings = copy.deepcopy(BUILTIN_MAPPINGS)
     paths: List[str] = []
-    # Project-local data/mappings.json
     here = os.path.dirname(os.path.abspath(__file__))
-    project_data = os.path.join(os.path.dirname(here), "data", "mappings.json")
-    paths.append(project_data)
-    # User override
-    user_path = os.path.expanduser("~/.config/omnipkg/mappings.json")
-    paths.append(user_path)
+    # Bundled package data first (present in wheels/sdists), then the legacy
+    # source-checkout location, then user overrides.
+    paths.append(os.path.join(here, "data", "mappings.json"))
+    paths.append(os.path.join(os.path.dirname(here), "data", "mappings.json"))
+    paths.append(os.path.expanduser("~/.config/omnipkg/mappings.json"))
     if extra_path:
         paths.append(extra_path)
 
@@ -444,31 +444,35 @@ def _iter_family_names(vals: object) -> List[str]:
     return out
 
 
-def find_canonical(mappings: Dict[str, Dict[str, object]], name: str, family: Optional[str] = None) -> Optional[str]:
+def find_canonical_detailed(
+    mappings: Dict[str, Dict[str, object]], name: str, family: Optional[str] = None
+) -> Tuple[Optional[str], str]:
+    """Return ``(canonical_name, match_quality)`` for a package name.
+
+    Quality is one of ``exact``, ``heuristic``, ``fuzzy`` or ``unknown``.
+    Callers can use it to avoid reporting fuzzy guesses as high confidence.
+    """
     n = normalize_name(name)
-    # direct canonical key match
     if n in mappings:
-        return n
-    # search in family lists
+        return n, "exact"
+
     for canonical, entry in mappings.items():
         if normalize_name(canonical) == n:
-            return canonical
+            return canonical, "exact"
         families = [family] if family else ["debian", "arch", "fedora", "void", "suse"]
         for fam in families:
-            vals = entry.get(fam)
-            for v in _iter_family_names(vals):
+            for v in _iter_family_names(entry.get(fam)):
                 if n == normalize_name(v):
-                    return canonical
-            # also check profile-specific top-level keys
+                    return canonical, "exact"
             for prof in ("dev", "runtime"):
                 for v in _iter_family_names(entry.get(f"{fam}_{prof}")):
                     if n == normalize_name(v):
-                        return canonical
-    # heuristic: strip common suffixes/prefixes
+                        return canonical, "exact"
+
     heuristic = n.replace("-dev", "").replace("-devel", "").replace("lib", "", 1) if n.startswith("lib") else n
     if heuristic in mappings:
-        return heuristic
-    # fuzzy match against canonical keys and known names
+        return heuristic, "heuristic"
+
     candidates: Dict[str, str] = {}
     for canonical, entry in mappings.items():
         candidates[normalize_name(canonical)] = canonical
@@ -480,8 +484,12 @@ def find_canonical(mappings: Dict[str, Dict[str, object]], name: str, family: Op
                     candidates[normalize_name(v)] = canonical
     close = difflib.get_close_matches(n, list(candidates.keys()), n=1, cutoff=0.88)
     if close:
-        return candidates.get(close[0])
-    return None
+        return candidates.get(close[0]), "fuzzy"
+    return None, "unknown"
+
+
+def find_canonical(mappings: Dict[str, Dict[str, object]], name: str, family: Optional[str] = None) -> Optional[str]:
+    return find_canonical_detailed(mappings, name, family)[0]
 
 
 def _coerce_names(vals: object) -> List[str]:
@@ -492,23 +500,23 @@ def _coerce_names(vals: object) -> List[str]:
     return []
 
 
-def translate_with_mappings(
+def translate_with_mappings_detailed(
     mappings: Dict[str, Dict[str, object]],
     package_name: str,
     from_family: Optional[str],
     to_family: str,
     profile: str = "default",
-) -> Tuple[Optional[str], List[str], Optional[str]]:
+) -> Tuple[Optional[str], List[str], Optional[str], str]:
     """
-    Returns (canonical, candidate_names, description).
+    Returns (canonical, candidate_names, description, match_quality).
     Supports schemas:
       - family -> ["pkg", ...]
       - family -> {"default": [...], "dev": [...], "runtime": [...]}
       - family_dev / family_runtime keys
     """
-    canonical = find_canonical(mappings, package_name, from_family)
+    canonical, quality = find_canonical_detailed(mappings, package_name, from_family)
     if not canonical:
-        return None, [], None
+        return None, [], None, quality
     entry = mappings.get(canonical, {})
     desc = entry.get("description") if isinstance(entry.get("description"), str) else None
 
@@ -544,4 +552,18 @@ def translate_with_mappings(
     for c in candidates:
         if c not in out:
             out.append(c)
-    return canonical, out, desc
+    return canonical, out, desc, quality
+
+
+def translate_with_mappings(
+    mappings: Dict[str, Dict[str, object]],
+    package_name: str,
+    from_family: Optional[str],
+    to_family: str,
+    profile: str = "default",
+) -> Tuple[Optional[str], List[str], Optional[str]]:
+    """Backward-compatible wrapper returning only canonical/candidates/description."""
+    canonical, candidates, desc, _quality = translate_with_mappings_detailed(
+        mappings, package_name, from_family, to_family, profile=profile
+    )
+    return canonical, candidates, desc

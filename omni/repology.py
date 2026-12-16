@@ -134,7 +134,7 @@ def summarize_packages(packages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             {
                 "repo": p.get("repo"),
                 "subrepo": p.get("subrepo"),
-                "name": p.get("visiblename") or p.get("srcname") or p.get("binname"),
+                "name": p.get("binname") or p.get("visiblename") or p.get("srcname"),
                 "srcname": p.get("srcname"),
                 "binname": p.get("binname"),
                 "version": p.get("version"),

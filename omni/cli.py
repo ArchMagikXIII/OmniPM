@@ -3,16 +3,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 from typing import Any, List, Optional
 
 from . import __version__
-from .backend import is_installed, local_package_exists, search_native
-from .detect import detect_system, family_to_manager
-from .mappings import load_mappings
-from .translate import FAMILY_PREFERRED_REPOS, FAMILY_REPOS, normalize_family, resolve_package, search as search_projects
+from .backend import is_installed, local_package_exists, local_package_info, search_native
+from .detect import detect_system, family_to_manager, is_repo_in_family
+from .mappings import _iter_family_names, load_mappings
+from .translate import SUPPORTED_FAMILIES, normalize_family, resolve_package, search as search_projects
 
 
 def _print_kv(key: str, value: str, indent: int = 0) -> None:
@@ -202,13 +203,17 @@ def cmd_search(args: argparse.Namespace) -> int:
                 # build compact package list in same shape as search() output
                 seen = set()
                 for p in pkgs:
-                    key = (p.get("repo"), p.get("visiblename") or p.get("srcname"))
+                    display_name = p.get("binname") or p.get("visiblename") or p.get("srcname")
+                    key = (p.get("repo"), display_name)
                     if key in seen:
                         continue
                     seen.add(key)
                     exact_project["packages"].append({
                         "repo": p.get("repo"),
-                        "name": p.get("visiblename") or p.get("srcname") or p.get("binname"),
+                        "name": display_name,
+                        "binname": p.get("binname"),
+                        "visiblename": p.get("visiblename"),
+                        "srcname": p.get("srcname"),
                         "version": p.get("version"),
                         "summary": p.get("summary"),
                     })
@@ -254,12 +259,11 @@ def cmd_search(args: argparse.Namespace) -> int:
         # collect per-family best names
         family_hits: dict[str, list[str]] = {}
         for fam in families:
-            fam_repos = set(FAMILY_REPOS.get(fam, []))
             names = []
             for p in pkgs:
-                if p.get("repo") not in fam_repos:
+                if not is_repo_in_family(p.get("repo"), fam):
                     continue
-                nm = p.get("name") or p.get("visiblename") or p.get("srcname")
+                nm = p.get("binname") or p.get("name") or p.get("visiblename") or p.get("srcname")
                 if nm and nm not in names:
                     names.append(str(nm))
             if names:
@@ -305,15 +309,29 @@ def _fast_local_resolve(query: str, manager: Optional[str], info) -> Optional[di
             search_manager = "paru"
     queries = [query]
     ql = query.lower().strip()
+    if ql != query:
+        queries.append(ql)
     for prefix in ("rust-", "python-", "python3-", "lib", "go-", "node-"):
         if ql.startswith(prefix) and len(ql) > len(prefix) + 2:
             queries.append(ql[len(prefix):])
+
+    # Exact repo lookup first; search ranking should not decide exact matches.
     seen = set()
     for q in queries:
         if q in seen:
             continue
         seen.add(q)
-        hits = search_native(q, manager=search_manager, limit=8)
+        exact = local_package_info(q, search_manager)
+        if exact.get("exists"):
+            return {
+                "name": q,
+                "manager": exact.get("manager") or search_manager,
+                "repo": exact.get("repo"),
+                "via": q,
+            }
+
+    for q in queries:
+        hits = search_native(q, manager=search_manager, limit=30)
         for h in hits:
             name = str(h.get("name", ""))
             if name.lower() == q.lower():
@@ -407,13 +425,19 @@ def cmd_translate(args: argparse.Namespace) -> int:
                 res.confidence = "medium"
                 res.notes = [n for n in res.notes if "Using the input name as-is" not in n and "No native package name found" not in n]
                 res.notes.append(f"Found exact local/native package match via {search_manager}.")
-                if search_manager in ("yay", "paru") and (chosen.get("repo") == "aur" or chosen.get("manager") in ("yay", "paru")):
+                if chosen.get("repo") == "aur" and search_manager in ("yay", "paru"):
                     if getattr(args, "manager", None) in (None, "", "pacman"):
                         manager = search_manager
+                elif chosen.get("repo") and "pacman" in info.package_managers:
+                    if getattr(args, "manager", None) in (None, "", "yay", "paru"):
+                        manager = "pacman"
             else:
                 res.notes.append(f"Local/native search suggestions found via {search_manager} (not exact match).")
     install_names = res.target_names if res.source == "mappings" else res.target_names[:1]
-    suggested = install_command(manager, install_names, include_aur=(target_family == "arch")) if (install_names and manager) else None
+    try:
+        suggested = install_command(manager, install_names) if (install_names and manager) else None
+    except ValueError:
+        suggested = None
 
     status = []
     if target_family == info.distro_family and res.target_names:
@@ -492,27 +516,37 @@ def cmd_translate(args: argparse.Namespace) -> int:
     return 0 if res.target_names else 2
 
 
-def install_command(manager: str, packages: List[str], include_aur: bool = False) -> str:
-    pkgs = " ".join(packages)
+def install_argv(manager: str, packages: List[str]) -> List[str]:
+    """Return a native install command as an argv list (no shell involved)."""
+    if not manager or not str(manager).strip():
+        raise ValueError("No package manager selected")
+    pkgs = [str(p) for p in packages]
+    if not pkgs or any(not p or p.startswith("-") or "/" in p or "\\" in p for p in pkgs):
+        raise ValueError(f"Invalid package name(s): {packages!r}")
     if manager == "apt":
-        return f"sudo apt install {pkgs}"
+        return ["sudo", "apt", "install", *pkgs]
     if manager == "apt-get":
-        return f"sudo apt-get install {pkgs}"
+        return ["sudo", "apt-get", "install", *pkgs]
     if manager == "pacman":
-        return f"sudo pacman -S {pkgs}"
+        return ["sudo", "pacman", "-S", *pkgs]
     if manager == "yay":
-        return f"yay -S {pkgs}"
+        return ["yay", "-S", *pkgs]
     if manager == "paru":
-        return f"paru -S {pkgs}"
+        return ["paru", "-S", *pkgs]
     if manager == "dnf":
-        return f"sudo dnf install {pkgs}"
+        return ["sudo", "dnf", "install", *pkgs]
     if manager == "yum":
-        return f"sudo yum install {pkgs}"
+        return ["sudo", "yum", "install", *pkgs]
     if manager == "xbps-install":
-        return f"sudo xbps-install -S {pkgs}"
+        return ["sudo", "xbps-install", "-S", *pkgs]
     if manager == "zypper":
-        return f"sudo zypper install {pkgs}"
-    return f"{manager} install {pkgs}"
+        return ["sudo", "zypper", "install", *pkgs]
+    return [manager, "install", *pkgs]
+
+
+def install_command(manager: str, packages: List[str], include_aur: bool = False) -> str:
+    """Human-readable install command; execution should use install_argv()."""
+    return shlex.join(install_argv(manager, packages))
 
 
 def _confirm(prompt: str) -> bool:
@@ -537,10 +571,37 @@ def cmd_install(args: argparse.Namespace) -> int:
     # Direct source URL mode: skip package-manager resolution and go straight to build/install.
     if direct_source_mode:
         from .bridge import build_from_source
-        print(f"Source install mode (-U): {source_url}")
-        print(f"Project: {args.package}")
+        if not getattr(args, "json", False):
+            print(f"Source install mode (-U): {source_url}")
+            print(f"Project: {args.package}")
         system_install = bool(getattr(args, "system", False))
         prefix = getattr(args, "prefix", None)
+        if getattr(args, "dry_run", False) or getattr(args, "json", False):
+            plan = build_from_source(
+                args.package,
+                source_url=source_url,
+                execute=False,
+                system_install=system_install,
+                prefix=prefix,
+            )
+            data = {
+                "mode": "source-build",
+                "project": args.package,
+                "source_url": plan.source_url,
+                "build_dir": plan.build_dir,
+                "install_prefix": plan.install_prefix,
+                "steps": plan.steps,
+                "ok": plan.ok,
+                "error": plan.error,
+                "dry_run": bool(getattr(args, "dry_run", False)),
+            }
+            if getattr(args, "json", False):
+                _emit_json(data)
+            else:
+                print("Dry run: no changes made.")
+                for s in plan.steps:
+                    print(f"  - {s}")
+            return 0 if plan.ok else 2
         # Automatic mode: execute directly (use --yes for consistency; -U implies auto)
         print("Auto-detecting build system (CMake/Meson/Make/Cargo/Go/Python)...")
         built = build_from_source(args.package, source_url=source_url, execute=True, system_install=system_install, prefix=prefix)
@@ -636,23 +697,39 @@ def cmd_install(args: argparse.Namespace) -> int:
             res.confidence = "medium"
             res.notes = [n for n in res.notes if "Using the input name as-is" not in n and "No native package name found" not in n]
             res.notes.append(f"Found exact local/native package match via {search_manager}.")
-            # If found via AUR helper or marked as AUR repo, switch manager
-            if search_manager in ("yay", "paru") and (chosen.get("repo") == "aur" or chosen.get("manager") in ("yay","paru")):
+            # Use the helper only for AUR; official repo packages use pacman.
+            if chosen.get("repo") == "aur" and search_manager in ("yay", "paru"):
                 if args.manager in (None, "", "pacman"):
                     manager = search_manager
+            elif chosen.get("repo") and "pacman" in info.package_managers:
+                if args.manager in (None, "", "yay", "paru"):
+                    manager = "pacman"
+
+    if res.source == "heuristic":
+        res.notes.append("No verified native equivalent was found; Omni will use the source-build fallback instead of installing a guessed name.")
 
     if args.json:
         # In JSON mode, don't execute; just return resolution + command.
         install_names = res.target_names if res.source == "mappings" else res.target_names[:1]
-        cmd_str = install_command(manager, install_names) if (manager and install_names) else None
+        try:
+            cmd_str = install_command(manager, install_names) if (manager and install_names) else None
+        except ValueError:
+            cmd_str = None
         data = _resolution_to_dict(res)
         data["manager"] = manager
         data["install_command"] = cmd_str
+        data["executable"] = target_family == info.distro_family and res.source != "heuristic"
+        data["unresolved_heuristic"] = res.source == "heuristic"
         _emit_json(data)
-        return 0 if res.target_names else 2
+        return 0 if res.target_names and res.source != "heuristic" else 2
     _print_resolution(res)
 
-    if not res.target_names:
+    if target_family != info.distro_family:
+        print(f"\nTarget '{target_family}' is not this host ({info.distro_family}).")
+        print("Use `omni translate ...` to preview that translation; `omni install` only installs for the host system.")
+        return 0 if args.dry_run else 2
+
+    if not res.target_names or res.source == "heuristic":
         # Best-effort fallback: build from source for host system
         from .bridge import build_from_source
         print("\nNo native package equivalent found. Attempting host source-build fallback...")
@@ -672,6 +749,9 @@ def cmd_install(args: argparse.Namespace) -> int:
         if not plan.ok:
             print(f"Build fallback unavailable: {plan.error}")
             return 2
+        if args.dry_run:
+            print("Dry run: no changes made.")
+            return 0
         if not args.yes:
             if not sys.stdin.isatty():
                 print("Non-interactive shell: re-run with --yes to execute source build/install.")
@@ -717,7 +797,12 @@ def cmd_install(args: argparse.Namespace) -> int:
                 return 2
 
     install_names = res.target_names if res.source == "mappings" else res.target_names[:1]
-    cmd_str = install_command(manager, install_names)
+    try:
+        cmd_argv = install_argv(manager, install_names)
+    except ValueError as e:
+        print(f"\nCannot install: {e}")
+        return 2
+    cmd_str = shlex.join(cmd_argv)
     print()
     print("Install command:")
     print(f"  {cmd_str}")
@@ -734,11 +819,9 @@ def cmd_install(args: argparse.Namespace) -> int:
             print("Aborted.")
             return 0
 
-    # Execute. Use shell=False with split where safe; but commands are simple.
-    # We'll run via shell for sudo friendliness.
     print()
     print(f"Running: {cmd_str}")
-    proc = subprocess.run(cmd_str, shell=True)
+    proc = subprocess.run(cmd_argv)
     return proc.returncode
 
 
@@ -753,7 +836,6 @@ def cmd_info(args: argparse.Namespace) -> int:
     )
     # For info, also show broader view by searching and printing per-family candidates
     from .repology import get_project, search_projects
-    from .translate import FAMILY_REPOS
 
     query = args.package
     project_name = res.repology_project or res.canonical or query.lower().strip()
@@ -790,14 +872,14 @@ def cmd_info(args: argparse.Namespace) -> int:
             break
 
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for fam, repos in FAMILY_REPOS.items():
-        fam_pkgs = [p for p in packages if p.get("repo") in set(repos)]
+    for fam in SUPPORTED_FAMILIES:
+        fam_pkgs = [p for p in packages if is_repo_in_family(p.get("repo"), fam)]
         if not fam_pkgs:
             continue
         items = []
         seen = set()
         for p in fam_pkgs:
-            name = p.get("visiblename") or p.get("srcname") or p.get("binname")
+            name = p.get("binname") or p.get("visiblename") or p.get("srcname")
             repo = p.get("repo")
             ver = p.get("version")
             key = (repo, name, ver)
@@ -823,28 +905,41 @@ def cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _update_steps(info) -> List[tuple[str, List[str]]]:
+    """Return host update commands as argv lists (one full upgrade per family)."""
+    steps: List[tuple[str, List[str]]] = []
+    mgrs = set(info.package_managers)
+    family = info.distro_family
+
+    if family == "arch" or (family == "unknown" and ("pacman" in mgrs or "yay" in mgrs or "paru" in mgrs)):
+        # yay/paru already perform a full repo+AUR upgrade; don't also run pacman -Syu.
+        if "yay" in mgrs:
+            steps.append(("yay", ["yay", "-Syu"]))
+        elif "paru" in mgrs:
+            steps.append(("paru", ["paru", "-Syu"]))
+        elif "pacman" in mgrs:
+            steps.append(("pacman", ["sudo", "pacman", "-Syu"]))
+    elif family == "debian" and ("apt" in mgrs or "apt-get" in mgrs):
+        steps.append(("apt update", ["sudo", "apt", "update"]))
+        steps.append(("apt upgrade", ["sudo", "apt", "upgrade"]))
+    elif family == "fedora" and ("dnf" in mgrs or "yum" in mgrs):
+        steps.append(("dnf", ["sudo", "dnf", "upgrade"]))
+    elif family == "void" and "xbps-install" in mgrs:
+        steps.append(("xbps", ["sudo", "xbps-install", "-Su"]))
+    elif family == "suse" and "zypper" in mgrs:
+        steps.append(("zypper", ["sudo", "zypper", "refresh"]))
+        steps.append(("zypper update", ["sudo", "zypper", "update"]))
+
+    if shutil.which("flatpak"):
+        steps.append(("flatpak", ["flatpak", "update"]))
+    if shutil.which("snap"):
+        steps.append(("snap", ["sudo", "snap", "refresh"]))
+    return steps
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     info = detect_system()
-    # Build update steps (like a lightweight topgrade)
-    steps = []
-    mgrs = set(info.package_managers)
-    if "pacman" in mgrs:
-        steps.append(("pacman", "sudo pacman -Syu"))
-    # AUR helpers
-    if "yay" in mgrs:
-        steps.append(("yay", "yay -Syu"))
-    elif "paru" in mgrs:
-        steps.append(("paru", "paru -Syu"))
-    if "apt" in mgrs or "apt-get" in mgrs:
-        steps.append(("apt", "sudo apt update && sudo apt upgrade"))
-    if "dnf" in mgrs:
-        steps.append(("dnf", "sudo dnf upgrade"))
-    if "xbps-install" in mgrs:
-        steps.append(("xbps", "sudo xbps-install -Su"))
-    if shutil.which("flatpak"):
-        steps.append(("flatpak", "flatpak update"))
-    if shutil.which("snap"):
-        steps.append(("snap", "sudo snap refresh"))
+    steps = _update_steps(info)
 
     if not steps:
         print("No supported package managers detected to update.")
@@ -864,7 +959,7 @@ def cmd_update(args: argparse.Namespace) -> int:
     failed = []
     for name, cmd in steps:
         print(f"\n[{name}]")
-        p = subprocess.run(cmd, shell=True)
+        p = subprocess.run(cmd)
         if p.returncode != 0:
             failed.append(name)
     if failed:
@@ -920,18 +1015,20 @@ def cmd_setup(args: argparse.Namespace) -> int:
         "fedora": ["git","cmake","meson","ninja-build","make","gcc","gcc-c++","cargo","golang","python3-pip","patch","pkgconf-pkg-config","nodejs","npm"],
         "void":   ["git","cmake","meson","ninja","make","gcc","cargo","go","python3-pip","patch","pkg-config","nodejs"],
     }.get(info.distro_family, common)
-    cmd = {
-        "pacman": "sudo pacman -S --needed " + " ".join(pkgs),
-        "yay": "sudo pacman -S --needed " + " ".join(pkgs),
-        "paru": "sudo pacman -S --needed " + " ".join(pkgs),
-        "apt": "sudo apt install -y " + " ".join(pkgs),
-        "apt-get": "sudo apt-get install -y " + " ".join(pkgs),
-        "dnf": "sudo dnf install -y " + " ".join(pkgs),
-        "xbps-install": "sudo xbps-install -Sy " + " ".join(pkgs),
-    }.get(mgr)
-    if not cmd:
+    prefixes = {
+        "pacman": ["sudo", "pacman", "-S", "--needed"],
+        "yay": ["sudo", "pacman", "-S", "--needed"],
+        "paru": ["sudo", "pacman", "-S", "--needed"],
+        "apt": ["sudo", "apt", "install", "-y"],
+        "apt-get": ["sudo", "apt-get", "install", "-y"],
+        "dnf": ["sudo", "dnf", "install", "-y"],
+        "xbps-install": ["sudo", "xbps-install", "-Sy"],
+    }
+    prefix = prefixes.get(mgr)
+    if not prefix:
         print(f"No setup command for manager: {mgr}")
         return 1
+    cmd = [*prefix, *pkgs]
     print("Omni setup (build tools)")
     print(f"Installing: {' '.join(pkgs)}")
     if not args.yes:
@@ -943,7 +1040,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
             print("Aborted.")
             return 0
     print()
-    p = subprocess.run(cmd, shell=True)
+    p = subprocess.run(cmd)
     return p.returncode
 
 
@@ -964,7 +1061,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
             print("pacman not found; cannot install converted package.")
             return 1
         cmd = ["sudo", "pacman", "-U", out.target_package]
-        print("Install command:", " ".join(cmd))
+        print("Install command:", shlex.join(cmd))
         if not args.yes:
             if not sys.stdin.isatty():
                 print("Non-interactive shell: re-run with --yes to install.")
@@ -1028,11 +1125,22 @@ def cmd_mappings(args: argparse.Namespace) -> int:
             print(f"  description: {r['description']}")
         for fam in ("debian", "arch", "fedora", "void", "suse"):
             vals = r["families"].get(fam)
-            if vals:
-                if isinstance(vals, list):
-                    print(f"  {fam}: {', '.join(map(str, vals))}")
-                else:
-                    print(f"  {fam}: {vals}")
+            if not vals:
+                continue
+            if isinstance(vals, dict):
+                for prof in ("default", "runtime", "dev"):
+                    names = _iter_family_names(vals.get(prof))
+                    if names:
+                        print(f"  {fam} ({prof}): {', '.join(names)}")
+                for key, value in vals.items():
+                    if key not in ("default", "runtime", "dev"):
+                        names = _iter_family_names(value)
+                        if names:
+                            print(f"  {fam} ({key}): {', '.join(names)}")
+            else:
+                names = _iter_family_names(vals)
+                if names:
+                    print(f"  {fam}: {', '.join(names)}")
     return 0
 
 
@@ -1082,13 +1190,12 @@ def cmd_versions(args: argparse.Namespace) -> int:
 
     grouped = {}
     for fam in families:
-        fam_repos = set(FAMILY_REPOS.get(fam, []))
         rows = []
         seen = set()
         for p in packages:
-            if p.get("repo") not in fam_repos:
+            if not is_repo_in_family(p.get("repo"), fam):
                 continue
-            name = p.get("visiblename") or p.get("srcname") or p.get("binname") or "?"
+            name = p.get("binname") or p.get("visiblename") or p.get("srcname") or "?"
             ver = str(p.get("version") or "?")
             repo = p.get("repo") or "?"
             key = (repo, name, ver)

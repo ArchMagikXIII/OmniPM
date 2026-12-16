@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 @dataclass
@@ -128,16 +129,101 @@ def detect_system() -> SystemInfo:
     )
 
 
-def family_to_repology_repos(family: str) -> List[str]:
-    """Return Repology repo filters most relevant for a distro family."""
-    mapping = {
-        "debian": ["debian_13", "debian_12", "debian_unstable", "ubuntu_24_04", "ubuntu_24_10"],
+def repo_family(repo: Optional[str]) -> Optional[str]:
+    """Classify a Repology repository name by distro family.
+
+    Matching is intentionally prefix-based so new Fedora/Debian/Ubuntu
+    releases are recognised without a code change each release cycle.
+    """
+    r = (repo or "").strip().lower()
+    if r in {"arch", "aur"}:
+        return "arch"
+    if r.startswith(("debian_", "ubuntu_", "raspbian")):
+        return "debian"
+    if r.startswith("fedora_"):
+        return "fedora"
+    if r.startswith("void"):
+        return "void"
+    if r.startswith("opensuse"):
+        return "suse"
+    return None
+
+
+def is_repo_in_family(repo: Optional[str], family: str) -> bool:
+    return repo_family(repo) == family
+
+
+def family_repo_prefixes(family: str) -> List[str]:
+    """Return Repology repo-name prefixes for a distro family."""
+    return {
+        "debian": ["debian_", "ubuntu_", "raspbian"],
         "arch": ["arch", "aur"],
-        "fedora": ["fedora_41", "fedora_40", "fedora_rawhide"],
-        "void": ["void_x86_64"],
-        "suse": ["opensuse_tumbleweed", "opensuse_leap_15_6"],
-    }
-    return mapping.get(family, [])
+        "fedora": ["fedora_"],
+        "void": ["void"],
+        "suse": ["opensuse"],
+    }.get(family, [])
+
+
+def family_to_repology_repos(family: str) -> List[str]:
+    """Backward-compatible helper returning repo prefixes for a family.
+
+    These are prefixes, not an exhaustive/version-pinned repo list.
+    """
+    return family_repo_prefixes(family)
+
+
+def repo_preference_key(repo: Optional[str], family: str) -> Tuple[int, int, int, str]:
+    """Sort key preferring stable releases over unstable/backports/rawhide."""
+    r = (repo or "").strip().lower()
+
+    def numbers(text: str) -> List[int]:
+        return [int(x) for x in re.findall(r"\d+", text)]
+
+    if family == "debian":
+        if "backports" in r:
+            return (3, 0, 0, r)
+        m = re.fullmatch(r"debian_(\d+)", r)
+        if m:
+            return (0, -int(m.group(1)), 0, r)
+        m = re.fullmatch(r"ubuntu_(\d+)_(\d+)", r)
+        if m:
+            return (1, -int(m.group(1)), -int(m.group(2)), r)
+        if "unstable" in r or "testing" in r:
+            return (2, 0, 0, r)
+        nums = numbers(r)
+        return (2, -nums[0] if nums else 0, 0, r)
+
+    if family == "arch":
+        if r == "arch":
+            return (0, 0, 0, r)
+        if r == "aur":
+            return (1, 0, 0, r)
+        return (2, 0, 0, r)
+
+    if family == "fedora":
+        m = re.fullmatch(r"fedora_(\d+)", r)
+        if m:
+            return (0, -int(m.group(1)), 0, r)
+        if "rawhide" in r:
+            return (1, 0, 0, r)
+        return (2, 0, 0, r)
+
+    if family == "void":
+        if "x86_64" in r:
+            return (0, 0, 0, r)
+        if "aarch64" in r:
+            return (1, 0, 0, r)
+        return (2, 0, 0, r)
+
+    if family == "suse":
+        if "tumbleweed" in r:
+            return (0, 0, 0, r)
+        if "leap" in r:
+            nums = numbers(r)
+            return (1, -nums[0] if nums else 0, 0, r)
+        return (2, 0, 0, r)
+
+    return (9, 0, 0, r)
 
 
 def family_to_manager(family: str) -> Optional[str]:
