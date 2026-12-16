@@ -237,6 +237,21 @@ def _detect_build_commands(src_dir: str, prefix: str, system_install: bool) -> L
         cmds.append(install_cmd)
         return cmds
 
+    # Common script-based projects
+    for script in ("install.sh", "build.sh", "compile.sh"):
+        p = os.path.join(src_dir, script)
+        if os.path.exists(p):
+            return [["sh", p]]
+
+    if os.path.exists(os.path.join(src_dir, "package.json")):
+        if _which("npm"):
+            return [["npm", "install"], ["npm", "run", "build"]]
+        if _which("yarn"):
+            return [["yarn", "install"], ["yarn", "build"]]
+
+    if os.path.exists(os.path.join(src_dir, "autogen.sh")):
+        return [["sh", "./autogen.sh"], ["./configure", f"--prefix={prefix}"], ["make", "-j"], ["sudo", "make", "install"] if system_install else ["make", "install"]]
+
     return []
 
 
@@ -546,7 +561,29 @@ def build_from_source(
 
     cmds = _detect_build_commands(src_dir, prefix=prefix, system_install=system_install)
     if not cmds:
-        result.error = "Source cloned, but no supported build system detected."
+        # template fallback
+        tpl_path = os.path.expanduser("~/.config/omnipkg/build-templates.json")
+        if os.path.exists(tpl_path):
+            try:
+                tpls = json.load(open(tpl_path, "r", encoding="utf-8"))
+                tpl = (tpls.get(project) or tpls.get(os.path.basename(src_dir))) if isinstance(tpls, dict) else None
+                if isinstance(tpl, dict) and isinstance(tpl.get("commands"), list):
+                    cmds = [c if isinstance(c, list) else ["sh","-lc",str(c)] for c in tpl["commands"]]
+                    result.steps.append(f"[template] using build template for {project}")
+            except Exception:
+                pass
+    if not cmds:
+        # show hints
+        top = []
+        try:
+            top = sorted(os.listdir(src_dir))[:20]
+        except Exception:
+            pass
+        hint = "Source cloned, but no supported build system detected."
+        if top:
+            hint += f" Top-level files: {', '.join(top[:12])}"
+        hint += " Add a template in ~/.config/omnipkg/build-templates.json or install a prebuilt package."
+        result.error = hint
         return result
 
     total = len(cmds)
