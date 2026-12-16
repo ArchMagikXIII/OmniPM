@@ -86,12 +86,22 @@ def _ensure_tool(tool: str) -> tuple[bool, str]:
             "go": "go",
             "python3": "python",
             "git": "git",
+            "npm": "npm",
+            "node": "nodejs",
         }.get(tool, tool)
         pkg_map = {
             ("apt", "go"): "golang-go",
             ("dnf", "go"): "golang",
             ("xbps-install", "go"): "go",
             ("pacman", "go"): "go",
+            ("apt", "nodejs"): "nodejs",
+            ("apt", "npm"): "npm",
+            ("dnf", "nodejs"): "nodejs",
+            ("dnf", "npm"): "npm",
+            ("pacman", "nodejs"): "nodejs",
+            ("pacman", "npm"): "npm",
+            ("xbps-install", "nodejs"): "nodejs",
+            ("xbps-install", "npm"): "nodejs",
         }
         pkg = pkg_map.get((mgr, pkg), pkg)
 
@@ -244,7 +254,17 @@ def _detect_build_commands(src_dir: str, prefix: str, system_install: bool) -> L
             return [["bash", p] if script.endswith(".sh") else ["sh", p]]
 
     if os.path.exists(os.path.join(src_dir, "package.json")):
+        # ensure node/npm
+        if not _which("npm") and not _which("yarn") and not _which("pnpm"):
+            # try to install npm via host manager
+            _ensure_tool("npm")
+        if os.path.exists(os.path.join(src_dir, "pnpm-lock.yaml")) and _which("pnpm"):
+            return [["pnpm", "install"], ["pnpm", "run", "build"]]
+        if os.path.exists(os.path.join(src_dir, "yarn.lock")) and _which("yarn"):
+            return [["yarn", "install"], ["yarn", "build"]]
         if _which("npm"):
+            if os.path.exists(os.path.join(src_dir, "package-lock.json")):
+                return [["npm", "ci"], ["npm", "run", "build"]]
             return [["npm", "install"], ["npm", "run", "build"]]
         if _which("yarn"):
             return [["yarn", "install"], ["yarn", "build"]]

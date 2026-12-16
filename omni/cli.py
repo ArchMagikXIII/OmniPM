@@ -883,10 +883,10 @@ def cmd_setup(args: argparse.Namespace) -> int:
     common = ["git", "cmake", "meson", "ninja", "make", "gcc", "cargo", "go", "python3-pip"]
     # map package names per family
     pkgs = {
-        "debian": ["git","cmake","meson","ninja-build","make","gcc","g++","cargo","golang-go","python3-pip","patch","pkg-config"],
-        "arch":   ["git","cmake","meson","ninja","make","gcc","rust","go","python-pip","patch","pkgconf"],
-        "fedora": ["git","cmake","meson","ninja-build","make","gcc","gcc-c++","cargo","golang","python3-pip","patch","pkgconf-pkg-config"],
-        "void":   ["git","cmake","meson","ninja","make","gcc","cargo","go","python3-pip","patch","pkg-config"],
+        "debian": ["git","cmake","meson","ninja-build","make","gcc","g++","cargo","golang-go","python3-pip","patch","pkg-config","nodejs","npm"],
+        "arch":   ["git","cmake","meson","ninja","make","gcc","rust","go","python-pip","patch","pkgconf","nodejs","npm"],
+        "fedora": ["git","cmake","meson","ninja-build","make","gcc","gcc-c++","cargo","golang","python3-pip","patch","pkgconf-pkg-config","nodejs","npm"],
+        "void":   ["git","cmake","meson","ninja","make","gcc","cargo","go","python3-pip","patch","pkg-config","nodejs"],
     }.get(info.distro_family, common)
     cmd = {
         "pacman": "sudo pacman -S --needed " + " ".join(pkgs),
