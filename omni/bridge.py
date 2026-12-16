@@ -581,6 +581,13 @@ def build_from_source(
 
     cmds = _detect_build_commands(src_dir, prefix=prefix, system_install=system_install)
     if not cmds:
+        # Built-in known install fallbacks
+        lname = project.lower().strip()
+        if lname in ("brave-origin", "brave_origin", "braveorigin"):
+            cmds = [["sh", "-lc", "curl -fsS https://dl.brave.com/install.sh | FLAVOR=origin sh"]]
+            result.steps.append("[builtin] using Brave Origin install script")
+
+    if not cmds:
         # template fallback
         tpl_path = os.path.expanduser("~/.config/omnipkg/build-templates.json")
         if os.path.exists(tpl_path):
