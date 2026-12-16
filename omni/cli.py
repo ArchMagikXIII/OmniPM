@@ -915,6 +915,37 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return p.returncode
 
 
+def cmd_convert(args: argparse.Namespace) -> int:
+    from .convert import convert_deb_to_arch_package
+    src = args.file
+    if not src:
+        raise SystemExit("Usage: omni convert <file.deb>")
+    out = convert_deb_to_arch_package(src, out_dir=args.out)
+    if not out.ok:
+        print(f"Convert failed: {out.error}")
+        return 1
+    print(f"Converted package: {out.target_package}")
+    for n in out.notes:
+        print(f"- {n}")
+    if args.install:
+        if shutil.which("pacman") is None:
+            print("pacman not found; cannot install converted package.")
+            return 1
+        cmd = ["sudo", "pacman", "-U", out.target_package]
+        print("Install command:", " ".join(cmd))
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print("Non-interactive shell: re-run with --yes to install.")
+                return 0
+            ok = _confirm("Install converted package? [y/N] ")
+            if not ok:
+                print("Aborted.")
+                return 0
+        p = subprocess.run(cmd)
+        return p.returncode
+    return 0
+
+
 def cmd_remove(args: argparse.Namespace) -> int:
     from .bridge import list_installs, remove_install
     target = args.name
@@ -1143,6 +1174,13 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("setup", help="Install common build tools for source builds (cmake/meson/make/cargo/go/python)")
     st.add_argument("-y", "--yes", action="store_true", help="Run without prompt")
     st.set_defaults(func=cmd_setup)
+
+    cv = sub.add_parser("convert", help="Convert a foreign package (currently .deb) into a host-native package (best-effort)")
+    cv.add_argument("file", help="Path to package file (e.g. package.deb)")
+    cv.add_argument("--out", help="Output directory")
+    cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman)")
+    cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
+    cv.set_defaults(func=cmd_convert)
 
     ver = sub.add_parser("version", help="Show Omni version")
     ver.set_defaults(func=lambda args: print(f"omni {__version__}") or 0)
