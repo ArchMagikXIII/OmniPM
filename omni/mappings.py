@@ -344,6 +344,48 @@ BUILTIN_MAPPINGS: Dict[str, Dict[str, object]] = {
         "fedora": {"dev": ["libdrm-devel"], "runtime": ["libdrm"]},
         "void": {"dev": ["libdrm-devel"], "runtime": ["libdrm"]},
     },
+    "gtk4": {
+        "description": "GTK 4 toolkit",
+        "debian": {"dev": ["libgtk-4-dev"], "runtime": ["libgtk-4-1"]},
+        "arch": ["gtk4"],
+        "fedora": {"dev": ["gtk4-devel"], "runtime": ["gtk4"]},
+        "void": {"dev": ["gtk4-devel"], "runtime": ["gtk4"]},
+    },
+    "libadwaita": {
+        "description": "GNOME libadwaita",
+        "debian": {"dev": ["libadwaita-1-dev"], "runtime": ["libadwaita-1-0"]},
+        "arch": ["libadwaita"],
+        "fedora": {"dev": ["libadwaita-devel"], "runtime": ["libadwaita"]},
+        "void": {"dev": ["libadwaita-devel"], "runtime": ["libadwaita"]},
+    },
+    "libgbm": {
+        "description": "Generic Buffer Management (GBM)",
+        "debian": {"dev": ["libgbm-dev"], "runtime": ["libgbm1"]},
+        "arch": ["mesa"],
+        "fedora": {"dev": ["mesa-libgbm-devel", "libgbm-devel"], "runtime": ["mesa-libgbm"]},
+        "void": {"dev": ["libgbm-devel"], "runtime": ["libgbm"]},
+    },
+    "libsystemd": {
+        "description": "systemd development libraries",
+        "debian": {"dev": ["libsystemd-dev"], "runtime": ["libsystemd0"]},
+        "arch": ["systemd-libs"],
+        "fedora": {"dev": ["systemd-devel"], "runtime": ["systemd-libs"]},
+        "void": {"dev": ["elogind-devel"], "runtime": ["elogind"]},
+    },
+    "dbus": {
+        "description": "D-Bus development libraries",
+        "debian": {"dev": ["libdbus-1-dev"], "runtime": ["libdbus-1-3"]},
+        "arch": ["dbus"],
+        "fedora": {"dev": ["dbus-devel"], "runtime": ["dbus-libs"]},
+        "void": {"dev": ["dbus-devel"], "runtime": ["dbus-libs"]},
+    },
+    "appstream": {
+        "description": "AppStream metadata tools/library",
+        "debian": ["appstream", "libappstream-dev"],
+        "arch": ["appstream"],
+        "fedora": ["appstream", "appstream-devel"],
+        "void": ["AppStream", "appstream-devel"],
+    },
 }
 
 
