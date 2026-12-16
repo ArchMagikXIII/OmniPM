@@ -874,6 +874,38 @@ def cmd_update(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_self_update(args: argparse.Namespace) -> int:
+    # Best-effort: update source checkout if present, then refresh pipx install if used.
+    here = os.path.dirname(os.path.abspath(__file__))
+    repo = os.path.dirname(here)
+    did = False
+    if os.path.exists(os.path.join(repo, ".git")):
+        print("[omni] Updating source repo...")
+        p = subprocess.run(["git", "-C", repo, "pull", "--ff-only"], text=True)
+        did = True
+        if p.returncode != 0:
+            return p.returncode
+    if shutil.which("pipx"):
+        # refresh if installed
+        cp = subprocess.run(["pipx", "list", "--short"], capture_output=True, text=True)
+        if "omnipkg" in (cp.stdout or ""):
+            print("[omni] Refreshing pipx install...")
+            # try upgrade; if editable/local this may need reinstall, but upgrade is safe attempt
+            p = subprocess.run(["pipx", "upgrade", "omnipkg"], text=True)
+            if p.returncode != 0:
+                # fallback for editable installs
+                if os.path.exists(os.path.join(repo, "pyproject.toml")):
+                    p = subprocess.run(["pipx", "install", "-e", repo, "--force"], text=True)
+            did = True
+            if p.returncode != 0:
+                return p.returncode
+    if not did:
+        print("No git checkout/pipx install detected. Update manually with: git pull")
+        return 1
+    print("Omni updated.")
+    return 0
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
     info = detect_system()
     mgr = info.primary_manager or ("pacman" if info.distro_family=="arch" else "dnf" if info.distro_family=="fedora" else "apt" if info.distro_family=="debian" else "xbps-install" if info.distro_family=="void" else None)
@@ -1175,6 +1207,9 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("-y", "--yes", action="store_true", help="Run without prompt")
     st.set_defaults(func=cmd_setup)
 
+    su = sub.add_parser("self-update", help="Update Omni (git pull / pipx refresh)")
+    su.set_defaults(func=cmd_self_update)
+
     cv = sub.add_parser("convert", help="Convert a foreign package (currently .deb) into a host-native package (best-effort)")
     cv.add_argument("file", help="Path to package file (e.g. package.deb)")
     cv.add_argument("--out", help="Output directory")
@@ -1224,6 +1259,8 @@ def _normalize_argv(argv: List[str]) -> List[str]:
         "doctor": "setup",
         "version": "version",
         "--version": "--version",
+        "self-update": "self-update",
+        "selfupdate": "self-update",
     }
     # normalize first positional token if it's a command/alias
     first = args[0].lower()
