@@ -36,13 +36,6 @@ BUILTIN_MAPPINGS: Dict[str, Dict[str, object]] = {
         "fedora": ["libffi-devel"],
         "void": ["libffi-devel"],
     },
-    "sqlite": {
-        "description": "SQLite database",
-        "debian": ["libsqlite3-dev", "sqlite3"],
-        "arch": ["sqlite"],
-        "fedora": ["sqlite-devel", "sqlite"],
-        "void": ["sqlite-devel", "sqlite"],
-    },
     "ncurses": {
         "description": "Terminal UI library",
         "debian": ["libncurses-dev", "ncurses-bin"],
@@ -531,7 +524,13 @@ def translate_with_mappings(
         # nested profile dict
         if profile in ("dev", "runtime"):
             candidates.extend(_coerce_names(vals.get(profile)))
-        candidates.extend(_coerce_names(vals.get("default")))
+            candidates.extend(_coerce_names(vals.get("default")))
+        else:
+            # default profile: prefer explicit default, then runtime, then dev
+            candidates.extend(_coerce_names(vals.get("default")))
+            if not candidates:
+                candidates.extend(_coerce_names(vals.get("runtime")))
+                candidates.extend(_coerce_names(vals.get("dev")))
         # also include any other list values as fallback
         for k, v in vals.items():
             if k in ("default", "dev", "runtime"):

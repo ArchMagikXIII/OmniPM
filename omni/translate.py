@@ -74,10 +74,18 @@ class ResolvedPackage:
     confidence: str = "unknown"  # high, medium, low, unknown
 
 
+KNOWN_FAMILIES = {"debian", "arch", "fedora", "void", "suse"}
+
+
 def normalize_family(value: Optional[str]) -> Optional[str]:
     if not value:
         return None
-    return ECOSYSTEM_TO_FAMILY.get(value.strip().lower(), value.strip().lower())
+    v = value.strip().lower()
+    if v in ECOSYSTEM_TO_FAMILY:
+        return ECOSYSTEM_TO_FAMILY[v]
+    if v in KNOWN_FAMILIES:
+        return v
+    return None
 
 
 def _is_dev_package(name: str) -> bool:

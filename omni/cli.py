@@ -91,7 +91,10 @@ def _target_family_from_args(args: argparse.Namespace, system_family: str) -> st
 def _source_family_from_args(args: argparse.Namespace) -> Optional[str]:
     src = getattr(args, "from_", None) or getattr(args, "source", None)
     if src:
-        return normalize_family(src)
+        fam = normalize_family(src)
+        if not fam:
+            raise SystemExit(f"Unknown source ecosystem: {src}")
+        return fam
     return None
 
 
@@ -149,6 +152,8 @@ def cmd_search(args: argparse.Namespace) -> int:
     target_family = None
     if args.to:
         target_family = normalize_family(args.to)
+        if not target_family:
+            raise SystemExit(f"Unknown target ecosystem: {args.to}")
     elif args.native:
         target_family = info.distro_family
 
@@ -407,7 +412,8 @@ def cmd_translate(args: argparse.Namespace) -> int:
                         manager = search_manager
             else:
                 res.notes.append(f"Local/native search suggestions found via {search_manager} (not exact match).")
-    suggested = install_command(manager, res.target_names, include_aur=(target_family == "arch")) if (res.target_names and manager) else None
+    install_names = res.target_names if res.source == "mappings" else res.target_names[:1]
+    suggested = install_command(manager, install_names, include_aur=(target_family == "arch")) if (install_names and manager) else None
 
     status = []
     if target_family == info.distro_family and res.target_names:
@@ -637,7 +643,8 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     if args.json:
         # In JSON mode, don't execute; just return resolution + command.
-        cmd_str = install_command(manager, res.target_names) if (manager and res.target_names) else None
+        install_names = res.target_names if res.source == "mappings" else res.target_names[:1]
+        cmd_str = install_command(manager, install_names) if (manager and install_names) else None
         data = _resolution_to_dict(res)
         data["manager"] = manager
         data["install_command"] = cmd_str
@@ -709,7 +716,8 @@ def cmd_install(args: argparse.Namespace) -> int:
                 print("Install an AUR helper or install manually from AUR.")
                 return 2
 
-    cmd_str = install_command(manager, res.target_names)
+    install_names = res.target_names if res.source == "mappings" else res.target_names[:1]
+    cmd_str = install_command(manager, install_names)
     print()
     print("Install command:")
     print(f"  {cmd_str}")
