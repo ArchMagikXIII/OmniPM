@@ -238,10 +238,10 @@ def _detect_build_commands(src_dir: str, prefix: str, system_install: bool) -> L
         return cmds
 
     # Common script-based projects
-    for script in ("install.sh", "build.sh", "compile.sh"):
+    for script in ("setup.sh", "install.sh", "build.sh", "compile.sh"):
         p = os.path.join(src_dir, script)
         if os.path.exists(p):
-            return [["sh", p]]
+            return [["bash", p] if script.endswith(".sh") else ["sh", p]]
 
     if os.path.exists(os.path.join(src_dir, "package.json")):
         if _which("npm"):
