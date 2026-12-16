@@ -386,6 +386,13 @@ BUILTIN_MAPPINGS: Dict[str, Dict[str, object]] = {
         "fedora": ["appstream", "appstream-devel"],
         "void": ["AppStream", "appstream-devel"],
     },
+    "blueprint-compiler": {
+        "description": "Blueprint compiler for GTK UI files",
+        "debian": ["blueprint-compiler"],
+        "arch": ["blueprint-compiler"],
+        "fedora": ["blueprint-compiler"],
+        "void": ["blueprint-compiler"],
+    },
     "sqlite": {
         "description": "SQLite library",
         "debian": {"dev": ["libsqlite3-dev"], "runtime": ["libsqlite3-0","sqlite3"]},
