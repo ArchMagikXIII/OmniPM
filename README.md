@@ -1,6 +1,17 @@
 # OmniPackageManager (`omni`)
 
-A cross-distro Linux package manager translator/resolver. It detects your system's native package manager and translates package names between ecosystems so you can find and install the right package on the system you're actually using.
+Cross-distro Linux package manager translator/resolver.
+
+Omni detects your host distro, finds the equivalent package across Debian/Arch(AUR)/Fedora/Void ecosystems, and installs it with the native package manager. If no equivalent exists, it can fall back to a source build.
+
+## Quick start
+
+```bash
+git clone https://github.com/ArchMagikXIII/OmniPM.git
+cd OmniPM
+python3 -m omni search ripgrep
+python3 -m omni install ripgrep
+```
 
 ## Goals
 

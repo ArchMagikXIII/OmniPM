@@ -1136,6 +1136,9 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("-y", "--yes", action="store_true", help="Run without prompt")
     st.set_defaults(func=cmd_setup)
 
+    ver = sub.add_parser("version", help="Show Omni version")
+    ver.set_defaults(func=lambda args: print(f"omni {__version__}") or 0)
+
     v = sub.add_parser("versions", help="List package versions across Debian/Arch/Fedora/Void and show newest")
     v.add_argument("package", nargs="?", help="Package/project name")
     v.add_argument("--json", action="store_true", help="Output JSON")
@@ -1173,6 +1176,8 @@ def _normalize_argv(argv: List[str]) -> List[str]:
         "rm": "remove",
         "setup": "setup",
         "doctor": "setup",
+        "version": "version",
+        "--version": "--version",
     }
     # normalize first positional token if it's a command/alias
     first = args[0].lower()
