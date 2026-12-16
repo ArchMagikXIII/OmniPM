@@ -290,6 +290,32 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fast_local_resolve(query: str, manager: Optional[str], info) -> Optional[dict[str, Any]]:
+    "Fast path: exact local/native package match before network lookups."
+    search_manager = manager
+    if info.distro_family == "arch":
+        if "yay" in info.package_managers:
+            search_manager = "yay"
+        elif "paru" in info.package_managers:
+            search_manager = "paru"
+    queries = [query]
+    ql = query.lower().strip()
+    for prefix in ("rust-", "python-", "python3-", "lib", "go-", "node-"):
+        if ql.startswith(prefix) and len(ql) > len(prefix) + 2:
+            queries.append(ql[len(prefix):])
+    seen = set()
+    for q in queries:
+        if q in seen:
+            continue
+        seen.add(q)
+        hits = search_native(q, manager=search_manager, limit=8)
+        for h in hits:
+            name = str(h.get("name", ""))
+            if name.lower() == q.lower():
+                return {"name": name, "manager": search_manager, "repo": h.get("repo"), "via": q}
+    return None
+
+
 def _local_status(names: List[str], manager: Optional[str]) -> List[dict[str, Any]]:
     out = []
     for name in names[:5]:
@@ -526,15 +552,42 @@ def cmd_install(args: argparse.Namespace) -> int:
         print("Build/install completed.")
         return 0
 
-    res = resolve_package(
-        args.package,
-        target_family=target_family,
-        source_family=source_family,
-        use_repology=not args.offline,
-        profile=args.profile,
-    )
-
     manager = args.manager or (info.primary_manager if target_family == info.distro_family else None) or family_to_manager(target_family)
+
+    # Fast path for local installs: exact local package match (no network)
+    res = None
+    if target_family == info.distro_family and not source_family:
+        fast = _fast_local_resolve(args.package, manager, info)
+        if fast:
+            from .translate import ResolvedPackage
+            res = ResolvedPackage(
+                query=args.package,
+                source_family=None,
+                target_family=target_family,
+                canonical=fast["name"],
+                target_names=[fast["name"]],
+                source="native-search",
+                confidence="high",
+                profile=args.profile,
+                notes=[f"Found exact local package match via {fast['manager']}."],
+            )
+            # switch manager for AUR
+            if fast.get("manager") in ("yay","paru") and fast.get("repo") == "aur":
+                if args.manager in (None, "", "pacman"):
+                    manager = fast["manager"]
+            elif fast.get("repo") and fast.get("repo") != "aur":
+                # repo package - prefer pacman if available
+                if args.manager in (None, "", "yay", "paru") and "pacman" in info.package_managers:
+                    manager = "pacman" 
+
+    if res is None:
+        res = resolve_package(
+            args.package,
+            target_family=target_family,
+            source_family=source_family,
+            use_repology=not args.offline,
+            profile=args.profile,
+        )
 
     # Native local fallback for unresolved names on local system
     needs_native_help = (

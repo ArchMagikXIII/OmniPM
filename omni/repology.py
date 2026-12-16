@@ -1,30 +1,76 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
 API_BASE = "https://repology.org/api/v1"
-USER_AGENT = "OmniPackageManager/0.1 (+https://github.com/user/OmniPackageManager)"
+USER_AGENT = "OmniPackageManager/0.1 (+https://github.com/ArchMagikXIII/OmniPM)"
+CACHE_TTL_SECONDS = 300
 
 
 class RepologyError(RuntimeError):
     pass
 
 
-def _get_json(url: str, timeout: int = 15) -> Any:
+def _cache_path() -> str:
+    return os.path.expanduser("~/.cache/omnipkg/repology-cache.json")
+
+
+def _load_cache() -> dict[str, Any]:
+    p = _cache_path()
+    if not os.path.exists(p):
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_cache(cache: dict[str, Any]) -> None:
+    p = _cache_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    # keep cache bounded
+    if len(cache) > 200:
+        items = sorted(cache.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)[:200]
+        cache = dict(items)
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _get_json(url: str, timeout: int = 10) -> Any:
+    cache = _load_cache()
+    now = time.time()
+    entry = cache.get(url)
+    if isinstance(entry, dict) and now - float(entry.get("ts", 0)) < CACHE_TTL_SECONDS:
+        return entry.get("data")
+
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             charset = resp.headers.get_content_charset() or "utf-8"
             data = resp.read().decode(charset, errors="replace")
     except Exception as e:
+        # stale cache fallback
+        if isinstance(entry, dict) and "data" in entry:
+            return entry.get("data")
         raise RepologyError(f"Repology request failed: {e}") from e
     try:
-        return json.loads(data)
+        parsed = json.loads(data)
     except json.JSONDecodeError as e:
         raise RepologyError(f"Invalid JSON from Repology: {e}") from e
+
+    cache[url] = {"ts": now, "data": parsed}
+    _save_cache(cache)
+    return parsed
 
 
 def get_project(project: str) -> List[Dict[str, Any]]:
