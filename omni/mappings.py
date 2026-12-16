@@ -386,6 +386,13 @@ BUILTIN_MAPPINGS: Dict[str, Dict[str, object]] = {
         "fedora": ["appstream", "appstream-devel"],
         "void": ["AppStream", "appstream-devel"],
     },
+    "sqlite": {
+        "description": "SQLite library",
+        "debian": {"dev": ["libsqlite3-dev"], "runtime": ["libsqlite3-0","sqlite3"]},
+        "arch": ["sqlite"],
+        "fedora": {"dev": ["sqlite-devel"], "runtime": ["sqlite-libs"]},
+        "void": {"dev": ["sqlite-devel"], "runtime": ["sqlite"]},
+    },
 }
 
 
