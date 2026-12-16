@@ -568,6 +568,20 @@ def cmd_install(args: argparse.Namespace) -> int:
     target_family = _target_family_from_args(args, info.distro_family)
     source_family = _source_family_from_args(args)
 
+    # Debian package input: convert to a native Arch package and install it
+    # through pacman (on Arch hosts). This is the foreign-package path for
+    # packages that only exist as .deb files.
+    deb_input = source_url if _is_deb_input(source_url) else args.package if _is_deb_input(args.package) else None
+    if deb_input:
+        return _convert_and_maybe_install(
+            deb_input,
+            out_dir=getattr(args, "out", None),
+            install=True,
+            yes=bool(args.yes or direct_source_mode),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=bool(getattr(args, "json", False)),
+        )
+
     # Direct source URL mode: skip package-manager resolution and go straight to build/install.
     if direct_source_mode:
         from .bridge import build_from_source
@@ -1044,35 +1058,122 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return p.returncode
 
 
-def cmd_convert(args: argparse.Namespace) -> int:
+def _is_deb_input(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    clean = value.split("?", 1)[0].split("#", 1)[0].strip().lower()
+    return clean.endswith(".deb")
+
+
+def _pacman_file_list(pkgname: str) -> List[str]:
+    if not pkgname or shutil.which("pacman") is None:
+        return []
+    try:
+        p = subprocess.run(["pacman", "-Ql", pkgname], capture_output=True, text=True)
+    except Exception:
+        return []
+    files: List[str] = []
+    for line in (p.stdout or "").splitlines():
+        parts = line.split(None, 1)
+        path = parts[1].strip() if len(parts) == 2 else ""
+        if path.startswith("/") and path not in files:
+            files.append(path)
+    return files
+
+
+def _convert_and_maybe_install(
+    src: str,
+    *,
+    out_dir: Optional[str],
+    install: bool,
+    yes: bool,
+    dry_run: bool = False,
+    json_out: bool = False,
+) -> int:
     from .convert import convert_deb_to_arch_package
-    src = args.file
-    if not src:
-        raise SystemExit("Usage: omni convert <file.deb>")
-    out = convert_deb_to_arch_package(src, out_dir=args.out)
+
+    out = convert_deb_to_arch_package(src, out_dir=out_dir)
+    payload = {
+        "mode": "converted-deb-arch",
+        "source": src,
+        "ok": out.ok,
+        "error": out.error,
+        "package_file": out.target_package,
+        "pkgname": out.pkgname,
+        "pkgver": out.pkgver,
+        "arch": out.arch,
+        "depends": out.depends,
+        "optdepends": out.optdepends,
+        "provides": out.provides,
+        "scripts": out.scripts,
+        "notes": out.notes,
+        "installed": False,
+    }
     if not out.ok:
-        print(f"Convert failed: {out.error}")
+        if json_out:
+            _emit_json(payload)
+        else:
+            print(f"Convert failed: {out.error}")
+        return 1
+
+    if not install or json_out or dry_run:
+        if json_out:
+            _emit_json(payload)
+            return 0
+        print(f"Converted package: {out.target_package}")
+        for n in out.notes:
+            print(f"- {n}")
+        if install:
+            print("Dry run: converted package was not installed.")
+        return 0
+
+    if shutil.which("pacman") is None:
+        print("pacman not found; cannot install converted Arch package on this host.")
         return 1
     print(f"Converted package: {out.target_package}")
     for n in out.notes:
         print(f"- {n}")
-    if args.install:
-        if shutil.which("pacman") is None:
-            print("pacman not found; cannot install converted package.")
-            return 1
-        cmd = ["sudo", "pacman", "-U", out.target_package]
-        print("Install command:", shlex.join(cmd))
-        if not args.yes:
-            if not sys.stdin.isatty():
-                print("Non-interactive shell: re-run with --yes to install.")
-                return 0
-            ok = _confirm("Install converted package? [y/N] ")
-            if not ok:
-                print("Aborted.")
-                return 0
-        p = subprocess.run(cmd)
+    cmd = ["sudo", "pacman", "-U", "--noconfirm", out.target_package]
+    print()
+    print("Install command:", shlex.join(cmd))
+    if not yes:
+        if not sys.stdin.isatty():
+            print("Non-interactive shell: re-run with --yes to install.")
+            return 0
+        if not _confirm("Install converted package? [y/N] "):
+            print("Aborted.")
+            return 0
+    p = subprocess.run(cmd)
+    if p.returncode != 0:
         return p.returncode
+    try:
+        from .bridge import record_converted_install
+
+        record_converted_install(
+            out.pkgname or "",
+            out.pkgver,
+            src,
+            out.target_package,
+            _pacman_file_list(out.pkgname or ""),
+        )
+        print("Recorded converted install for `omni remove`.")
+    except Exception:
+        pass
     return 0
+
+
+def cmd_convert(args: argparse.Namespace) -> int:
+    src = args.file
+    if not src:
+        raise SystemExit("Usage: omni convert <file.deb|https://.../package.deb>")
+    return _convert_and_maybe_install(
+        src,
+        out_dir=args.out,
+        install=bool(args.install),
+        yes=bool(args.yes),
+        dry_run=False,
+        json_out=False,
+    )
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
@@ -1091,9 +1192,11 @@ def cmd_remove(args: argparse.Namespace) -> int:
         if not installs:
             print("No tracked source installs.")
             return 1
-        print("Tracked source installs:")
+        print("Tracked installs:")
         for e in installs[-10:]:
-            print(f"- {e.get('project')}  ({e.get('source_url')})")
+            label = e.get("pacman_name") or e.get("project")
+            kind = e.get("type") or "source"
+            print(f"- {label} [{kind}]  ({e.get('source_url')})")
         print("\nUse: omni remove <name>  or  omni remove -U recent")
         return 0
 
@@ -1279,6 +1382,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--profile", choices=["default", "dev", "runtime"], default="default", help="Prefer dev/runtime package variants when available")
     i.add_argument("--offline", action="store_true", help="Do not query Repology; use local mappings only")
     i.add_argument("-U", "--source-url", help="Source git URL (or repo URL) to build/install from directly")
+    i.add_argument("--out", help="Output directory for converted .deb packages")
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
     i.add_argument("--system", action="store_true", help="Use system-wide install for source-build fallback (may use sudo)")
     i.add_argument("--json", action="store_true", help="Output JSON (does not execute install)")
@@ -1317,8 +1421,8 @@ def build_parser() -> argparse.ArgumentParser:
     su = sub.add_parser("self-update", help="Update Omni (git pull / pipx refresh)")
     su.set_defaults(func=cmd_self_update)
 
-    cv = sub.add_parser("convert", help="Convert a foreign package (currently .deb) into a host-native package (best-effort)")
-    cv.add_argument("file", help="Path to package file (e.g. package.deb)")
+    cv = sub.add_parser("convert", help="Convert a foreign package (currently .deb -> Arch) into a host-native package")
+    cv.add_argument("file", help="Path or URL of package file (e.g. package.deb or https://.../package.deb)")
     cv.add_argument("--out", help="Output directory")
     cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
@@ -1368,6 +1472,7 @@ def _normalize_argv(argv: List[str]) -> List[str]:
         "--version": "--version",
         "self-update": "self-update",
         "selfupdate": "self-update",
+        "convert": "convert",
     }
     # normalize first positional token if it's a command/alias
     first = args[0].lower()

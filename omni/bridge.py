@@ -339,9 +339,26 @@ def _collect_installed_files(result: BuildResult) -> list[str]:
     return out
 
 
-def record_install(result: BuildResult, system_install: bool = False) -> None:
+def _record_entry(entry: dict[str, Any]) -> None:
     data = _load_manifest()
+    installs = [
+        e
+        for e in data.get("installs", [])
+        if not (
+            e.get("type") == entry.get("type")
+            and e.get("project") == entry.get("project")
+            and e.get("source_url") == entry.get("source_url")
+            and e.get("pacman_name") == entry.get("pacman_name")
+        )
+    ]
+    installs.append(entry)
+    data["installs"] = installs[-100:]
+    _save_manifest(data)
+
+
+def record_install(result: BuildResult, system_install: bool = False) -> None:
     entry = {
+        "type": "source",
         "project": result.project,
         "source_url": result.source_url,
         "build_dir": result.build_dir,
@@ -351,11 +368,30 @@ def record_install(result: BuildResult, system_install: bool = False) -> None:
         "steps": result.steps[-10:],
         "installed_files": _collect_installed_files(result),
     }
-    # remove prior entries for same project+source
-    installs = [e for e in data.get("installs", []) if not (e.get("project")==result.project and e.get("source_url")==result.source_url)]
-    installs.append(entry)
-    data["installs"] = installs[-100:]
-    _save_manifest(data)
+    _record_entry(entry)
+
+
+def record_converted_install(
+    pkgname: str,
+    pkgver: Optional[str],
+    source: str,
+    package_file: Optional[str],
+    installed_files: Optional[List[str]] = None,
+) -> None:
+    entry = {
+        "type": "converted",
+        "project": pkgname,
+        "pacman_name": pkgname,
+        "pkgver": pkgver,
+        "source_url": source,
+        "package_file": package_file,
+        "build_dir": os.path.dirname(package_file) if package_file else None,
+        "install_prefix": "/",
+        "system_install": True,
+        "installed_at": datetime.now(timezone.utc).isoformat(),
+        "installed_files": installed_files or [],
+    }
+    _record_entry(entry)
 
 
 def list_installs() -> list[dict[str, Any]]:
@@ -390,20 +426,57 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
         target = installs[-1]
     else:
         key = (name_or_url or "").strip().lower()
-        # match by project name or source url
+        # match by project name, pacman name, or source url
         for e in reversed(installs):
-            if str(e.get("project","")) .lower() == key or str(e.get("source_url","")) .lower() == key:
+            if (
+                str(e.get("project", "")).lower() == key
+                or str(e.get("pacman_name", "")).lower() == key
+                or str(e.get("source_url", "")).lower() == key
+                or str(e.get("package_file", "")).lower() == key
+            ):
                 target = e
                 break
         if target is None:
-            # try basename of url
+            # try basename of url / package file
             for e in reversed(installs):
-                su = str(e.get("source_url",""))
-                if su.rstrip("/").split("/")[-1].replace('.git','').lower() == key:
+                su = str(e.get("source_url", "") or e.get("package_file", ""))
+                base = su.rstrip("/").split("/")[-1].replace('.git', '')
+                if base.lower() == key:
                     target = e
                     break
     if not target:
         return False, f"No tracked install found for '{name_or_url}'."
+
+    # Converted packages are registered with pacman; remove through pacman so
+    # the local database stays consistent instead of deleting files manually.
+    pacman_name = str(target.get("pacman_name") or "")
+    if target.get("type") == "converted" and pacman_name and _which("pacman"):
+        q = subprocess.run(["pacman", "-Q", pacman_name], capture_output=True, text=True)
+        if q.returncode == 0:
+            print(f"[omni] Removing pacman package: {pacman_name}")
+            p = subprocess.run(["sudo", "pacman", "-R", "--noconfirm", pacman_name])
+            if p.returncode != 0:
+                return False, f"pacman -R failed for '{pacman_name}' (exit {p.returncode})."
+            new_installs = [e for e in installs if e is not target]
+            data["installs"] = new_installs
+            _save_manifest(data)
+            kept = target.get("package_file")
+            msg = f"Removed pacman package '{pacman_name}'."
+            if kept:
+                msg += f" Converted package file kept at: {kept}"
+            return True, msg
+
+    if target.get("type") == "converted":
+        # Not registered with pacman (already removed manually, or pacman is
+        # unavailable). Never manually delete recorded system paths: they may
+        # now belong to a different package. Just clear Omni's tracking entry.
+        new_installs = [e for e in installs if e is not target]
+        data["installs"] = new_installs
+        _save_manifest(data)
+        return True, (
+            f"'{pacman_name or target.get('project')}' is not registered in the pacman "
+            "database; cleared Omni tracking without deleting any files."
+        )
 
     project = str(target.get("project") or "")
     prefix = str(target.get("install_prefix") or os.path.expanduser("~/.local"))

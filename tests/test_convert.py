@@ -1,0 +1,232 @@
+import gzip
+import io
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from omni import bridge
+from omni.cli import _is_deb_input
+from omni.convert import (
+    _map_dependency_field,
+    _parse_dep_alternatives,
+    _sanitize_version,
+    _translate_maintainer_scripts,
+    convert_deb_to_arch_package,
+)
+from omni.mappings import load_mappings
+
+
+def _tar_xz(files):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:xz") as tf:
+        for name, data in files.items():
+            if isinstance(data, tuple) and data and data[0] == "link":
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.SYMTYPE
+                info.linkname = data[1]
+                info.mode = 0o777
+                tf.addfile(info)
+            else:
+                payload = data if isinstance(data, bytes) else str(data).encode()
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                info.mode = 0o644
+                tf.addfile(info, io.BytesIO(payload))
+    return buf.getvalue()
+
+
+def _ar(members):
+    out = bytearray(b"!<arch>\n")
+    for name, data in members:
+        header = f"{name:<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n".encode()
+        assert len(header) == 60, len(header)
+        out += header
+        out += data
+        if len(data) % 2:
+            out += b"\n"
+    return bytes(out)
+
+
+def _make_deb(path: Path) -> None:
+    control = (
+        "Package: test-hello\n"
+        "Version: 1:1.2-3\n"
+        "Architecture: all\n"
+        "Maintainer: Test <test@example.com>\n"
+        "Installed-Size: 4\n"
+        "Homepage: https://example.com/test-hello\n"
+        "Description: Test hello package\n"
+        "Depends: libc6 (>= 2.31), fortune-mod\n"
+        "Recommends: sqlite3\n"
+        "Provides: hello-virtual\n"
+    )
+    control_tar = _tar_xz(
+        {
+            "control": control,
+            "postinst": "#!/bin/sh\nset -e\nexit 0\n",
+        }
+    )
+    data_tar = _tar_xz(
+        {
+            "usr/share/hello.txt": "hello omni\n",
+            "lib/libhello.so": "fake-library-bytes\n",
+            "usr/bin/hello": ("link", "../share/hello.txt"),
+        }
+    )
+    deb = _ar(
+        [
+            ("debian-binary", b"2.0\n"),
+            ("control.tar.xz", control_tar),
+            ("data.tar.xz", data_tar),
+        ]
+    )
+    path.write_bytes(deb)
+
+
+@unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required for converter integration test")
+class TestConvertDebToArch(unittest.TestCase):
+    def test_dependency_parsing_and_version_sanitize(self):
+        self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")
+        alts = _parse_dep_alternatives("libc6 (>= 2.31) | glibc2")
+        self.assertEqual(alts[0], ("libc6", ">=", "2.31"))
+        deps, _unmapped = _map_dependency_field("libc6 (>= 2.31)", load_mappings())
+        self.assertEqual(deps, ["glibc>=2.31"])
+
+    def test_maintainer_script_translation(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "postinst").write_text("#!/bin/sh\necho installed\n", encoding="utf-8")
+            Path(td, "prerm").write_text("#!/bin/sh\n# debconf\ndebconf-communicate\n", encoding="utf-8")
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(td)
+            self.assertEqual(kept, ["postinst"])
+            self.assertEqual(skipped, ["prerm"])
+            self.assertIsNotNone(text)
+            self.assertIn("post_install()", text)
+            self.assertIn("echo installed", text)
+
+    def test_is_deb_input(self):
+        self.assertTrue(_is_deb_input("https://example.com/x.deb?dl=1"))
+        self.assertTrue(_is_deb_input("/tmp/x.deb"))
+        self.assertFalse(_is_deb_input("ripgrep"))
+
+    def test_synthetic_deb_converts_to_valid_arch_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            deb = root / "test-hello.deb"
+            _make_deb(deb)
+            out_dir = root / "out"
+            result = convert_deb_to_arch_package(str(deb), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.pkgname, "test-hello")
+            self.assertEqual(result.pkgver, "1.2.3-1")
+            self.assertIn("fortune-mod", result.depends)
+            self.assertTrue(any(d.startswith("glibc>=") for d in result.depends))
+            self.assertTrue(any(d.startswith("sqlite:") for d in result.optdepends))
+            self.assertIn("hello-virtual", result.provides)
+
+            pkg = Path(result.target_package)
+            self.assertTrue(pkg.exists())
+
+            listing = subprocess.run(
+                ["bsdtar", "-tf", str(pkg)], capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+            self.assertIn(".PKGINFO", listing)
+            self.assertIn(".MTREE", listing)
+            self.assertIn(".BUILDINFO", listing)
+            self.assertNotIn("./.PKGINFO", listing)
+            self.assertIn("usr/lib/libhello.so", listing)  # usrmerge from /lib
+            self.assertNotIn("lib/libhello.so", listing)
+
+            pkginfo = subprocess.run(
+                ["bsdtar", "-xOf", str(pkg), ".PKGINFO"], capture_output=True, text=True, check=True
+            ).stdout
+            self.assertIn("pkgname = test-hello", pkginfo)
+            self.assertIn("depend = fortune-mod", pkginfo)
+            self.assertIn("optdepend = sqlite:", pkginfo)
+            self.assertIn("provides = hello-virtual", pkginfo)
+
+            mtree_raw = subprocess.run(
+                ["bsdtar", "-xOf", str(pkg), ".MTREE"], capture_output=True, check=True
+            ).stdout
+            mtree = gzip.decompress(mtree_raw).decode("utf-8", "ignore")
+            self.assertIn("sha256digest=", mtree)
+            self.assertIn("./usr/lib/libhello.so", mtree)
+
+
+class TestConvertedRemoval(unittest.TestCase):
+    def test_remove_converted_uses_pacman(self):
+        class _Proc:
+            def __init__(self, code):
+                self.returncode = code
+                self.stdout = ""
+                self.stderr = ""
+
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return _Proc(0)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                bridge.record_converted_install(
+                    "fortunes-debian-hints",
+                    "2.01.5+nmu1-1",
+                    "https://example.com/fortunes-debian-hints.deb",
+                    "/tmp/fortunes-debian-hints-2.01.5+nmu1-1-any.pkg.tar.zst",
+                    ["/usr/share/games/fortunes/debian-hints"],
+                )
+                with (
+                    mock.patch.object(bridge, "_which", return_value=True),
+                    mock.patch.object(bridge.subprocess, "run", side_effect=fake_run),
+                ):
+                    ok, msg = bridge.remove_install("fortunes-debian-hints")
+                self.assertTrue(ok, msg)
+                self.assertIn(["pacman", "-Q", "fortunes-debian-hints"], calls)
+                self.assertIn(
+                    ["sudo", "pacman", "-R", "--noconfirm", "fortunes-debian-hints"],
+                    calls,
+                )
+                self.assertEqual(bridge.list_installs(), [])
+
+    def test_remove_unregistered_converted_clears_tracking_only(self):
+        class _Proc:
+            def __init__(self, code):
+                self.returncode = code
+                self.stdout = ""
+                self.stderr = ""
+
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            # pacman -Q reports not found
+            return _Proc(1)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                bridge.record_converted_install(
+                    "fortunes-debian-hints",
+                    "2.01.5+nmu1-1",
+                    "https://example.com/fortunes-debian-hints.deb",
+                    "/tmp/fortunes-debian-hints.pkg.tar.zst",
+                    ["/usr/share/games/fortunes/debian-hints"],
+                )
+                with (
+                    mock.patch.object(bridge, "_which", return_value=True),
+                    mock.patch.object(bridge.subprocess, "run", side_effect=fake_run),
+                ):
+                    ok, msg = bridge.remove_install("fortunes-debian-hints")
+                self.assertTrue(ok, msg)
+                self.assertIn("not registered", msg)
+                # must never fall through to manual file deletion
+                self.assertFalse(any("rm" in part for cmd in calls for part in cmd))
+                self.assertEqual(bridge.list_installs(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

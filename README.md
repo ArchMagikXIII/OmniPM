@@ -174,10 +174,12 @@ Notes:
 ```bash
 omni update                    # update host packages (like a lightweight topgrade)
 omni setup                     # install common build tools for source builds
-omni remove                    # list tracked source-build installs
-omni remove -U recent          # remove the last tracked source install
+omni remove                    # list tracked installs (source builds + converted packages)
+omni remove -U recent          # remove the last tracked install
 omni versions ripgrep          # list versions across Debian/Arch/Fedora/Void
-omni convert package.deb --install  # experimental .deb -> Arch package slice
+omni convert package.deb --install  # convert a .deb into a native Arch package and install it
+omni install package.deb       # same conversion flow, via install
+omni install https://example.com/package.deb  # download, convert, and install
 ```
 
 ## How translation works
@@ -185,8 +187,9 @@ omni convert package.deb --install  # experimental .deb -> Arch package slice
 1. **Exact local package check** (for host installs): asks the native manager/AUR helper for the exact package before using ranked search results.
 2. **Local mappings** (`omni/mappings.py` + bundled `omni/data/mappings.json` / `~/.config/omnipkg/mappings.json`) for common name differences (e.g. `libssl-dev` <-> `openssl-devel`). Fuzzy mapping matches are reported as medium confidence.
 3. **Repology lookup** (when online and cached) to find the canonical project and the installable **binary** package name in the target distro repos (Debian/Arch/AUR/Fedora/Void). Stable release repos are preferred over unstable/rawhide/backports.
-4. **Source-build fallback** when no verified native equivalent exists, or directly with `omni install -U <url>`.
-5. **Heuristic result** for display/translation output when nothing is confirmed; install treats this as unresolved rather than passing a guessed name to the host manager.
+4. **Foreign package conversion** when the input is a `.deb` file/URL (`omni install <file.deb>` or `omni convert <file.deb> --install`): builds a native Arch package with mapped dependencies and installs it through pacman.
+5. **Source-build fallback** when no verified native equivalent exists, or directly with `omni install -U <url>`.
+6. **Heuristic result** for display/translation output when nothing is confirmed; install treats this as unresolved rather than passing a guessed name to the host manager.
 
 ## Configuration
 
@@ -239,7 +242,7 @@ tests/                # Unit tests
 - Package name translation is not always 1:1 (binary vs source packages, split packages, different naming conventions).
 - Repology provides cross-distro index data, but not every package/repo is perfectly represented.
 - Installing packages still depends on the native package manager and your system's configured repos.
-- `omni convert` is an experimental Debian-data-package-to-Arch slice; dependency and maintainer-script translation are not complete.
+- `omni convert` handles Debian → Arch conversion (metadata, mapped dependencies/provides, usrmerge, gzipped `.MTREE`, simple maintainer scripts) and is proven end-to-end for data packages (e.g. `fortunes-debian-hints`: converted, registered with pacman, verified with `pacman -Qkk`, removable). Complex maintainer scripts (debconf/ucf/systemd helpers, `$1`-conditional logic) are skipped with a warning and need a manual port; binary packages may still fail if their libraries/paths are incompatible.
 - Source builds are best-effort and depend on the upstream build system and dependencies being discoverable.
 
 ## License
