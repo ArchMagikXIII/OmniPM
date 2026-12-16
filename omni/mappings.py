@@ -330,6 +330,20 @@ BUILTIN_MAPPINGS: Dict[str, Dict[str, object]] = {
         "fedora": ["bat"],
         "void": ["bat"],
     },
+    "egl": {
+        "description": "EGL runtime/library",
+        "debian": {"dev": ["libegl1-mesa-dev"], "runtime": ["libegl1"]},
+        "arch": {"dev": ["libglvnd"], "runtime": ["libglvnd"]},
+        "fedora": {"dev": ["mesa-libEGL-devel"], "runtime": ["mesa-libEGL"]},
+        "void": {"dev": ["libglvnd-devel"], "runtime": ["libglvnd"]},
+    },
+    "libdrm": {
+        "description": "Direct Rendering Manager library",
+        "debian": {"dev": ["libdrm-dev"], "runtime": ["libdrm2"]},
+        "arch": {"dev": ["libdrm"], "runtime": ["libdrm"]},
+        "fedora": {"dev": ["libdrm-devel"], "runtime": ["libdrm"]},
+        "void": {"dev": ["libdrm-devel"], "runtime": ["libdrm"]},
+    },
 }
 
 
