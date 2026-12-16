@@ -493,6 +493,48 @@ class TestConvertedRemoval(unittest.TestCase):
                 self.assertEqual(seen["debian_name"], "hello-omni-test")
                 self.assertTrue(seen["yes"])
 
+    def test_upgrade_converted_rpm_when_upstream_newer(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                bridge.record_converted_install(
+                    "hello-rpm",
+                    "1.0.1.fc42-1",
+                    "https://example.com/hello-1.0-1.fc42.x86_64.rpm",
+                    "/tmp/hello-rpm-1.0.1.fc42-1-x86_64.pkg.tar.zst",
+                    [],
+                    source_kind="rpm",
+                    fedora_name="hello-rpm",
+                    fedora_url="https://example.com/hello-1.0-1.fc42.x86_64.rpm",
+                    fedora_release="42",
+                )
+                seen = {}
+
+                def fake_convert(path, **kwargs):
+                    seen["path"] = path
+                    seen.update(kwargs)
+                    return 0
+
+                with (
+                    mock.patch(
+                        "omni.convert.find_fedora_package",
+                        return_value=(
+                            "https://example.com/hello-2.0-1.fc42.x86_64.rpm",
+                            "2.0-1.fc42",
+                            "hello-rpm",
+                            "42",
+                        ),
+                    ),
+                    mock.patch("omni.convert._download_file", return_value="/tmp/hello-2.0.rpm"),
+                    mock.patch("omni.cli._convert_and_maybe_install", side_effect=fake_convert),
+                ):
+                    upgraded = _upgrade_converted_installs()
+                self.assertEqual(upgraded, ["hello-rpm"])
+                self.assertEqual(seen["record_source"], "https://example.com/hello-2.0-1.fc42.x86_64.rpm")
+                self.assertEqual(seen["fedora_name"], "hello-rpm")
+                self.assertEqual(seen["fedora_url"], "https://example.com/hello-2.0-1.fc42.x86_64.rpm")
+                self.assertEqual(seen["fedora_release"], "42")
+                self.assertTrue(seen["yes"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -668,6 +669,24 @@ def is_newer_debian_version(new_version: str, recorded_pkgver: str) -> bool:
     return _deb_version_key(new_version) > _deb_version_key(old)
 
 
+def is_newer_rpm_version(new_version_release: str, recorded_pkgver: str) -> bool:
+    """True if an upstream Fedora version-release is newer than a converted RPM pkgver.
+
+    Recorded pkgvers look like ``1.0.1.fc42-1`` (upstream ver.rel + Arch rel);
+    both sides are normalized to ``ver.rel`` and compared with a tolerant
+    numeric/string key.
+    """
+    old = (recorded_pkgver or "").strip()
+    if "-" in old:
+        old = old.rsplit("-", 1)[0]
+    new = (new_version_release or "").strip()
+    if ":" in new and new.split(":", 1)[0].isdigit():
+        new = new.split(":", 1)[1]
+    if "-" in new:
+        new = new.replace("-", ".", 1)
+    return _deb_version_key(new) > _deb_version_key(old)
+
+
 def fetch_debian_package_by_name(
     name: str,
     out_dir: str,
@@ -687,6 +706,198 @@ def fetch_debian_package_by_name(
         url = find_debian_package_url(cand, host_arch=arch)
         if url:
             return _download_deb(url, out_dir), url, cand
+    return None
+
+
+FEDORA_RELEASES = ("45", "44", "43", "42", "41")
+
+
+def _find_primary_href(repomd_text: str) -> Optional[str]:
+    m = re.search(r'<data type="primary">.*?<location href="([^"]+)"', repomd_text, re.S)
+    return m.group(1) if m else None
+
+
+def _fedora_bases(release: str, arch: str) -> List[str]:
+    return [
+        f"https://download.fedoraproject.org/pub/fedora/linux/releases/{release}/Everything/{arch}/os",
+        f"https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/{release}/Everything/{arch}/os",
+    ]
+
+
+def _choose_fedora_entry(
+    packages: Dict[str, Dict[str, str]], binary_name: str, arch: str
+) -> Optional[Tuple[Dict[str, str], str]]:
+    name = (binary_name or "").strip().lower()
+    for candidate_arch in dict.fromkeys([arch, "noarch"]):
+        entry = packages.get(f"{name}|{candidate_arch}")
+        if entry:
+            return entry, candidate_arch
+    return None
+
+
+def _load_fedora_index(release: str, arch: str) -> Tuple[str, Dict[str, Dict[str, str]]]:
+    """Load (and cache for 24h) a Fedora repo package index.
+
+    Returns (base_url, {name|arch: {version, release, location}}).
+    """
+    import xml.etree.ElementTree as ET
+
+    cache_dir = os.path.expanduser("~/.cache/omnipkg/fedora-index")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(cache_dir, f"{release}-{arch}.json")
+    if os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path) < 86400):
+        with open(cache_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return str(data.get("base", "")), data.get("packages", {})
+
+    last_error: Optional[Exception] = None
+    for base in _fedora_bases(release, arch):
+        try:
+            repomd_url = f"{base}/repodata/repomd.xml"
+            req = urllib.request.Request(repomd_url, headers={"User-Agent": f"OmniPM/{__version__}"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                repomd_text = resp.read().decode("utf-8", "ignore")
+            href = _find_primary_href(repomd_text)
+            if not href:
+                continue
+            primary_name = os.path.basename(urllib.parse.urlparse(href).path)
+            primary_path = os.path.join(cache_dir, f"{release}-{arch}-{primary_name}")
+            if not os.path.exists(primary_path):
+                req2 = urllib.request.Request(f"{base}/{href}", headers={"User-Agent": f"OmniPM/{__version__}"})
+                with urllib.request.urlopen(req2, timeout=300) as resp, open(primary_path + ".tmp", "wb") as f:
+                    shutil.copyfileobj(resp, f)
+                os.replace(primary_path + ".tmp", primary_path)
+
+            packages: Dict[str, Dict[str, str]] = {}
+
+            def _local(tag: str) -> str:
+                return tag.rsplit("}", 1)[-1]
+
+            def _child_text(elem, local: str) -> str:
+                for child in elem:
+                    if _local(child.tag) == local:
+                        return (child.text or "").strip()
+                return ""
+
+            proc = None
+            stream = None
+            close_stream = False
+            try:
+                if primary_path.endswith(".zst"):
+                    if not _which("zstd"):
+                        raise RuntimeError("zstd required to read Fedora repo metadata")
+                    proc = subprocess.Popen(["zstd", "-dc", primary_path], stdout=subprocess.PIPE)
+                    stream = proc.stdout
+                elif primary_path.endswith(".gz"):
+                    stream = gzip.open(primary_path, "rb")
+                    close_stream = True
+                else:
+                    stream = open(primary_path, "rb")
+                    close_stream = True
+                context = ET.iterparse(stream, events=("start", "end"))
+                root = None
+                for event, elem in context:
+                    if event == "start":
+                        if root is None:
+                            root = elem
+                        continue
+                    if _local(elem.tag) != "package":
+                        continue
+                    name = _child_text(elem, "name").lower()
+                    pkg_arch = _child_text(elem, "arch").lower()
+                    if name and pkg_arch in {arch, "noarch"}:
+                        ver_elem = None
+                        loc_href = ""
+                        for child in elem:
+                            lname = _local(child.tag)
+                            if lname == "version":
+                                ver_elem = child
+                            elif lname == "location":
+                                loc_href = child.get("href", "")
+                        if ver_elem is not None and loc_href:
+                            packages[f"{name}|{pkg_arch}"] = {
+                                "version": ver_elem.get("ver", ""),
+                                "release": ver_elem.get("rel", ""),
+                                "location": loc_href,
+                            }
+                    elem.clear()
+                    if root is not None:
+                        try:
+                            root.remove(elem)
+                        except Exception:
+                            pass
+                if proc is not None:
+                    proc.wait(timeout=60)
+            finally:
+                if stream is not None and close_stream:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                if proc is not None and proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+
+            payload = {"base": base, "packages": packages}
+            tmp_cache = cache_path + ".tmp"
+            with open(tmp_cache, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp_cache, cache_path)
+            return base, packages
+        except Exception as e:  # try next base / release
+            last_error = e
+            continue
+    raise RuntimeError(f"Could not load Fedora {release} repo metadata: {last_error}")
+
+
+def find_fedora_package(
+    binary_name: str, host_arch: str = "x86_64"
+) -> Optional[Tuple[str, str, str, str]]:
+    """Find (url, version-release, binary_name, fedora_release) for an RPM."""
+    arch_map = {
+        "x86_64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+        "i686": "i386",
+        "armv7h": "armhfp",
+    }
+    arch = arch_map.get((host_arch or "x86_64").strip().lower(), "x86_64")
+    for release in FEDORA_RELEASES:
+        try:
+            base, packages = _load_fedora_index(release, arch)
+        except Exception:
+            continue
+        chosen = _choose_fedora_entry(packages, binary_name, arch)
+        if chosen:
+            entry, _entry_arch = chosen
+            url = f"{base.rstrip('/')}/{entry['location'].lstrip('/')}"
+            version_release = f"{entry.get('version', '')}-{entry.get('release', '')}"
+            return url, version_release, binary_name.strip().lower(), release
+    return None
+
+
+def fetch_fedora_package_by_name(
+    name: str,
+    out_dir: str,
+    host_arch: Optional[str] = None,
+) -> Optional[Tuple[str, str, str, str]]:
+    """Download a Fedora RPM by name. Returns (path, url, used_name, fedora_release)."""
+    import platform
+
+    arch = host_arch or platform.machine() or "x86_64"
+    variants: List[str] = []
+    raw = (name or "").strip().lower()
+    for cand in (raw, raw[5:] if raw.startswith("rust-") else ""):
+        if cand and cand not in variants:
+            variants.append(cand)
+    os.makedirs(out_dir, exist_ok=True)
+    for cand in variants:
+        found = find_fedora_package(cand, host_arch=arch)
+        if found:
+            url, _ver_rel, _used, release = found
+            return _download_file(url, out_dir), url, cand, release
     return None
 
 

@@ -599,6 +599,20 @@ def cmd_install(args: argparse.Namespace) -> int:
             or 0
         )
 
+    if getattr(args, "rpm", False):
+        return (
+            _fetch_and_convert_rpm(
+                args.package,
+                out_dir=getattr(args, "out", None),
+                install=True,
+                yes=bool(args.yes or direct_source_mode),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                json_out=bool(getattr(args, "json", False)),
+                auto=False,
+            )
+            or 0
+        )
+
     # Direct source URL mode: skip package-manager resolution and go straight to build/install.
     if direct_source_mode:
         from .bridge import build_from_source
@@ -773,9 +787,20 @@ def cmd_install(args: argparse.Namespace) -> int:
                 json_out=False,
                 auto=True,
             )
+            if rc is None:
+                print("Trying Fedora RPM conversion...")
+                rc = _fetch_and_convert_rpm(
+                    res.canonical or res.query,
+                    out_dir=getattr(args, "out", None),
+                    install=True,
+                    yes=bool(args.yes),
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                    json_out=False,
+                    auto=True,
+                )
             if rc is not None:
                 return rc
-            print("No convertible Debian package found; falling back to source build...")
+            print("No convertible Debian/RPM package found; falling back to source build...")
 
         # Best-effort fallback: build from source for host system
         from .bridge import build_from_source
@@ -985,14 +1010,22 @@ def _update_steps(info) -> List[tuple[str, List[str]]]:
 
 
 def _upgrade_converted_installs() -> List[str]:
-    """Re-fetch/re-convert converted packages whose Debian upstream advanced.
+    """Re-fetch/re-convert converted packages whose upstream advanced.
 
-    Returns pacman names that were upgraded. Best-effort: entries without a
-    known Debian binary name are skipped.
+    Debian entries are tracked by Debian binary name; RPM entries by Fedora
+    binary name (``fedora_name``). Returns pacman names that were upgraded.
+    Best-effort: entries without a known upstream binary name are skipped.
     """
     try:
         from .bridge import list_installs
-        from .convert import _download_deb, find_debian_package, is_newer_debian_version
+        from .convert import (
+            _download_deb,
+            _download_file,
+            find_debian_package,
+            find_fedora_package,
+            is_newer_debian_version,
+            is_newer_rpm_version,
+        )
     except Exception:
         return []
 
@@ -1000,43 +1033,80 @@ def _upgrade_converted_installs() -> List[str]:
     for entry in list_installs():
         if entry.get("type") != "converted":
             continue
-        if entry.get("source_kind") == "rpm":
-            continue  # RPM-upgrade tracking is not implemented yet
         pacman_name = str(entry.get("pacman_name") or entry.get("project") or "")
-        source_url = str(entry.get("source_url") or "")
-        deb_name = str(entry.get("debian_name") or "")
-        if not deb_name and source_url.lower().split("?", 1)[0].endswith(".deb"):
-            deb_name = pacman_name
-        if not pacman_name or not deb_name:
+        source_kind = str(entry.get("source_kind") or "deb")
+        if not pacman_name:
             continue
         try:
+            if source_kind == "rpm":
+                fedora_name = str(entry.get("fedora_name") or "")
+                if not fedora_name:
+                    continue
+                found = find_fedora_package(fedora_name)
+                if not found:
+                    continue
+                url, version_release, _used_name, _release = found
+                if not is_newer_rpm_version(version_release, str(entry.get("pkgver") or "")):
+                    continue
+                print(
+                    f"\n[converted:{pacman_name}] upstream Fedora {fedora_name} {version_release} is newer; upgrading..."
+                )
+                dl_dir = os.path.expanduser("~/.cache/omnipkg/rpm-downloads")
+                os.makedirs(dl_dir, exist_ok=True)
+                try:
+                    rpm_path = _download_file(url, dl_dir)
+                    rc = _convert_and_maybe_install(
+                        rpm_path,
+                        out_dir=dl_dir,
+                        install=True,
+                        yes=True,  # user already confirmed `omni update`
+                        record_source=url,
+                        fedora_name=fedora_name,
+                        fedora_url=url,
+                        fedora_release=str(entry.get("fedora_release") or _release),
+                    )
+                except Exception as e:
+                    print(f"[converted:{pacman_name}] upgrade failed: {e}")
+                    continue
+                if rc == 0:
+                    upgraded.append(pacman_name)
+                continue
+
+            # Debian path (existing behavior).
+            source_url = str(entry.get("source_url") or "")
+            deb_name = str(entry.get("debian_name") or "")
+            if not deb_name and source_url.lower().split("?", 1)[0].endswith(".deb"):
+                deb_name = pacman_name
+            if not deb_name:
+                continue
             found = find_debian_package(deb_name)
-        except Exception:
-            continue
-        if not found:
-            continue
-        url, version, used_name = found
-        if not is_newer_debian_version(version, str(entry.get("pkgver") or "")):
-            continue
-        print(f"\n[converted:{pacman_name}] upstream Debian {used_name} {version} is newer; upgrading...")
-        dl_dir = os.path.expanduser("~/.cache/omnipkg/deb-downloads")
-        os.makedirs(dl_dir, exist_ok=True)
-        try:
-            deb_path = _download_deb(url, dl_dir)
-            rc = _convert_and_maybe_install(
-                deb_path,
-                out_dir=dl_dir,
-                install=True,
-                yes=True,  # user already confirmed `omni update`
-                record_source=url,
-                debian_name=used_name,
-                debian_url=url,
-            )
+            if not found:
+                continue
+            url, version, used_name = found
+            if not is_newer_debian_version(version, str(entry.get("pkgver") or "")):
+                continue
+            print(f"\n[converted:{pacman_name}] upstream Debian {used_name} {version} is newer; upgrading...")
+            dl_dir = os.path.expanduser("~/.cache/omnipkg/deb-downloads")
+            os.makedirs(dl_dir, exist_ok=True)
+            try:
+                deb_path = _download_deb(url, dl_dir)
+                rc = _convert_and_maybe_install(
+                    deb_path,
+                    out_dir=dl_dir,
+                    install=True,
+                    yes=True,  # user already confirmed `omni update`
+                    record_source=url,
+                    debian_name=used_name,
+                    debian_url=url,
+                )
+            except Exception as e:
+                print(f"[converted:{pacman_name}] upgrade failed: {e}")
+                continue
+            if rc == 0:
+                upgraded.append(pacman_name)
         except Exception as e:
-            print(f"[converted:{pacman_name}] upgrade failed: {e}")
+            print(f"[converted:{pacman_name}] upgrade check failed: {e}")
             continue
-        if rc == 0:
-            upgraded.append(pacman_name)
     return upgraded
 
 
@@ -1197,6 +1267,9 @@ def _convert_and_maybe_install(
     record_source: Optional[str] = None,
     debian_name: Optional[str] = None,
     debian_url: Optional[str] = None,
+    fedora_name: Optional[str] = None,
+    fedora_url: Optional[str] = None,
+    fedora_release: Optional[str] = None,
 ) -> int:
     from .convert import convert_deb_to_arch_package, convert_rpm_to_arch_package
 
@@ -1268,6 +1341,9 @@ def _convert_and_maybe_install(
             debian_name=debian_name,
             debian_url=debian_url,
             source_kind=out.source_kind,
+            fedora_name=fedora_name,
+            fedora_url=fedora_url,
+            fedora_release=fedora_release,
         )
         print("Recorded converted install for `omni remove`.")
     except Exception:
@@ -1330,6 +1406,62 @@ def _fetch_and_convert_deb(
     )
 
 
+def _fetch_and_convert_rpm(
+    name: str,
+    *,
+    out_dir: Optional[str],
+    install: bool,
+    yes: bool,
+    dry_run: bool = False,
+    json_out: bool = False,
+    auto: bool = False,
+) -> Optional[int]:
+    """Fetch a Fedora RPM by name, convert it, and optionally install it.
+
+    Returns None only in auto mode when no Fedora package was found.
+    """
+    from .convert import fetch_fedora_package_by_name
+
+    dl_dir = out_dir or (
+        os.path.expanduser("~/.cache/omnipkg/rpm-downloads") if auto else os.getcwd()
+    )
+    os.makedirs(dl_dir, exist_ok=True)
+    if not json_out:
+        print(f"[omni] Looking up Fedora package: {name}")
+    fetched = fetch_fedora_package_by_name(name, out_dir=dl_dir)
+    if not fetched:
+        msg = f"Fedora package not found: {name}"
+        if json_out:
+            _emit_json(
+                {
+                    "mode": "converted-rpm-arch",
+                    "source_kind": "rpm",
+                    "source": name,
+                    "ok": False,
+                    "error": msg,
+                    "installed": False,
+                }
+            )
+            return 1
+        print(msg)
+        return None if auto else 1
+    rpm_path, rpm_url, used_name, fedora_release = fetched
+    if not json_out:
+        print(f"[omni] Found Fedora package {used_name} (Fedora {fedora_release}): {rpm_url}")
+    return _convert_and_maybe_install(
+        rpm_path,
+        out_dir=out_dir,
+        install=install,
+        yes=yes,
+        dry_run=dry_run,
+        json_out=json_out,
+        record_source=rpm_url,
+        fedora_name=used_name,
+        fedora_url=rpm_url,
+        fedora_release=fedora_release,
+    )
+
+
 def cmd_convert(args: argparse.Namespace) -> int:
     src = args.file
     if not src:
@@ -1337,6 +1469,17 @@ def cmd_convert(args: argparse.Namespace) -> int:
     if getattr(args, "deb", False):
         return (
             _fetch_and_convert_deb(
+                src,
+                out_dir=args.out,
+                install=bool(args.install),
+                yes=bool(args.yes),
+                auto=False,
+            )
+            or 0
+        )
+    if getattr(args, "rpm", False):
+        return (
+            _fetch_and_convert_rpm(
                 src,
                 out_dir=args.out,
                 install=bool(args.install),
@@ -1562,6 +1705,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--offline", action="store_true", help="Do not query Repology; use local mappings only")
     i.add_argument("-U", "--source-url", help="Source git URL (or repo URL) to build/install from directly")
     i.add_argument("--deb", action="store_true", help="Fetch this package from Debian by name, convert it to Arch, and install it")
+    i.add_argument("--rpm", action="store_true", help="Fetch this package from Fedora by name, convert it to Arch, and install it")
     i.add_argument("--out", help="Output directory for converted .deb packages")
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
     i.add_argument("--system", action="store_true", help="Use system-wide install for source-build fallback (may use sudo)")
@@ -1605,6 +1749,7 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("file", help="Path or URL of package file (e.g. package.deb, package.rpm, or https://.../package.rpm)")
     cv.add_argument("--out", help="Output directory")
     cv.add_argument("--deb", action="store_true", help="Treat the argument as a Debian package name to fetch and convert")
+    cv.add_argument("--rpm", action="store_true", help="Treat the argument as a Fedora package name to fetch and convert")
     cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
     cv.set_defaults(func=cmd_convert)

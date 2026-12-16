@@ -384,6 +384,9 @@ def record_converted_install(
     debian_name: Optional[str] = None,
     debian_url: Optional[str] = None,
     source_kind: str = "deb",
+    fedora_name: Optional[str] = None,
+    fedora_url: Optional[str] = None,
+    fedora_release: Optional[str] = None,
 ) -> None:
     entry = {
         "type": "converted",
@@ -394,6 +397,9 @@ def record_converted_install(
         "source_url": source,
         "debian_name": debian_name,
         "debian_url": debian_url,
+        "fedora_name": fedora_name,
+        "fedora_url": fedora_url,
+        "fedora_release": fedora_release,
         "package_file": package_file,
         "build_dir": os.path.dirname(package_file) if package_file else None,
         "install_prefix": "/",
