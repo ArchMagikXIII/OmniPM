@@ -26,7 +26,9 @@ from omni.convert import (
     convert_arch_to_deb_package,
     convert_arch_to_rpm_package,
     convert_deb_to_arch_package,
+    convert_package,
     convert_rpm_to_arch_package,
+    detect_package_kind,
     fetch_arch_package_by_name,
     is_newer_debian_version,
     parse_rpm_header,
@@ -440,11 +442,13 @@ class TestConvertArchToDeb(unittest.TestCase):
                 {
                     "usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n",
                     "usr/share/doc/test-pkg/README": "test-pkg documentation\n",
+                    ".INSTALL": "post_install() {\n  echo installed-from-install\n}\npre_remove() {\n  echo $1\n}\n",
                 },
             )
 
             out_dir = root / "out"
             result = convert_arch_to_deb_package(str(arch_pkg), out_dir=str(out_dir))
+            self.assertTrue(any("pre_remove" in n for n in result.notes))
             self.assertTrue(result.ok, result.error)
             self.assertEqual(result.pkgname, "test-pkg")
             self.assertEqual(result.pkgver, "1.0-1")
@@ -495,6 +499,14 @@ class TestConvertArchToDeb(unittest.TestCase):
                 ["tar", "xOf", str(control_tar), "md5sums"], capture_output=True, text=True, check=True
             ).stdout
             self.assertIn("usr/bin/test-pkg", md5sums_text)
+            # .INSTALL post_install translated to postinst; $1-using pre_remove skipped.
+            self.assertIn("postinst", control_listing)
+            self.assertNotIn("prerm", control_listing)
+            postinst_text = subprocess.run(
+                ["tar", "xOf", str(control_tar), "postinst"], capture_output=True, text=True, check=True
+            ).stdout
+            self.assertIn("echo installed-from-install", postinst_text)
+            self.assertIn('case "$1" in', postinst_text)
 
             # Verify data.tar contains payload
             data_raw = subprocess.run(
@@ -577,10 +589,14 @@ class TestConvertArchToRpm(unittest.TestCase):
                     "arch": "x86_64",
                     "depend": ["glibc", "ncurses"],
                 },
-                {"usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n"},
+                {
+                    "usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n",
+                    ".INSTALL": "post_install() {\n  echo installed-from-install\n}\npre_remove() {\n  echo $1\n}\n",
+                },
             )
             out_dir = root / "out"
             result = convert_arch_to_rpm_package(str(arch_pkg), out_dir=str(out_dir))
+            self.assertTrue(any("pre_remove" in n for n in result.notes))
             self.assertTrue(result.ok, result.error)
             self.assertEqual(result.source_kind, "arch")
             self.assertEqual(result.pkgname, "test-pkg")
@@ -598,11 +614,96 @@ class TestConvertArchToRpm(unittest.TestCase):
             self.assertEqual(tags[1021], "linux")  # required by rpm install path
             self.assertIn("glibc", tags[1049])
             self.assertIn("ncurses", tags[1049])
+            # .INSTALL post_install translated to %post (1024); $1-using pre_remove skipped.
+            self.assertIn("echo installed-from-install", str(tags.get(1024) or ""))
+            self.assertIsNone(tags.get(1025))
 
             listing = subprocess.run(
                 ["bsdtar", "-tf", str(rpm_path)], capture_output=True, text=True, check=True
             ).stdout.splitlines()
             self.assertTrue(any(e.endswith("usr/bin/test-pkg") for e in listing))
+
+
+@unittest.skipUnless(
+    shutil.which("bsdtar") and shutil.which("ar") and shutil.which("xz"),
+    "bsdtar/ar/xz required for pivot conversion tests",
+)
+class TestConvertPivot(unittest.TestCase):
+    def test_detect_package_kind(self):
+        self.assertEqual(detect_package_kind("/tmp/x.deb"), "deb")
+        self.assertEqual(detect_package_kind("https://example.com/x.rpm?dl=1"), "rpm")
+        self.assertEqual(detect_package_kind("/tmp/x-1.0.pkg.tar.zst"), "arch")
+        self.assertIsNone(detect_package_kind("ripgrep"))
+
+    def test_same_format_is_an_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            deb = Path(td) / "x.deb"
+            deb.write_bytes(b"not a real deb")
+            result = convert_package(str(deb), "deb", out_dir=td)
+            self.assertFalse(result.ok)
+            self.assertIn("already", result.error or "")
+
+    def test_deb_to_rpm_via_pivot(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            deb = root / "test-hello.deb"
+            _make_deb(deb)
+            out_dir = root / "out"
+            result = convert_package(str(deb), "rpm", out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.source_kind, "deb")
+            self.assertEqual(result.pkgname, "test-hello")
+            rpm_path = Path(result.target_package)
+            self.assertTrue(rpm_path.name.endswith(".rpm"))
+            tags, _off = parse_rpm_header(rpm_path.read_bytes())
+            self.assertEqual(tags[1000], "test-hello")
+            self.assertEqual(tags[1021], "linux")
+            listing = subprocess.run(
+                ["bsdtar", "-tf", str(rpm_path)], capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+            self.assertTrue(any(e.endswith("usr/share/hello.txt") for e in listing))
+            self.assertTrue(any(e.endswith("usr/lib/libhello.so") for e in listing))
+
+    def test_rpm_to_deb_via_pivot(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            (stage / "usr/bin").mkdir(parents=True)
+            (stage / "usr/share").mkdir(parents=True)
+            binary = stage / "usr/bin/hello-rpm"
+            binary.write_bytes(b"#!/bin/sh\necho hello-rpm\n")
+            binary.chmod(0o755)
+            (stage / "usr/share/hello.txt").write_text("hello\n")
+            payload_path = root / "payload.cpio"
+            subprocess.run(
+                ["bsdtar", "--format=newc", "-cf", str(payload_path), "-C", str(stage), "."],
+                check=True,
+            )
+            rpm_path = root / "hello-rpm-1.0-1.fc42.x86_64.rpm"
+            _make_rpm(rpm_path, payload_path.read_bytes())
+
+            out_dir = root / "out"
+            result = convert_package(str(rpm_path), "deb", out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.source_kind, "rpm")
+            self.assertEqual(result.pkgname, "hello-rpm")
+            deb_path = Path(result.target_package)
+            self.assertTrue(deb_path.name.endswith(".deb"))
+            listing = subprocess.run(
+                ["ar", "t", str(deb_path)], capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+            self.assertIn("control.tar.xz", listing)
+            self.assertIn("data.tar.xz", listing)
+            control_raw = subprocess.run(
+                ["ar", "p", str(deb_path), "control.tar.xz"], capture_output=True, check=True
+            ).stdout
+            control_tar = root / "control.tar.xz"
+            control_tar.write_bytes(control_raw)
+            control_text = subprocess.run(
+                ["tar", "xOf", str(control_tar), "control"], capture_output=True, text=True, check=True
+            ).stdout
+            self.assertIn("Package: hello-rpm", control_text)
+            self.assertIn("libc6", control_text)
 
 
 class TestConvertedRemoval(unittest.TestCase):

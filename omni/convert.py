@@ -1761,6 +1761,101 @@ def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] 
 
 
 # ---------------------------------------------------------------------------
+# Arch .INSTALL script translation (for reverse conversions)
+# ---------------------------------------------------------------------------
+
+_ARCH_INSTALL_FUNCTIONS = {
+    "pre_install",
+    "post_install",
+    "pre_upgrade",
+    "post_upgrade",
+    "pre_remove",
+    "post_remove",
+}
+
+
+def _parse_arch_install_script(text: str) -> Dict[str, str]:
+    """Parse shell functions from an Arch .INSTALL script by name."""
+    bodies: Dict[str, str] = {}
+    current: Optional[str] = None
+    buf: List[str] = []
+    for line in text.splitlines():
+        if current is None:
+            m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{", line)
+            if m and m.group(1) in _ARCH_INSTALL_FUNCTIONS:
+                current = m.group(1)
+                buf = []
+            continue
+        if line.strip() == "}":
+            bodies[current] = "\n".join(buf).strip("\n")
+            current = None
+            buf = []
+            continue
+        buf.append(line)
+    return bodies
+
+
+def _usable_install_bodies(bodies: Dict[str, str]) -> Tuple[Dict[str, str], List[str]]:
+    """Drop bodies referencing $1/$2 (Arch vs Debian/RPM argument semantics differ)."""
+    usable: Dict[str, str] = {}
+    skipped: List[str] = []
+    for name, body in bodies.items():
+        if not body.strip() or _script_body_is_trivial(body):
+            continue
+        if "$1" in body or "$2" in body:
+            skipped.append(name)
+            continue
+        usable[name] = body
+    return usable, skipped
+
+
+def _arch_install_to_deb_scripts(bodies: Dict[str, str]) -> Dict[str, str]:
+    """Map Arch .INSTALL functions to Debian maintainer scripts with case dispatch."""
+    mapping = {
+        "preinst": (("install", "pre_install"), ("upgrade", "pre_upgrade")),
+        "postinst": (("install", "post_install"), ("upgrade", "post_upgrade")),
+        "prerm": (("remove", "pre_remove"), ("upgrade", "pre_upgrade")),
+        "postrm": (("remove", "post_remove"), ("upgrade", "post_upgrade")),
+    }
+    scripts: Dict[str, str] = {}
+    for script_name, cases in mapping.items():
+        parts: List[str] = []
+        for case_value, func_name in cases:
+            body = bodies.get(func_name)
+            if body:
+                parts.append((case_value, body))
+        if not parts:
+            continue
+        lines = ["#!/bin/sh", "set -e", 'case "$1" in']
+        for case_value, body in parts:
+            lines.append(f"  {case_value})")
+            for body_line in body.splitlines():
+                lines.append(f"    {body_line}" if body_line.strip() else "")
+            lines.append("    ;;")
+        lines.append("esac")
+        lines.append("exit 0")
+        scripts[script_name] = "\n".join(lines) + "\n"
+    return scripts
+
+
+def _arch_install_to_rpm_scriptlets(bodies: Dict[str, str]) -> Dict[int, str]:
+    """Map Arch .INSTALL functions to RPM scriptlet tags (1023-1026)."""
+    combined: Dict[int, List[str]] = {_RPM_PREIN: [], _RPM_POSTIN: [], _RPM_PREUN: [], _RPM_POSTUN: []}
+    order = [
+        (_RPM_PREIN, "pre_install"),
+        (_RPM_PREIN, "pre_upgrade"),
+        (_RPM_POSTIN, "post_install"),
+        (_RPM_POSTIN, "post_upgrade"),
+        (_RPM_PREUN, "pre_remove"),
+        (_RPM_POSTUN, "post_remove"),
+    ]
+    for tag, func_name in order:
+        if func_name in bodies:
+            combined[tag].append(bodies[func_name])
+    return {tag: "\n".join(parts) + "\n" for tag, parts in combined.items() if parts}
+
+
+# ---------------------------------------------------------------------------
 # Arch -> Debian conversion
 # ---------------------------------------------------------------------------
 
@@ -2010,13 +2105,26 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
         res.optdepends = optdepends
         res.provides = provides
 
-        # Arch .INSTALL scripts have no safe automatic Debian equivalent here;
-        # drop them but say so explicitly instead of silently losing behaviour.
+        # Translate simple Arch .INSTALL functions to Debian maintainer
+        # scripts; bodies referencing $1/$2 are skipped (argument semantics
+        # differ between Arch and Debian script calling conventions).
+        deb_scripts: Dict[str, str] = {}
         install_script = os.path.join(extract, ".INSTALL")
         if os.path.exists(install_script) and os.path.getsize(install_script) > 0:
-            res.notes.append(
-                "Arch .INSTALL script not translated to Debian maintainer scripts (dropped)."
-            )
+            with open(install_script, "r", encoding="utf-8", errors="ignore") as fh:
+                install_bodies = _parse_arch_install_script(fh.read())
+            usable_bodies, skipped_funcs = _usable_install_bodies(install_bodies)
+            deb_scripts = _arch_install_to_deb_scripts(usable_bodies)
+            if deb_scripts:
+                res.notes.append(
+                    f"Translated Arch .INSTALL functions to Debian scripts: {', '.join(sorted(deb_scripts))}"
+                )
+            if skipped_funcs:
+                res.notes.append(
+                    f"Skipped Arch .INSTALL functions referencing $1/$2 (need manual port): {', '.join(sorted(skipped_funcs))}"
+                )
+            if not deb_scripts and not skipped_funcs:
+                res.notes.append("Arch .INSTALL script was empty/trivial; nothing to translate.")
 
         # Separate control metadata from payload (keep directory entries so
         # permissions/ownership of directories survive into the .deb).
@@ -2128,6 +2236,12 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
             with open(os.path.join(control_dir, "md5sums"), "w", encoding="utf-8") as f:
                 f.write("\n".join(md5_lines) + "\n")
             control_members.append("md5sums")
+        for script_name, script_text in deb_scripts.items():
+            script_path = os.path.join(control_dir, script_name)
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(script_text)
+            os.chmod(script_path, 0o755)
+            control_members.append(script_name)
         code, _out, err = _run(
             [
                 "bsdtar",
@@ -2489,9 +2603,21 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
                 file_flags.append(0)
                 file_verifyflags.append(0)
 
+        rpm_scriptlets: Dict[int, str] = {}
         install_script = os.path.join(extract, ".INSTALL")
         if os.path.exists(install_script) and os.path.getsize(install_script) > 0:
-            res.notes.append("Arch .INSTALL script not translated to RPM scriptlets (dropped).")
+            with open(install_script, "r", encoding="utf-8", errors="ignore") as fh:
+                install_bodies = _parse_arch_install_script(fh.read())
+            usable_bodies, skipped_funcs = _usable_install_bodies(install_bodies)
+            rpm_scriptlets = _arch_install_to_rpm_scriptlets(usable_bodies)
+            if rpm_scriptlets:
+                res.notes.append("Translated Arch .INSTALL functions to RPM scriptlets.")
+            if skipped_funcs:
+                res.notes.append(
+                    f"Skipped Arch .INSTALL functions referencing $1/$2 (need manual port): {', '.join(sorted(skipped_funcs))}"
+                )
+            if not rpm_scriptlets and not skipped_funcs:
+                res.notes.append("Arch .INSTALL script was empty/trivial; nothing to translate.")
 
         # Dependencies Fedora-style.
         req_names: List[str] = []
@@ -2588,6 +2714,9 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
         entries.append(_rpm_arr_entry(_RPM_PROVIDEVERSION, [evr] * len(provide_names)))
         entries.append(_rpm_str_entry(1124, 6, "cpio"))
         entries.append(_rpm_str_entry(1125, 6, "gzip"))
+        for _tag in (_RPM_PREIN, _RPM_POSTIN, _RPM_PREUN, _RPM_POSTUN):
+            if _tag in rpm_scriptlets:
+                entries.append(_rpm_str_entry(_tag, 6, rpm_scriptlets[_tag]))
         entries.append(_rpm_arr_entry(5092, [hashlib.sha256(payload_cpio).hexdigest()]))
         entries.append(_rpm_intarr_entry(5093, [8]))
         entries.append(_rpm_arr_entry(5097, [hashlib.sha256(payload_raw).hexdigest()]))
@@ -2638,3 +2767,75 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
         res.install_path = rpm_path
         res.notes.append(f"Converted {pkgname} ({arch_raw}) -> RPM ({rpm_arch})")
         return res
+
+
+# ---------------------------------------------------------------------------
+# Generic conversion dispatcher (Arch package format is the pivot)
+# ---------------------------------------------------------------------------
+
+
+def detect_package_kind(source: str) -> Optional[str]:
+    """Detect package kind from a path/URL: 'deb', 'rpm', 'arch' or None."""
+    clean = (source or "").split("?", 1)[0].split("#", 1)[0].strip().lower()
+    if clean.endswith(".pkg.tar.zst") or clean.endswith(".pkg.tar"):
+        return "arch"
+    if clean.endswith(".rpm"):
+        return "rpm"
+    if clean.endswith(".deb"):
+        return "deb"
+    return None
+
+
+def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> ConvertResult:
+    """Convert a package between formats: target is 'arch', 'deb' or 'rpm'.
+
+    Deb↔RPM conversions pivot through an intermediate Arch package in a
+    temporary directory (the format all converters can produce/consume).
+    """
+    kind = detect_package_kind(source)
+    target = (target or "").strip().lower()
+    if kind is None:
+        return ConvertResult(
+            ok=False,
+            source=source,
+            source_kind="unknown",
+            error=f"Unrecognised package file (expected .deb, .rpm, or .pkg.tar.zst): {source}",
+        )
+    if target not in ("arch", "deb", "rpm"):
+        return ConvertResult(
+            ok=False, source=source, source_kind=kind, error=f"Unknown target format: {target!r}"
+        )
+    if kind == target:
+        return ConvertResult(
+            ok=False,
+            source=source,
+            source_kind=kind,
+            error=f"Source is already a {target} package; no conversion needed.",
+        )
+
+    if kind == "arch":
+        if target == "deb":
+            return convert_arch_to_deb_package(source, out_dir=out_dir)
+        return convert_arch_to_rpm_package(source, out_dir=out_dir)
+
+    if target == "arch":
+        if kind == "deb":
+            return convert_deb_to_arch_package(source, out_dir=out_dir)
+        return convert_rpm_to_arch_package(source, out_dir=out_dir)
+
+    # Cross conversion deb<->rpm via Arch pivot.
+    with tempfile.TemporaryDirectory(prefix="omni-pivot-") as td:
+        if kind == "deb":
+            intermediate = convert_deb_to_arch_package(source, out_dir=td)
+        else:
+            intermediate = convert_rpm_to_arch_package(source, out_dir=td)
+        if not intermediate.ok or not intermediate.target_package:
+            intermediate.source_kind = kind
+            return intermediate
+        if target == "deb":
+            final = convert_arch_to_deb_package(intermediate.target_package, out_dir=out_dir)
+        else:
+            final = convert_arch_to_rpm_package(intermediate.target_package, out_dir=out_dir)
+        final.source_kind = kind
+        final.notes = [f"Converted via Arch package pivot ({kind} -> arch -> {target})."] + intermediate.notes + final.notes
+        return final

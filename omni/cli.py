@@ -1616,6 +1616,9 @@ def cmd_convert(args: argparse.Namespace) -> int:
             return 1
         arch_path, arch_url, _used = fetched
         print(f"[omni] Found Arch package: {arch_url}")
+        if (getattr(args, "target", None) or "deb") == "arch":
+            print(f"Downloaded Arch package: {arch_path}")
+            return 0
         return _convert_arch_input(
             arch_path,
             out_dir=args.out,
@@ -1623,14 +1626,65 @@ def cmd_convert(args: argparse.Namespace) -> int:
             install=bool(args.install),
             yes=bool(getattr(args, "yes", False)),
         )
+    # File/URL input: dispatch by source kind and requested target format.
+    # Defaults: Arch inputs -> deb, Deb/RPM inputs -> arch. Cross conversions
+    # (deb<->rpm) pivot through an intermediate Arch package.
+    kind = None
     if _is_arch_input(src):
-        return _convert_arch_input(
-            src,
-            out_dir=args.out,
-            target=getattr(args, "target", "deb") or "deb",
-            install=bool(args.install),
-            yes=bool(getattr(args, "yes", False)),
-        )
+        kind = "arch"
+    elif _is_rpm_input(src):
+        kind = "rpm"
+    elif _is_deb_input(src):
+        kind = "deb"
+    if kind:
+        target = getattr(args, "target", None) or ("deb" if kind == "arch" else "arch")
+        if target == kind:
+            print(f"Source is already a {target} package; no conversion needed.")
+            return 0
+        if target == "arch":
+            return _convert_and_maybe_install(
+                src,
+                out_dir=args.out,
+                install=bool(args.install),
+                yes=bool(args.yes),
+                dry_run=False,
+                json_out=False,
+            )
+        if kind == "arch":
+            return _convert_arch_input(
+                src,
+                out_dir=args.out,
+                target=target,
+                install=bool(args.install),
+                yes=bool(getattr(args, "yes", False)),
+            )
+        from .convert import convert_package
+
+        out = convert_package(src, target, out_dir=args.out)
+        if not out.ok:
+            print(f"Convert failed: {out.error}")
+            return 1
+        print(f"Converted package: {out.target_package}")
+        for n in out.notes:
+            print(f"- {n}")
+        if args.install:
+            tool = "rpm" if target == "rpm" else "dpkg"
+            if shutil.which(tool) is None:
+                print(f"Note: {tool} not found on this host; install the converted package on the target system with `{tool} -i`.")
+                return 0
+            install_cmd = [tool, "-i", out.target_package] if target == "deb" else [tool, "-i", "--nosignature", out.target_package]
+            cmd = (["sudo"] if shutil.which("sudo") else []) + install_cmd
+            print()
+            print("Install command:", shlex.join(cmd))
+            if not getattr(args, "yes", False):
+                if not sys.stdin.isatty():
+                    print("Non-interactive shell: re-run with --yes to install.")
+                    return 0
+                if not _confirm("Install converted package? [y/N] "):
+                    print("Aborted.")
+                    return 0
+            return subprocess.run(cmd).returncode
+        return 0
     return _convert_and_maybe_install(
         src,
         out_dir=args.out,
@@ -1895,7 +1949,7 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--deb", action="store_true", help="Treat the argument as a Debian package name to fetch and convert")
     cv.add_argument("--rpm", action="store_true", help="Treat the argument as a Fedora package name to fetch and convert")
     cv.add_argument("--arch", action="store_true", help="Treat the argument as an Arch package name to fetch and convert")
-    cv.add_argument("--target", choices=["deb", "rpm"], default="deb", help="Target format for Arch package inputs (default: deb)")
+    cv.add_argument("--target", choices=["arch", "deb", "rpm"], default=None, help="Target format (default: arch for .deb/.rpm inputs, deb for Arch inputs)")
     cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
     cv.set_defaults(func=cmd_convert)
