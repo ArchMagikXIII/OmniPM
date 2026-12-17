@@ -180,6 +180,9 @@ omni versions ripgrep          # list versions across Debian/Arch/Fedora/Void
 omni convert package.deb --install  # convert a .deb into a native Arch package and install it
 omni convert package.rpm --install  # convert an RPM into a native Arch package and install it
 omni convert package.pkg.tar.zst    # reverse: convert an Arch package into a .deb (--install uses dpkg when present)
+omni convert package.pkg.tar.zst --target rpm  # reverse: convert an Arch package into an .rpm
+omni convert sl --arch              # fetch an Arch package by name, convert it to .deb
+omni install sl --arch              # fetch by name, convert to host format (.deb/.rpm), install
 omni install package.deb       # same conversion flow, via install
 omni install package.rpm       # RPM conversion flow, via install
 omni install https://example.com/package.deb  # download, convert, and install
@@ -247,7 +250,7 @@ tests/                # Unit tests
 - Package name translation is not always 1:1 (binary vs source packages, split packages, different naming conventions).
 - Repology provides cross-distro index data, but not every package/repo is perfectly represented.
 - Installing packages still depends on the native package manager and your system's configured repos.
-- `omni convert` handles Debian/RPM → Arch conversion (metadata, mapped dependencies/provides including soname libraries e.g. `libgit2-1.9` → `libgit2` and ELF sonames like `libncurses.so.6` → `ncurses`, usrmerge, gzipped `.MTREE`, simple maintainer scripts/scriptlets) and is proven end-to-end for a Debian data package (`fortunes-debian-hints`), a tiny gcc-compiled binary, Debian’s `bat` binary, and Fedora’s `hello` RPM (`Hello, world!`, `pacman -Qkk` clean). It also handles the reverse **Arch → Debian** conversion (`.PKGINFO` → Debian control with parenthesised version constraints, mapped dependencies, `Installed-Size`/`md5sums`, `ar` archive), proven on Arch’s `sl`/`ca-certificates` packages; Arch `.INSTALL` scripts are dropped with a warning. Complex scripts (debconf/ucf/systemd helpers, `$1`-conditional logic) are skipped with a warning and need a manual port; binaries may still fail if their libraries are incompatible (e.g. Fedora’s `sl` needs narrow `libncurses.so.6`, which Arch doesn’t ship). Source RPMs (`.src.rpm`) are rejected.
+- `omni convert` handles Debian/RPM → Arch conversion (metadata, mapped dependencies/provides including soname libraries e.g. `libgit2-1.9` → `libgit2` and ELF sonames like `libncurses.so.6` → `ncurses`, usrmerge, gzipped `.MTREE`, simple maintainer scripts/scriptlets) and is proven end-to-end for a Debian data package (`fortunes-debian-hints`), a tiny gcc-compiled binary, Debian’s `bat` binary, and Fedora’s `hello` RPM (`Hello, world!`, `pacman -Qkk` clean). It also handles the reverse **Arch → Debian** conversion (`.PKGINFO` → Debian control with parenthesised version constraints, mapped dependencies, `Installed-Size`/`md5sums`, `ar` archive; validated with real `dpkg-deb`/`dpkg` on Arch’s `sl`) and **Arch → RPM** conversion (hand-built RPM header with immutable trailers, aligned store, SHA1/SHA256/MD5 signature digests and full file-list tags, gzip cpio payload; validated with real `rpm -i`/`-q`/`-e` on Arch’s `sl`). Arch `.INSTALL` scripts are dropped with a warning in reverse conversions. Complex scripts (debconf/ucf/systemd helpers, `$1`-conditional logic) are skipped with a warning and need a manual port; binaries may still fail if their libraries are incompatible (e.g. Fedora’s `sl` needs narrow `libncurses.so.6`, which Arch doesn’t ship). Source RPMs (`.src.rpm`) are rejected.
 - Source builds are best-effort and depend on the upstream build system and dependencies being discoverable.
 
 ## License

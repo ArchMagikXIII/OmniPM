@@ -11,19 +11,23 @@ from pathlib import Path
 from unittest import mock
 
 from omni import bridge
-from omni.cli import _is_deb_input
-from omni.cli import _is_rpm_input, _upgrade_converted_installs
+from omni import convert as convert_module
+from omni.cli import _is_deb_input, _upgrade_converted_installs, build_parser
+from omni.cli import _is_rpm_input
 from omni.convert import (
     _choose_debian_entry,
     _map_dependency_field,
     _map_rpm_dependencies,
+    _parse_arch_desc,
     _parse_dep_alternatives,
     _parse_packages_index,
     _sanitize_version,
     _translate_maintainer_scripts,
     convert_arch_to_deb_package,
+    convert_arch_to_rpm_package,
     convert_deb_to_arch_package,
     convert_rpm_to_arch_package,
+    fetch_arch_package_by_name,
     is_newer_debian_version,
     parse_rpm_header,
 )
@@ -385,33 +389,32 @@ class TestConvertRpmToArch(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("bsdtar") and shutil.which("ar") and shutil.which("xz"), "bsdtar/ar/xz required for Arch->Deb test")
+def _build_arch_pkg_fixture(path: Path, pkginfo: dict, files: dict) -> None:
+    """Build a synthetic .pkg.tar.zst Arch package."""
+    root = path.parent
+    stage = root / "stage"
+    stage.mkdir(exist_ok=True)
+    pi_lines = []
+    for k, v in pkginfo.items():
+        if isinstance(v, list):
+            for item in v:
+                pi_lines.append(f"{k} = {item}")
+        else:
+            pi_lines.append(f"{k} = {v}")
+    (stage / ".PKGINFO").write_text("\n".join(pi_lines) + "\n", encoding="utf-8")
+    for name, data in files.items():
+        p = stage / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data if isinstance(data, bytes) else str(data).encode())
+    subprocess.run(
+        ["bsdtar", "-caf", str(path), "--format=ustar", "-C", str(stage), "."],
+        check=True,
+    )
+
+
 class TestConvertArchToDeb(unittest.TestCase):
     def _make_arch_pkg(self, path: Path, pkginfo: dict, files: dict) -> None:
-        """Build a synthetic .pkg.tar.zst Arch package."""
-        import tarfile
-
-        root = path.parent
-        stage = root / "stage"
-        stage.mkdir(exist_ok=True)
-        # .PKGINFO
-        pi_lines = []
-        for k, v in pkginfo.items():
-            if isinstance(v, list):
-                for item in v:
-                    pi_lines.append(f"{k} = {item}")
-            else:
-                pi_lines.append(f"{k} = {v}")
-        (stage / ".PKGINFO").write_text("\n".join(pi_lines) + "\n", encoding="utf-8")
-        # Payload files
-        for name, data in files.items():
-            p = stage / name
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data if isinstance(data, bytes) else str(data).encode())
-        # Create .pkg.tar.zst via bsdtar
-        subprocess.run(
-            ["bsdtar", "-caf", str(path), "--format=ustar", "-C", str(stage), "."],
-            check=True,
-        )
+        _build_arch_pkg_fixture(path, pkginfo, files)
 
     def test_arch_to_deb_conversion(self):
         with tempfile.TemporaryDirectory() as td:
@@ -524,6 +527,82 @@ class TestConvertArchToDeb(unittest.TestCase):
             self.assertTrue(result.ok, result.error)
             self.assertEqual(result.arch, "all")
             self.assertTrue(str(result.target_package).endswith("_all.deb"))
+
+
+@unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required for Arch->RPM test")
+class TestConvertArchToRpm(unittest.TestCase):
+    def test_arch_desc_parsing(self):
+        desc = "%NAME%\nsl\n\n%VERSION%\n5.05-6\n\n%FILENAME%\nsl-5.05-6-x86_64.pkg.tar.zst\n"
+        fields = _parse_arch_desc(desc)
+        self.assertEqual(fields["NAME"], "sl")
+        self.assertEqual(fields["FILENAME"], "sl-5.05-6-x86_64.pkg.tar.zst")
+
+    def test_fetch_arch_package_by_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(
+                    convert_module,
+                    "_load_arch_repo_index",
+                    side_effect=[{"sl": "sl-5.05-6-x86_64.pkg.tar.zst"}, {}],
+                ),
+                mock.patch.object(convert_module, "_download_file", return_value="/tmp/sl.pkg.tar.zst") as dl,
+            ):
+                fetched = fetch_arch_package_by_name("sl", out_dir=td, host_arch="x86_64")
+            self.assertIsNotNone(fetched)
+            path, url, used = fetched
+            self.assertEqual(used, "sl")
+            self.assertIn("extra/os/x86_64/sl-5.05-6-x86_64.pkg.tar.zst", url)
+            dl.assert_called_once()
+
+    def test_cli_arch_and_target_flags(self):
+        parser = build_parser()
+        args = parser.parse_args(["convert", "sl", "--arch", "--target", "rpm"])
+        self.assertTrue(args.arch)
+        self.assertEqual(args.target, "rpm")
+        args2 = parser.parse_args(["install", "sl", "--arch"])
+        self.assertTrue(args2.arch)
+
+    def test_arch_to_rpm_conversion(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arch_pkg = root / "test-pkg-1.0-1-x86_64.pkg.tar.zst"
+            _build_arch_pkg_fixture(
+                arch_pkg,
+                {
+                    "pkgname": "test-pkg",
+                    "pkgver": "1.0-1",
+                    "pkgdesc": "Test Arch package",
+                    "url": "https://example.com/test-pkg",
+                    "license": "MIT",
+                    "arch": "x86_64",
+                    "depend": ["glibc", "ncurses"],
+                },
+                {"usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n"},
+            )
+            out_dir = root / "out"
+            result = convert_arch_to_rpm_package(str(arch_pkg), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.source_kind, "arch")
+            self.assertEqual(result.pkgname, "test-pkg")
+            self.assertEqual(result.pkgver, "1.0-1")
+            self.assertEqual(result.arch, "x86_64")
+            self.assertIn("glibc", result.depends)
+
+            rpm_path = Path(result.target_package)
+            self.assertTrue(rpm_path.name.endswith(".x86_64.rpm"))
+            tags, _off = parse_rpm_header(rpm_path.read_bytes())
+            self.assertEqual(tags[1000], "test-pkg")
+            self.assertEqual(tags[1001], "1.0")
+            self.assertEqual(tags[1002], "1")
+            self.assertEqual(tags[1022], "x86_64")
+            self.assertEqual(tags[1021], "linux")  # required by rpm install path
+            self.assertIn("glibc", tags[1049])
+            self.assertIn("ncurses", tags[1049])
+
+            listing = subprocess.run(
+                ["bsdtar", "-tf", str(rpm_path)], capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+            self.assertTrue(any(e.endswith("usr/bin/test-pkg") for e in listing))
 
 
 class TestConvertedRemoval(unittest.TestCase):

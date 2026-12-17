@@ -618,6 +618,41 @@ def cmd_install(args: argparse.Namespace) -> int:
             or 0
         )
 
+    if getattr(args, "arch", False):
+        from .convert import fetch_arch_package_by_name
+
+        dl_dir = getattr(args, "out", None) or os.path.expanduser("~/.cache/omnipkg/arch-downloads")
+        os.makedirs(dl_dir, exist_ok=True)
+        if not getattr(args, "json", False):
+            print(f"[omni] Looking up Arch package: {args.package}")
+        fetched = fetch_arch_package_by_name(args.package, out_dir=dl_dir)
+        if not fetched:
+            if getattr(args, "json", False):
+                _emit_json(
+                    {
+                        "mode": "converted-arch-deb",
+                        "source_kind": "arch",
+                        "source": args.package,
+                        "ok": False,
+                        "error": f"Arch package not found: {args.package}",
+                        "installed": False,
+                    }
+                )
+            else:
+                print(f"Arch package not found: {args.package}")
+            return 1
+        arch_path, arch_url, _used = fetched
+        target = "rpm" if info.distro_family == "fedora" else "deb"
+        return _convert_arch_input(
+            arch_path,
+            out_dir=getattr(args, "out", None),
+            target=target,
+            install=True,
+            yes=bool(args.yes or direct_source_mode),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=bool(getattr(args, "json", False)),
+        )
+
     # Direct source URL mode: skip package-manager resolution and go straight to build/install.
     if direct_source_mode:
         from .bridge import build_from_source
@@ -1474,6 +1509,76 @@ def _fetch_and_convert_rpm(
     )
 
 
+def _convert_arch_input(
+    src: str,
+    *,
+    out_dir: Optional[str],
+    target: str,
+    install: bool,
+    yes: bool,
+    dry_run: bool = False,
+    json_out: bool = False,
+) -> int:
+    """Convert an Arch package file to .deb (target=deb) or .rpm (target=rpm)."""
+    from .convert import convert_arch_to_deb_package, convert_arch_to_rpm_package
+
+    converter = convert_arch_to_rpm_package if target == "rpm" else convert_arch_to_deb_package
+    out = converter(src, out_dir=out_dir)
+    payload = {
+        "mode": f"converted-{out.source_kind}-{target}",
+        "source_kind": out.source_kind,
+        "source": src,
+        "ok": out.ok,
+        "error": out.error,
+        "package_file": out.target_package,
+        "pkgname": out.pkgname,
+        "pkgver": out.pkgver,
+        "arch": out.arch,
+        "depends": out.depends,
+        "optdepends": out.optdepends,
+        "provides": out.provides,
+        "notes": out.notes,
+        "installed": False,
+    }
+    if not out.ok:
+        if json_out:
+            _emit_json(payload)
+        else:
+            print(f"Convert failed: {out.error}")
+        return 1
+    if json_out:
+        _emit_json(payload)
+        return 0
+    print(f"Converted package: {out.target_package}")
+    for n in out.notes:
+        print(f"- {n}")
+    if not install:
+        return 0
+    if dry_run:
+        print("Dry run: converted package was not installed.")
+        return 0
+    if target == "rpm":
+        tool = "rpm"
+        install_cmd = ["rpm", "-i", "--nosignature", out.target_package]
+    else:
+        tool = "dpkg"
+        install_cmd = ["dpkg", "-i", out.target_package]
+    if shutil.which(tool) is None:
+        print(f"Note: {tool} not found on this host; install the converted package on the target system with `{tool} -i`.")
+        return 0
+    cmd = (["sudo"] if shutil.which("sudo") else []) + install_cmd
+    print()
+    print("Install command:", shlex.join(cmd))
+    if not yes:
+        if not sys.stdin.isatty():
+            print("Non-interactive shell: re-run with --yes to install.")
+            return 0
+        if not _confirm("Install converted package? [y/N] "):
+            print("Aborted.")
+            return 0
+    return subprocess.run(cmd).returncode
+
+
 def cmd_convert(args: argparse.Namespace) -> int:
     src = args.file
     if not src:
@@ -1500,47 +1605,32 @@ def cmd_convert(args: argparse.Namespace) -> int:
             )
             or 0
         )
-    if _is_arch_input(src):
-        from .convert import convert_arch_to_deb_package
+    if getattr(args, "arch", False):
+        from .convert import fetch_arch_package_by_name
 
-        out = convert_arch_to_deb_package(src, out_dir=args.out)
-        payload = {
-            "mode": f"converted-{out.source_kind}-deb",
-            "source_kind": out.source_kind,
-            "source": src,
-            "ok": out.ok,
-            "error": out.error,
-            "package_file": out.target_package,
-            "pkgname": out.pkgname,
-            "pkgver": out.pkgver,
-            "arch": out.arch,
-            "depends": out.depends,
-            "optdepends": out.optdepends,
-            "provides": out.provides,
-            "notes": out.notes,
-        }
-        if not out.ok:
-            print(f"Convert failed: {out.error}")
+        dl_dir = args.out or os.getcwd()
+        print(f"[omni] Looking up Arch package: {src}")
+        fetched = fetch_arch_package_by_name(src, out_dir=dl_dir)
+        if not fetched:
+            print(f"Arch package not found: {src}")
             return 1
-        print(f"Converted package: {out.target_package}")
-        for n in out.notes:
-            print(f"- {n}")
-        if args.install:
-            if shutil.which("dpkg") is None:
-                print("Note: dpkg not found on this host; install the .deb on a Debian system with `dpkg -i`.")
-                return 0
-            cmd = (["sudo"] if shutil.which("sudo") else []) + ["dpkg", "-i", out.target_package]
-            print()
-            print("Install command:", shlex.join(cmd))
-            if not getattr(args, "yes", False):
-                if not sys.stdin.isatty():
-                    print("Non-interactive shell: re-run with --yes to install.")
-                    return 0
-                if not _confirm("Install converted package? [y/N] "):
-                    print("Aborted.")
-                    return 0
-            return subprocess.run(cmd).returncode
-        return 0
+        arch_path, arch_url, _used = fetched
+        print(f"[omni] Found Arch package: {arch_url}")
+        return _convert_arch_input(
+            arch_path,
+            out_dir=args.out,
+            target=getattr(args, "target", "deb") or "deb",
+            install=bool(args.install),
+            yes=bool(getattr(args, "yes", False)),
+        )
+    if _is_arch_input(src):
+        return _convert_arch_input(
+            src,
+            out_dir=args.out,
+            target=getattr(args, "target", "deb") or "deb",
+            install=bool(args.install),
+            yes=bool(getattr(args, "yes", False)),
+        )
     return _convert_and_maybe_install(
         src,
         out_dir=args.out,
@@ -1759,6 +1849,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("-U", "--source-url", help="Source git URL (or repo URL) to build/install from directly")
     i.add_argument("--deb", action="store_true", help="Fetch this package from Debian by name, convert it to Arch, and install it")
     i.add_argument("--rpm", action="store_true", help="Fetch this package from Fedora by name, convert it to Arch, and install it")
+    i.add_argument("--arch", action="store_true", help="Fetch this Arch package by name, convert it to the host format (.deb/.rpm), and install it")
     i.add_argument("--out", help="Output directory for converted .deb packages")
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
     i.add_argument("--system", action="store_true", help="Use system-wide install for source-build fallback (may use sudo)")
@@ -1803,6 +1894,8 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--out", help="Output directory")
     cv.add_argument("--deb", action="store_true", help="Treat the argument as a Debian package name to fetch and convert")
     cv.add_argument("--rpm", action="store_true", help="Treat the argument as a Fedora package name to fetch and convert")
+    cv.add_argument("--arch", action="store_true", help="Treat the argument as an Arch package name to fetch and convert")
+    cv.add_argument("--target", choices=["deb", "rpm"], default="deb", help="Target format for Arch package inputs (default: deb)")
     cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
     cv.set_defaults(func=cmd_convert)
