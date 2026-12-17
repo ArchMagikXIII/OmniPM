@@ -189,6 +189,23 @@ def _sanitize_constraint_version(version: str) -> str:
     return _sanitize_version(version)
 
 
+def _sanitize_deb_version(version: str) -> str:
+    """Sanitize a version for a .deb control field, keeping upstream-revision split.
+
+    Debian versions like ``1.0-1`` (upstream 1.0, Debian revision 1) are kept
+    intact; only truly invalid characters are replaced.
+    """
+    v = (version or "").strip()
+    if ":" in v and v.split(":", 1)[0].isdigit():
+        v = v.split(":", 1)[1]
+    v = re.sub(r"[^A-Za-z0-9.+~-]", ".", v).strip(".")
+    if not v:
+        v = "1"
+    if not v[0].isdigit() and v[0] not in "+~":
+        v = "0." + v
+    return v
+
+
 def _parse_dep_alternatives(expr: str) -> List[Tuple[str, str, str]]:
     """Parse one dependency group into (name, op, version) alternatives."""
     out: List[Tuple[str, str, str]] = []
@@ -1660,4 +1677,393 @@ def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] 
         res.notes.append(f"Converted {pkgname} ({rpm_arch_raw}) -> {arch} pacman package")
         if not kept_scripts and not skipped_scripts:
             res.notes.append("No RPM scriptlets required translation.")
+        return res
+
+
+# ---------------------------------------------------------------------------
+# Arch -> Debian conversion
+# ---------------------------------------------------------------------------
+
+# Arch -> Debian dependency renames. Complements DEB_TO_ARCH_DEP; Arch names
+# not in this map fall back to the Arch name as-is (many packages are
+# identically named in Debian).
+ARCH_TO_DEB_DEP = {
+    "glibc": "libc6",
+    "gcc-libs": "libstdc++6",
+    "gtk3": "libgtk-3-0",
+    "gtk4": "libgtk-4-1",
+    "libadwaita": "libadwaita-1-0",
+    "libdrm": "libdrm2",
+    "libglvnd": "libgl1",
+    "mesa": "libgl1-mesa-dri",
+    "systemd-libs": "libsystemd0",
+    "dbus": "libdbus-1-3",
+    "sqlite": "libsqlite3-0",
+    "openssl": "libssl3",
+    "libcrypto": "libcrypto3",
+    "zlib": "zlib1g",
+    "bzip2": "libbz2-1.0",
+    "xz": "liblzma5",
+    "ncurses": "libncurses6",
+    "readline": "libreadline8",
+    "libffi": "libffi8",
+    "curl": "libcurl4",
+    "libgit2": "libgit2-1.9",
+    "libpng": "libpng16-16",
+    "libjpeg-turbo": "libjpeg62-turbo",
+    "freetype2": "libfreetype6",
+    "fontconfig": "libfontconfig1",
+    "expat": "libexpat1",
+    "libxml2": "libxml2",
+    "glib2": "libglib2.0-0",
+    "python": "python3",
+    "perl": "perl",
+    "fortune-mod": "fortune-mod",
+    "util-linux-libs": "libblkid1",
+    "pcre2": "libpcre2-8",
+    "pcre": "libpcre3",
+    "libselinux": "libselinux1",
+    "libargon2": "libargon2-1",
+    "cryptsetup": "cryptsetup",
+    "device-mapper": "libdevmapper1.02.1",
+    "gpgme": "libgpgme11",
+    "libassuan": "libassuan0",
+    "libgcrypt": "libgcrypt20",
+    "libgpg-error": "libgpg-error0",
+    "libsodium": "libsodium23",
+    "lz4": "liblz4-1",
+    "zstd": "libzstd1",
+    "brotli": "libbrotli1",
+    "libcap": "libcap2",
+}
+
+_ARCH_TO_DEB_ARCH = {
+    "x86_64": "amd64",
+    "aarch64": "arm64",
+    "armv7h": "armhf",
+    "i686": "i386",
+    "any": "all",
+    "ppc64le": "ppc64el",
+    "s390x": "s390x",
+    "riscv64": "riscv64",
+}
+
+
+def _parse_pkginfo(text: str) -> Dict[str, object]:
+    """Parse pacman .PKGINFO (key = value per line; multi-value keys repeat).
+
+    Returns a dict with scalar fields plus lists for depend/optdepend/
+    provides/conflict/replaces.
+    """
+    data: Dict[str, object] = {}
+    depends: List[str] = []
+    optdepends: List[str] = []
+    provides: List[str] = []
+    conflicts: List[str] = []
+    replaces: List[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k == "depend":
+            depends.append(v)
+        elif k == "optdepend":
+            optdepends.append(v)
+        elif k == "provides":
+            provides.append(v)
+        elif k == "conflict":
+            conflicts.append(v)
+        elif k == "replaces":
+            replaces.append(v)
+        else:
+            data[k] = v
+    data["depend"] = depends
+    data["optdepend"] = optdepends
+    data["provides"] = provides
+    data["conflict"] = conflicts
+    data["replaces"] = replaces
+    return data
+
+
+def _arch_to_deb_arch(arch: str) -> str:
+    return _ARCH_TO_DEB_ARCH.get((arch or "x86_64").strip().lower(), "amd64")
+
+
+def _map_arch_to_deb_name(name: str, mappings) -> str:
+    n = (name or "").strip()
+    if not n:
+        return n
+    # Arch dep format: name[op version] with op attached (e.g. glibc>=2.39).
+    # Debian format:   name (op version) with parenthesised constraint.
+    m = re.match(r"^([^<>=]+?)\s*(>=|<=|=|>|<)\s*(\S.*)$", n)
+    if m:
+        base = m.group(1).strip()
+        op = m.group(2) or ""
+        ver = (m.group(3) or "").strip()
+    else:
+        base = n
+        op = ""
+        ver = ""
+    deb = None
+    if base in ARCH_TO_DEB_DEP:
+        deb = ARCH_TO_DEB_DEP[base]
+    elif mappings:
+        try:
+            from .mappings import translate_with_mappings
+
+            _canon, candidates, _desc = translate_with_mappings(mappings, base, "arch", "debian", profile="runtime")
+            if candidates:
+                deb = candidates[0]
+        except Exception:
+            pass
+    if deb is None:
+        deb = base
+    if op and ver:
+        return f"{deb} ({op} {_sanitize_deb_version(ver)})"
+    return deb
+
+
+def _map_arch_dependency_field(
+    deps: List[str], mappings, *, strip_description: bool = False
+) -> List[str]:
+    """Map Arch depend/optdepend entries (may include version ops) to Debian names.
+
+    With ``strip_description`` (for optdepends), a trailing ``: description``
+    is dropped first so description words are not mistaken for packages.
+    """
+    out: List[str] = []
+    for dep in deps or []:
+        dep = (dep or "").strip()
+        if strip_description:
+            dep = re.split(r":\s", dep, maxsplit=1)[0].strip()
+        if not dep:
+            continue
+        mapped = _map_arch_to_deb_name(dep, mappings)
+        if mapped and mapped not in out:
+            out.append(mapped)
+    return out
+
+
+def convert_arch_to_deb_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:
+    """Convert a local .pkg.tar.zst/.pkg.tar path or URL into a Debian .deb package."""
+    is_url = source.startswith(("http://", "https://"))
+    out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
+    os.makedirs(out_dir, exist_ok=True)
+    if is_url:
+        try:
+            local = _download_file(source, out_dir)
+        except Exception as e:
+            return ConvertResult(ok=False, source=source, source_kind="arch", error=f"Download failed: {e}")
+        return _convert_local_arch(local, out_dir, source_label=source)
+    return _convert_local_arch(source, out_dir, source_label=source)
+
+
+def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str] = None) -> ConvertResult:
+    res = ConvertResult(ok=False, source=source_label or pkg_path, source_kind="arch")
+    if not os.path.exists(pkg_path):
+        res.error = f"File not found: {pkg_path}"
+        return res
+    for tool in ("bsdtar", "ar", "xz"):
+        if not _which(tool):
+            res.error = f"Required tool missing: {tool}"
+            return res
+
+    try:
+        from .mappings import load_mappings
+
+        mappings = load_mappings()
+    except Exception:
+        mappings = {}
+
+    with tempfile.TemporaryDirectory(prefix="omni-arch2deb-") as td:
+        extract = os.path.join(td, "extract")
+        os.makedirs(extract)
+        code, _out, err = _run(["bsdtar", "-xf", os.path.abspath(pkg_path), "-C", extract])
+        if code != 0:
+            res.error = f"Failed to extract Arch package: {err.decode('utf-8', 'ignore').strip()[-500:]}"
+            return res
+
+        pkginfo_path = os.path.join(extract, ".PKGINFO")
+        if not os.path.exists(pkginfo_path):
+            res.error = "Arch package missing .PKGINFO."
+            return res
+        with open(pkginfo_path, "r", encoding="utf-8", errors="ignore") as f:
+            pkginfo = _parse_pkginfo(f.read())
+
+        pkgname = (pkginfo.get("pkgname") or "").strip().lower()
+        raw_version = (pkginfo.get("pkgver") or "").strip()
+        # .PKGINFO uses `arch`; .BUILDINFO uses `pkgarch` -- accept either.
+        arch = _arch_to_deb_arch(pkginfo.get("arch") or pkginfo.get("pkgarch") or "x86_64")
+        desc = (pkginfo.get("pkgdesc") or pkgname).strip()
+        url = (pkginfo.get("url") or "").strip()
+        license_text = (pkginfo.get("license") or "unknown").strip()
+
+        if not _PKGNAME_RE.match(pkgname):
+            res.error = f"Invalid Arch package name for conversion: {pkgname!r}"
+            return res
+        if not raw_version:
+            res.error = "Arch package missing pkgver."
+            return res
+
+        version = _sanitize_deb_version(raw_version)
+        res.pkgname = pkgname
+        res.pkgver = version
+        res.arch = arch
+
+        depends = _map_arch_dependency_field(list(pkginfo.get("depend", [])), mappings)
+        optdepends = _map_arch_dependency_field(
+            list(pkginfo.get("optdepend", [])), mappings, strip_description=True
+        )
+        provides = [p for p in pkginfo.get("provides", []) if p]
+        conflicts = _map_arch_dependency_field(list(pkginfo.get("conflict", [])), mappings)
+        replaces = _map_arch_dependency_field(list(pkginfo.get("replaces", [])), mappings)
+
+        res.depends = depends
+        res.optdepends = optdepends
+        res.provides = provides
+
+        # Arch .INSTALL scripts have no safe automatic Debian equivalent here;
+        # drop them but say so explicitly instead of silently losing behaviour.
+        install_script = os.path.join(extract, ".INSTALL")
+        if os.path.exists(install_script) and os.path.getsize(install_script) > 0:
+            res.notes.append(
+                "Arch .INSTALL script not translated to Debian maintainer scripts (dropped)."
+            )
+
+        # Separate control metadata from payload (keep directory entries so
+        # permissions/ownership of directories survive into the .deb).
+        control_top = {".PKGINFO", ".MTREE", ".BUILDINFO", ".INSTALL"}
+        payload_files: List[str] = []
+        regular_files: List[str] = []
+        size_bytes = 0
+        for root, dirs, files in os.walk(extract):
+            dirs.sort()
+            files.sort()
+            for dname in dirs:
+                rel = os.path.relpath(os.path.join(root, dname), extract)
+                if rel.split(os.sep)[0] in control_top:
+                    continue
+                payload_files.append(rel)
+            for fname in files:
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, extract)
+                if rel.split(os.sep)[0] in control_top:
+                    continue
+                if os.path.islink(full) or os.path.isfile(full):
+                    payload_files.append(rel)
+                    if os.path.isfile(full) and not os.path.islink(full):
+                        regular_files.append(rel)
+                        try:
+                            size_bytes += os.path.getsize(full)
+                        except OSError:
+                            pass
+        installed_kib = (size_bytes + 1023) // 1024
+        if payload_files and installed_kib == 0:
+            installed_kib = 1
+        payload_files = sorted(set(payload_files))
+
+        # Build data.tar.xz from payload
+        data_tar = os.path.join(td, "data.tar.xz")
+        if payload_files:
+            input_data = b"\0".join(p.encode("utf-8") for p in sorted(payload_files)) + b"\0"
+            code, _out, err = _run(
+                ["bsdtar", "--no-recursion", "-caf", data_tar, "--format=ustar", "--null", "--files-from", "-"],
+                cwd=extract,
+                input_data=input_data,
+            )
+        else:
+            code, _out, err = _run(["bsdtar", "-caf", data_tar, "--format=ustar", "-T", "/dev/null"], cwd=extract)
+        if code != 0 or not os.path.exists(data_tar):
+            res.error = f"Failed to create data.tar: {err.decode('utf-8', 'ignore').strip()[-500:]}"
+            return res
+
+        # Build control file
+        control_lines = [
+            f"Package: {pkgname}",
+            f"Version: {version}",
+            f"Architecture: {arch}",
+            "Maintainer: OmniPM Convert (from Arch)",
+            f"Installed-Size: {installed_kib}",
+            f"Description: {desc}",
+        ]
+        if url:
+            control_lines.append(f"Homepage: {url}")
+        control_lines.append(f"License: {license_text}")
+        if depends:
+            control_lines.append(f"Depends: {', '.join(depends)}")
+        if optdepends:
+            control_lines.append(f"Recommends: {', '.join(optdepends)}")
+        if provides:
+            control_lines.append(f"Provides: {', '.join(provides)}")
+        if conflicts:
+            control_lines.append(f"Conflicts: {', '.join(conflicts)}")
+        if replaces:
+            control_lines.append(f"Replaces: {', '.join(replaces)}")
+        control_text = "\n".join(control_lines) + "\n"
+
+        control_tar = os.path.join(td, "control.tar.xz")
+        control_dir = os.path.join(td, "control")
+        os.makedirs(control_dir)
+        with open(os.path.join(control_dir, "control"), "w", encoding="utf-8") as f:
+            f.write(control_text)
+        # md5sums for payload files (expected by dpkg/debsums conventions).
+        md5_lines: List[str] = []
+        for rel in sorted(regular_files):
+            full = os.path.join(extract, rel)
+            try:
+                md5 = hashlib.md5()
+                with open(full, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        md5.update(chunk)
+                md5_lines.append(f"{md5.hexdigest()}  {rel}")
+            except OSError:
+                continue
+        control_members = ["control"]
+        if md5_lines:
+            with open(os.path.join(control_dir, "md5sums"), "w", encoding="utf-8") as f:
+                f.write("\n".join(md5_lines) + "\n")
+            control_members.append("md5sums")
+        code, _out, err = _run(
+            ["bsdtar", "-caf", control_tar, "--format=ustar", *control_members], cwd=control_dir
+        )
+        if code != 0 or not os.path.exists(control_tar):
+            res.error = f"Failed to create control.tar: {err.decode('utf-8', 'ignore').strip()[-500:]}"
+            return res
+
+        # Build .deb (ar archive: debian-binary, control.tar.xz, data.tar.xz)
+        deb_name = f"{pkgname}_{version}_{arch}.deb"
+        deb_path = os.path.join(out_dir, deb_name)
+        debian_binary = b"2.0\n"
+
+        def _ar_member(name: str, data: bytes) -> bytes:
+            nb = name.encode("ascii")[:16].ljust(16, b" ")
+            ts = b"0".ljust(12, b" ")
+            uid = b"0".ljust(6, b" ")
+            gid = b"0".ljust(6, b" ")
+            mode = b"100644".ljust(8, b" ")
+            size = str(len(data)).encode().ljust(10, b" ")
+            end = b"`\n"
+            header = nb + ts + uid + gid + mode + size + end
+            assert len(header) == 60, len(header)
+            out = bytearray(header)
+            out += data
+            if len(data) % 2:
+                out += b"\n"
+            return bytes(out)
+
+        with open(deb_path, "wb") as f:
+            f.write(b"!<arch>\n")
+            f.write(_ar_member("debian-binary", debian_binary))
+            with open(control_tar, "rb") as cf:
+                f.write(_ar_member("control.tar.xz", cf.read()))
+            with open(data_tar, "rb") as df:
+                f.write(_ar_member("data.tar.xz", df.read()))
+
+        res.ok = True
+        res.target_package = deb_path
+        res.install_path = deb_path
+        res.notes.append(f"Converted {pkgname} ({arch}) -> Debian .deb")
         return res

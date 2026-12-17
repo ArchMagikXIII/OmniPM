@@ -585,6 +585,11 @@ def cmd_install(args: argparse.Namespace) -> int:
             json_out=bool(getattr(args, "json", False)),
         )
 
+    if _is_arch_input(source_url) or _is_arch_input(args.package):
+        print("Arch package file: use `omni convert <file.pkg.tar.zst>` to convert it to a .deb,")
+        print("or install it natively with `pacman -U <file>`.")
+        return 2
+
     if getattr(args, "deb", False):
         return (
             _fetch_and_convert_deb(
@@ -1240,6 +1245,13 @@ def _is_rpm_input(value: Optional[str]) -> bool:
     return clean.endswith(".rpm")
 
 
+def _is_arch_input(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    clean = value.split("?", 1)[0].split("#", 1)[0].strip().lower()
+    return clean.endswith(".pkg.tar.zst") or clean.endswith(".pkg.tar")
+
+
 def _pacman_file_list(pkgname: str) -> List[str]:
     if not pkgname or shutil.which("pacman") is None:
         return []
@@ -1465,7 +1477,7 @@ def _fetch_and_convert_rpm(
 def cmd_convert(args: argparse.Namespace) -> int:
     src = args.file
     if not src:
-        raise SystemExit("Usage: omni convert <file.deb|https://.../package.deb|--deb package-name>")
+        raise SystemExit("Usage: omni convert <file.deb|file.rpm|file.pkg.tar.zst|https://...|--deb package-name|--rpm package-name>")
     if getattr(args, "deb", False):
         return (
             _fetch_and_convert_deb(
@@ -1488,6 +1500,47 @@ def cmd_convert(args: argparse.Namespace) -> int:
             )
             or 0
         )
+    if _is_arch_input(src):
+        from .convert import convert_arch_to_deb_package
+
+        out = convert_arch_to_deb_package(src, out_dir=args.out)
+        payload = {
+            "mode": f"converted-{out.source_kind}-deb",
+            "source_kind": out.source_kind,
+            "source": src,
+            "ok": out.ok,
+            "error": out.error,
+            "package_file": out.target_package,
+            "pkgname": out.pkgname,
+            "pkgver": out.pkgver,
+            "arch": out.arch,
+            "depends": out.depends,
+            "optdepends": out.optdepends,
+            "provides": out.provides,
+            "notes": out.notes,
+        }
+        if not out.ok:
+            print(f"Convert failed: {out.error}")
+            return 1
+        print(f"Converted package: {out.target_package}")
+        for n in out.notes:
+            print(f"- {n}")
+        if args.install:
+            if shutil.which("dpkg") is None:
+                print("Note: dpkg not found on this host; install the .deb on a Debian system with `dpkg -i`.")
+                return 0
+            cmd = (["sudo"] if shutil.which("sudo") else []) + ["dpkg", "-i", out.target_package]
+            print()
+            print("Install command:", shlex.join(cmd))
+            if not getattr(args, "yes", False):
+                if not sys.stdin.isatty():
+                    print("Non-interactive shell: re-run with --yes to install.")
+                    return 0
+                if not _confirm("Install converted package? [y/N] "):
+                    print("Aborted.")
+                    return 0
+            return subprocess.run(cmd).returncode
+        return 0
     return _convert_and_maybe_install(
         src,
         out_dir=args.out,

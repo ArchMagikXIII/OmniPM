@@ -21,6 +21,7 @@ from omni.convert import (
     _parse_packages_index,
     _sanitize_version,
     _translate_maintainer_scripts,
+    convert_arch_to_deb_package,
     convert_deb_to_arch_package,
     convert_rpm_to_arch_package,
     is_newer_debian_version,
@@ -381,6 +382,148 @@ class TestConvertRpmToArch(unittest.TestCase):
             self.assertIn("depend = ncurses", pkginfo)
             self.assertIn("depend = hello-dep=2.0", pkginfo)
             self.assertIn("license = MIT", pkginfo)
+
+
+@unittest.skipUnless(shutil.which("bsdtar") and shutil.which("ar") and shutil.which("xz"), "bsdtar/ar/xz required for Arch->Deb test")
+class TestConvertArchToDeb(unittest.TestCase):
+    def _make_arch_pkg(self, path: Path, pkginfo: dict, files: dict) -> None:
+        """Build a synthetic .pkg.tar.zst Arch package."""
+        import tarfile
+
+        root = path.parent
+        stage = root / "stage"
+        stage.mkdir(exist_ok=True)
+        # .PKGINFO
+        pi_lines = []
+        for k, v in pkginfo.items():
+            if isinstance(v, list):
+                for item in v:
+                    pi_lines.append(f"{k} = {item}")
+            else:
+                pi_lines.append(f"{k} = {v}")
+        (stage / ".PKGINFO").write_text("\n".join(pi_lines) + "\n", encoding="utf-8")
+        # Payload files
+        for name, data in files.items():
+            p = stage / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data if isinstance(data, bytes) else str(data).encode())
+        # Create .pkg.tar.zst via bsdtar
+        subprocess.run(
+            ["bsdtar", "-caf", str(path), "--format=ustar", "-C", str(stage), "."],
+            check=True,
+        )
+
+    def test_arch_to_deb_conversion(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arch_pkg = root / "test-pkg-1.0-1-x86_64.pkg.tar.zst"
+            self._make_arch_pkg(
+                arch_pkg,
+                {
+                    "pkgname": "test-pkg",
+                    "pkgver": "1.0-1",
+                    "pkgdesc": "Test Arch package",
+                    "url": "https://example.com/test-pkg",
+                    "license": "MIT",
+                    "packager": "OmniPM Test",
+                    "builddate": "1234567890",
+                    "arch": "x86_64",
+                    "depend": ["glibc", "openssl>=3.0"],
+                    "optdepend": ["sqlite: database engine"],
+                    "provides": ["test-pkg-virtual"],
+                    "conflict": ["old-pkg<=2.0"],
+                    "replaces": ["replaced-pkg"],
+                },
+                {
+                    "usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n",
+                    "usr/share/doc/test-pkg/README": "test-pkg documentation\n",
+                },
+            )
+
+            out_dir = root / "out"
+            result = convert_arch_to_deb_package(str(arch_pkg), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.pkgname, "test-pkg")
+            self.assertEqual(result.pkgver, "1.0-1")
+            self.assertEqual(result.arch, "amd64")
+            self.assertEqual(result.source_kind, "arch")
+            self.assertIn("libc6", result.depends)
+            self.assertTrue(any(d.startswith("libssl3") for d in result.depends))
+            self.assertIn("libsqlite3-0", result.optdepends)
+            self.assertNotIn("database", result.optdepends)
+
+            deb_path = Path(result.target_package)
+            self.assertTrue(deb_path.exists())
+            self.assertEqual(deb_path.name, "test-pkg_1.0-1_amd64.deb")
+
+            # Verify .deb ar archive structure
+            listing = subprocess.run(
+                ["ar", "t", str(deb_path)], capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+            self.assertIn("debian-binary", listing)
+            self.assertIn("control.tar.xz", listing)
+            self.assertIn("data.tar.xz", listing)
+
+            # Verify control file contents
+            control_raw = subprocess.run(
+                ["ar", "p", str(deb_path), "control.tar.xz"], capture_output=True, check=True
+            ).stdout
+            control_tar = root / "control.tar.xz"
+            control_tar.write_bytes(control_raw)
+            control_listing = subprocess.run(
+                ["tar", "tf", str(control_tar)], capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+            self.assertIn("control", control_listing)
+            self.assertIn("md5sums", control_listing)
+            control_text = subprocess.run(
+                ["tar", "xOf", str(control_tar), "control"], capture_output=True, text=True, check=True
+            ).stdout
+            self.assertIn("Package: test-pkg", control_text)
+            self.assertIn("Version: 1.0-1", control_text)
+            self.assertIn("Architecture: amd64", control_text)
+            self.assertIn("Depends: libc6, libssl3 (>= 3.0)", control_text)
+            self.assertIn("Recommends: libsqlite3-0", control_text)
+            self.assertIn("Provides: test-pkg-virtual", control_text)
+            self.assertIn("Conflicts: old-pkg (<= 2.0)", control_text)
+            self.assertIn("Replaces: replaced-pkg", control_text)
+            self.assertIn("License: MIT", control_text)
+            self.assertIn("Installed-Size:", control_text)
+            md5sums_text = subprocess.run(
+                ["tar", "xOf", str(control_tar), "md5sums"], capture_output=True, text=True, check=True
+            ).stdout
+            self.assertIn("usr/bin/test-pkg", md5sums_text)
+
+            # Verify data.tar contains payload
+            data_raw = subprocess.run(
+                ["ar", "p", str(deb_path), "data.tar.xz"], capture_output=True, check=True
+            ).stdout
+            data_tar = root / "data.tar.xz"
+            data_tar.write_bytes(data_raw)
+            data_listing = subprocess.run(
+                ["tar", "tf", str(data_tar)], capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+            self.assertIn("usr/bin/test-pkg", data_listing)
+            self.assertIn("usr/share/doc/test-pkg/README", data_listing)
+            self.assertNotIn(".PKGINFO", data_listing)
+    def test_arch_any_converts_to_deb_all(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arch_pkg = root / "any-pkg-2.0-1-any.pkg.tar.zst"
+            self._make_arch_pkg(
+                arch_pkg,
+                {
+                    "pkgname": "any-pkg",
+                    "pkgver": "2.0-1",
+                    "pkgdesc": "Arch-independent test package",
+                    "arch": "any",
+                },
+                {"usr/share/any-pkg/data.txt": "data\n"},
+            )
+            out_dir = root / "out"
+            result = convert_arch_to_deb_package(str(arch_pkg), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.arch, "all")
+            self.assertTrue(str(result.target_package).endswith("_all.deb"))
 
 
 class TestConvertedRemoval(unittest.TestCase):
