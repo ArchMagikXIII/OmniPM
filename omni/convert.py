@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import struct
@@ -993,11 +994,108 @@ def fetch_arch_package_by_name(
     return None
 
 
+def _void_index_filename(entry: object) -> Optional[str]:
+    """Derive the .xbps filename from a Void repo index entry."""
+    if not isinstance(entry, dict):
+        return None
+    pkgver = str(entry.get("pkgver") or "").strip()
+    arch = str(entry.get("architecture") or "").strip()
+    if not pkgver or not arch:
+        return None
+    return f"{pkgver}.{arch}.xbps"
+
+
+def _load_void_repo_index(arch: str) -> Dict[str, object]:
+    """Load (and cache for 24h) the Void repo index.plist as a dict."""
+    import tarfile
+
+    cache_dir = os.path.expanduser("~/.cache/omnipkg/void-index")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(cache_dir, f"{arch}-index.json")
+    if os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path) < 86400):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            pass  # corrupt/partial cache: fall through and refetch
+
+    repodata_path = os.path.join(cache_dir, f"{arch}-repodata.zst")
+    url = f"https://repo-default.voidlinux.org/current/{arch}-repodata"
+    req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
+    with urllib.request.urlopen(req, timeout=300) as resp, open(repodata_path + ".tmp", "wb") as f:
+        shutil.copyfileobj(resp, f)
+    os.replace(repodata_path + ".tmp", repodata_path)
+
+    index: Dict[str, object] = {}
+    raw: Optional[bytes] = None
+    try:
+        with tarfile.open(repodata_path, "r:*") as tf:
+            member = tf.extractfile("index.plist") or tf.extractfile("./index.plist")
+            if member is not None:
+                raw = member.read()
+    except Exception:
+        raw = None
+    if raw is None and _which("bsdtar"):
+        code, out, _err = _run(["bsdtar", "-xOf", repodata_path, "./index.plist"])
+        if code == 0 and out:
+            raw = out
+        else:
+            code, out, _err = _run(["bsdtar", "-xOf", repodata_path, "index.plist"])
+            if code == 0 and out:
+                raw = out
+    if raw:
+        loaded = plistlib.loads(raw)
+        if isinstance(loaded, dict):
+            # Keep only what fetch-by-name needs (index values may contain
+            # plist data blobs that are not JSON serializable).
+            slim: Dict[str, object] = {}
+            for key, val in loaded.items():
+                entry = val[0] if isinstance(val, list) and val else val
+                if isinstance(entry, dict):
+                    slim[str(key)] = {
+                        "pkgver": str(entry.get("pkgver") or ""),
+                        "architecture": str(entry.get("architecture") or ""),
+                    }
+            index = slim
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump(index, f)
+    return index
+
+
+def fetch_xbps_package_by_name(
+    name: str,
+    out_dir: str,
+    host_arch: Optional[str] = None,
+) -> Optional[Tuple[str, str, str]]:
+    """Download a Void package by name from the current repo."""
+    import platform
+
+    arch = (host_arch or platform.machine() or "x86_64").strip().lower()
+    if arch == "armv7h":
+        arch = "armv7l"
+    os.makedirs(out_dir, exist_ok=True)
+    try:
+        index = _load_void_repo_index(arch)
+    except Exception:
+        return None
+    entry = index.get((name or "").strip().lower())
+    # index.plist values are dicts; some tools wrap entries in a list.
+    if isinstance(entry, list) and entry:
+        entry = entry[0]
+    filename = _void_index_filename(entry)
+    if not filename:
+        return None
+    url = f"https://repo-default.voidlinux.org/current/{filename}"
+    return _download_file(url, out_dir), url, (name or "").strip().lower()
+
+
 def _download_file(url: str, out_dir: str) -> str:
     name = os.path.basename(urllib.parse.urlparse(url).path) or "package.pkg"
     if not (
         name.endswith(".deb")
         or name.endswith(".rpm")
+        or name.endswith(".xbps")
         or name.endswith(".pkg.tar.zst")
         or name.endswith(".pkg.tar")
     ):
@@ -1809,21 +1907,55 @@ def _usable_install_bodies(bodies: Dict[str, str]) -> Tuple[Dict[str, str], List
     return usable, skipped
 
 
-def _arch_install_to_deb_scripts(bodies: Dict[str, str]) -> Dict[str, str]:
-    """Map Arch .INSTALL functions to Debian maintainer scripts with case dispatch."""
-    mapping = {
-        "preinst": (("install", "pre_install"), ("upgrade", "pre_upgrade")),
-        "postinst": (("install", "post_install"), ("upgrade", "post_upgrade")),
-        "prerm": (("remove", "pre_remove"), ("upgrade", "pre_upgrade")),
-        "postrm": (("remove", "post_remove"), ("upgrade", "post_upgrade")),
+_TEST_EQ1_RE = re.compile(
+    r'\[\s*"?\$1"?\s*(?:-eq\s*1|=+\s*"?1"?)\s*\]|\btest\s+"?\$1"?\s+-eq\s+1\b'
+)
+_DOLLAR1_RE = re.compile(r"\$\{1\}|\$1(?![0-9])")
+_DOLLAR2_RE = re.compile(r"\$\{2\}|\$2(?![0-9])")
+
+
+def _deb_transform_body(body: str, *, upgrade: bool, keep_dollar2: bool, new_version: str) -> Optional[str]:
+    text = body
+    if upgrade:
+        text = _DOLLAR1_RE.sub(new_version, text)
+    else:
+        # Arch install/remove-only functions always see $1 == 1.
+        text = _TEST_EQ1_RE.sub("true", text)
+    if _DOLLAR1_RE.search(text):
+        return None
+    if _DOLLAR2_RE.search(text) and not keep_dollar2:
+        return None
+    return text
+
+
+def _arch_install_to_deb_scripts(bodies: Dict[str, str], new_version: str) -> Tuple[Dict[str, str], List[str]]:
+    """Map Arch .INSTALL functions to Debian maintainer scripts.
+
+    Returns (scripts, skipped_function_names). Bodies are transformed only
+    where argument semantics can be made equivalent; anything else is skipped.
+    """
+    contexts = {
+        "preinst": [("install", "pre_install", False, False), ("upgrade", "pre_upgrade", True, True)],
+        "postinst": [("install", "post_install", False, False), ("upgrade", "post_upgrade", True, True)],
+        "prerm": [("remove", "pre_remove", False, False), ("upgrade", "pre_upgrade", True, False)],
+        "postrm": [("remove", "post_remove", False, False), ("upgrade", "post_upgrade", True, False)],
     }
     scripts: Dict[str, str] = {}
-    for script_name, cases in mapping.items():
-        parts: List[str] = []
-        for case_value, func_name in cases:
+    skipped: List[str] = []
+    for script_name, cases in contexts.items():
+        parts: List[Tuple[str, str]] = []
+        for case_value, func_name, is_upgrade, keep2 in cases:
             body = bodies.get(func_name)
-            if body:
-                parts.append((case_value, body))
+            if body is None or not body.strip() or _script_body_is_trivial(body):
+                continue
+            transformed = _deb_transform_body(
+                body, upgrade=is_upgrade, keep_dollar2=keep2, new_version=new_version
+            )
+            if transformed is None:
+                if func_name not in skipped:
+                    skipped.append(func_name)
+                continue
+            parts.append((case_value, transformed))
         if not parts:
             continue
         lines = ["#!/bin/sh", "set -e", 'case "$1" in']
@@ -1835,12 +1967,31 @@ def _arch_install_to_deb_scripts(bodies: Dict[str, str]) -> Dict[str, str]:
         lines.append("esac")
         lines.append("exit 0")
         scripts[script_name] = "\n".join(lines) + "\n"
-    return scripts
+    return scripts, sorted(skipped)
 
 
-def _arch_install_to_rpm_scriptlets(bodies: Dict[str, str]) -> Dict[int, str]:
-    """Map Arch .INSTALL functions to RPM scriptlet tags (1023-1026)."""
-    combined: Dict[int, List[str]] = {_RPM_PREIN: [], _RPM_POSTIN: [], _RPM_PREUN: [], _RPM_POSTUN: []}
+def _rpm_transform_body(body: str, func_name: str, new_version: str) -> Optional[str]:
+    text = body
+    if func_name in ("pre_upgrade", "post_upgrade"):
+        text = _DOLLAR1_RE.sub(new_version, text)
+        if _DOLLAR2_RE.search(text):
+            return None
+    elif func_name in ("pre_remove", "post_remove"):
+        text = _TEST_EQ1_RE.sub("true", text)
+        if _DOLLAR1_RE.search(text) or _DOLLAR2_RE.search(text):
+            return None
+    else:  # pre_install / post_install: $1 -eq 1 tests stay valid in RPM (fresh install == 1)
+        stripped = _TEST_EQ1_RE.sub("", text)
+        if _DOLLAR1_RE.search(stripped) or _DOLLAR2_RE.search(stripped):
+            return None
+    if _DOLLAR1_RE.search(text) and func_name in ("pre_upgrade", "post_upgrade"):
+        return None
+    return text
+
+
+def _arch_install_to_rpm_scriptlets(
+    bodies: Dict[str, str], new_version: str
+) -> Tuple[Dict[int, str], List[str]]:
     order = [
         (_RPM_PREIN, "pre_install"),
         (_RPM_PREIN, "pre_upgrade"),
@@ -1849,10 +2000,20 @@ def _arch_install_to_rpm_scriptlets(bodies: Dict[str, str]) -> Dict[int, str]:
         (_RPM_PREUN, "pre_remove"),
         (_RPM_POSTUN, "post_remove"),
     ]
+    combined: Dict[int, List[str]] = {_RPM_PREIN: [], _RPM_POSTIN: [], _RPM_PREUN: [], _RPM_POSTUN: []}
+    skipped: List[str] = []
     for tag, func_name in order:
-        if func_name in bodies:
-            combined[tag].append(bodies[func_name])
-    return {tag: "\n".join(parts) + "\n" for tag, parts in combined.items() if parts}
+        body = bodies.get(func_name)
+        if body is None or not body.strip() or _script_body_is_trivial(body):
+            continue
+        transformed = _rpm_transform_body(body, func_name, new_version)
+        if transformed is None:
+            if func_name not in skipped:
+                skipped.append(func_name)
+            continue
+        combined[tag].append(transformed)
+    scriptlets = {tag: "\n".join(parts) + "\n" for tag, parts in combined.items() if parts}
+    return scriptlets, sorted(skipped)
 
 
 # ---------------------------------------------------------------------------
@@ -2113,8 +2274,7 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
         if os.path.exists(install_script) and os.path.getsize(install_script) > 0:
             with open(install_script, "r", encoding="utf-8", errors="ignore") as fh:
                 install_bodies = _parse_arch_install_script(fh.read())
-            usable_bodies, skipped_funcs = _usable_install_bodies(install_bodies)
-            deb_scripts = _arch_install_to_deb_scripts(usable_bodies)
+            deb_scripts, skipped_funcs = _arch_install_to_deb_scripts(install_bodies, version)
             if deb_scripts:
                 res.notes.append(
                     f"Translated Arch .INSTALL functions to Debian scripts: {', '.join(sorted(deb_scripts))}"
@@ -2608,8 +2768,9 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
         if os.path.exists(install_script) and os.path.getsize(install_script) > 0:
             with open(install_script, "r", encoding="utf-8", errors="ignore") as fh:
                 install_bodies = _parse_arch_install_script(fh.read())
-            usable_bodies, skipped_funcs = _usable_install_bodies(install_bodies)
-            rpm_scriptlets = _arch_install_to_rpm_scriptlets(usable_bodies)
+            rpm_scriptlets, skipped_funcs = _arch_install_to_rpm_scriptlets(
+                install_bodies, f"{version}-{release}"
+            )
             if rpm_scriptlets:
                 res.notes.append("Translated Arch .INSTALL functions to RPM scriptlets.")
             if skipped_funcs:
@@ -2775,10 +2936,12 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
 
 
 def detect_package_kind(source: str) -> Optional[str]:
-    """Detect package kind from a path/URL: 'deb', 'rpm', 'arch' or None."""
+    """Detect package kind from a path/URL: 'deb', 'rpm', 'arch', 'xbps' or None."""
     clean = (source or "").split("?", 1)[0].split("#", 1)[0].strip().lower()
     if clean.endswith(".pkg.tar.zst") or clean.endswith(".pkg.tar"):
         return "arch"
+    if clean.endswith(".xbps"):
+        return "xbps"
     if clean.endswith(".rpm"):
         return "rpm"
     if clean.endswith(".deb"):
@@ -2787,9 +2950,9 @@ def detect_package_kind(source: str) -> Optional[str]:
 
 
 def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> ConvertResult:
-    """Convert a package between formats: target is 'arch', 'deb' or 'rpm'.
+    """Convert a package between formats: target is 'arch', 'deb', 'rpm' or 'xbps'.
 
-    Deb↔RPM conversions pivot through an intermediate Arch package in a
+    Cross conversions pivot through an intermediate Arch package in a
     temporary directory (the format all converters can produce/consume).
     """
     kind = detect_package_kind(source)
@@ -2799,9 +2962,9 @@ def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> 
             ok=False,
             source=source,
             source_kind="unknown",
-            error=f"Unrecognised package file (expected .deb, .rpm, or .pkg.tar.zst): {source}",
+            error=f"Unrecognised package file (expected .deb, .rpm, .xbps, or .pkg.tar.zst): {source}",
         )
-    if target not in ("arch", "deb", "rpm"):
+    if target not in ("arch", "deb", "rpm", "xbps"):
         return ConvertResult(
             ok=False, source=source, source_kind=kind, error=f"Unknown target format: {target!r}"
         )
@@ -2816,26 +2979,687 @@ def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> 
     if kind == "arch":
         if target == "deb":
             return convert_arch_to_deb_package(source, out_dir=out_dir)
-        return convert_arch_to_rpm_package(source, out_dir=out_dir)
+        if target == "rpm":
+            return convert_arch_to_rpm_package(source, out_dir=out_dir)
+        return convert_arch_to_xbps_package(source, out_dir=out_dir)
 
     if target == "arch":
         if kind == "deb":
             return convert_deb_to_arch_package(source, out_dir=out_dir)
-        return convert_rpm_to_arch_package(source, out_dir=out_dir)
+        if kind == "rpm":
+            return convert_rpm_to_arch_package(source, out_dir=out_dir)
+        return convert_xbps_to_arch_package(source, out_dir=out_dir)
 
-    # Cross conversion deb<->rpm via Arch pivot.
+    # Cross conversion via Arch pivot.
     with tempfile.TemporaryDirectory(prefix="omni-pivot-") as td:
         if kind == "deb":
             intermediate = convert_deb_to_arch_package(source, out_dir=td)
-        else:
+        elif kind == "rpm":
             intermediate = convert_rpm_to_arch_package(source, out_dir=td)
+        else:
+            intermediate = convert_xbps_to_arch_package(source, out_dir=td)
         if not intermediate.ok or not intermediate.target_package:
             intermediate.source_kind = kind
             return intermediate
         if target == "deb":
             final = convert_arch_to_deb_package(intermediate.target_package, out_dir=out_dir)
-        else:
+        elif target == "rpm":
             final = convert_arch_to_rpm_package(intermediate.target_package, out_dir=out_dir)
+        else:
+            final = convert_arch_to_xbps_package(intermediate.target_package, out_dir=out_dir)
         final.source_kind = kind
         final.notes = [f"Converted via Arch package pivot ({kind} -> arch -> {target})."] + intermediate.notes + final.notes
         return final
+
+
+# ---------------------------------------------------------------------------
+# xbps <-> Arch conversion
+# ---------------------------------------------------------------------------
+
+VOID_TO_ARCH_DEP = {
+    "glibc": "glibc",
+    "ncurses-libs": "ncurses",
+    "ncurses": "ncurses",
+    "libstdc++": "gcc-libs",
+    "libgcc": "gcc-libs",
+    "zlib": "zlib",
+    "openssl": "openssl",
+    "libsqlite3": "sqlite",
+    "sqlite": "sqlite",
+    "libcurl": "curl",
+    "curl": "curl",
+    "libffi": "libffi",
+    "readline": "readline",
+    "libgit2": "libgit2",
+    "liblzma": "xz",
+    "bzip2": "bzip2",
+    "expat": "expat",
+    "libxml2": "libxml2",
+    "glib": "glib2",
+    "python3": "python",
+    "perl": "perl",
+    "fortune-mod": "fortune-mod",
+    "libpcre2-8": "pcre2",
+    "pcre2-libs": "pcre2",
+    "libselinux": "libselinux",
+    "cryptsetup": "cryptsetup",
+    "libcryptsetup": "cryptsetup",
+    "device-mapper": "device-mapper",
+    "gpgme": "gpgme",
+    "libgcrypt": "libgcrypt",
+    "libsodium": "libsodium",
+    "liblz4": "lz4",
+    "libzstd": "zstd",
+    "libcap": "libcap",
+}
+
+ARCH_TO_VOID_DEP = {
+    "glibc": "glibc",
+    "gcc-libs": "libstdc++",
+    "openssl": "openssl",
+    "ncurses": "ncurses-libs",
+    "sqlite": "libsqlite3",
+    "zlib": "zlib",
+    "xz": "liblzma",
+    "bzip2": "bzip2",
+    "libffi": "libffi",
+    "readline": "readline",
+    "curl": "libcurl",
+    "libgit2": "libgit2",
+    "gtk3": "gtk3",
+    "gtk4": "gtk4",
+    "libadwaita": "libadwaita",
+    "systemd-libs": "systemd",
+    "dbus": "dbus",
+    "freetype2": "freetype",
+    "fontconfig": "fontconfig",
+    "expat": "expat",
+    "libxml2": "libxml2",
+    "glib2": "glib",
+    "python": "python3",
+    "perl": "perl",
+    "fortune-mod": "fortune-mod",
+    "util-linux-libs": "util-linux-libs",
+    "pcre2": "libpcre2-8",
+    "libselinux": "libselinux",
+    "cryptsetup": "cryptsetup",
+    "device-mapper": "device-mapper",
+    "gpgme": "gpgme",
+    "libgcrypt": "libgcrypt",
+    "libsodium": "libsodium",
+    "lz4": "liblz4",
+    "zstd": "libzstd",
+    "brotli": "brotli",
+    "libcap": "libcap",
+    "libdrm": "libdrm",
+    "mesa": "mesa",
+    "libglvnd": "libglvnd",
+    "libpng": "libpng",
+    "libjpeg-turbo": "libjpeg-turbo",
+}
+
+
+def _mapped_name(name: str, mappings, from_family: str, to_family: str, explicit: Dict[str, str]) -> str:
+    n = (name or "").strip().lower()
+    if not n:
+        return n
+    if n in explicit:
+        return explicit[n]
+    if mappings:
+        try:
+            from .mappings import translate_with_mappings
+
+            _canon, candidates, _desc = translate_with_mappings(
+                mappings, n, from_family, to_family, profile="runtime"
+            )
+            non_devel = [c for c in candidates if not c.endswith(("-devel", "-dev"))]
+            if non_devel:
+                return non_devel[0]
+            if candidates:
+                return candidates[0]
+        except Exception:
+            pass
+    return n
+
+
+def _parse_void_dep(dep: str) -> Tuple[str, str, str]:
+    """Parse a Void run_depends entry like ``glibc>=2.36_1``."""
+    n = (dep or "").strip()
+    m = re.match(r"^([^<>=]+?)\s*(>=|<=|=|>|<)\s*(\S.*)$", n)
+    if m:
+        name, op, ver = m.group(1).strip(), m.group(2), m.group(3).strip()
+    else:
+        name, op, ver = n, "", ""
+    if "_" in ver:
+        base, _sep, tail = ver.rpartition("_")
+        if tail.isdigit() and base:
+            ver = base
+    return name, op, ver
+
+
+def _xbps_shlib_to_arch(raw: str, mappings) -> Optional[str]:
+    name = (raw or "").strip()
+    if not name or name.startswith("/"):
+        return None
+    m = re.match(r"^(.+?)\.so(?:\.\d+(?:\.\d+)*)?$", name.split("(", 1)[0].strip())
+    if m:
+        libbase = m.group(1).strip().lower()
+        if libbase in _RPM_SONAME_DEP:
+            return _RPM_SONAME_DEP[libbase]
+        return _mapped_name(libbase, mappings, "void", "arch", VOID_TO_ARCH_DEP)
+    return _mapped_name(name, mappings, "void", "arch", VOID_TO_ARCH_DEP)
+
+
+def convert_xbps_to_arch_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:
+    """Convert a local .xbps path or http(s) .xbps URL into an Arch package file."""
+    is_url = source.startswith(("http://", "https://"))
+    out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
+    os.makedirs(out_dir, exist_ok=True)
+    if is_url:
+        try:
+            local = _download_file(source, out_dir)
+        except Exception as e:
+            return ConvertResult(ok=False, source=source, source_kind="xbps", error=f"Download failed: {e}")
+        return _convert_local_xbps_to_arch(local, out_dir, source_label=source)
+    return _convert_local_xbps_to_arch(source, out_dir, source_label=source)
+
+
+def _convert_local_xbps_to_arch(xbps_path: str, out_dir: str, source_label: Optional[str] = None) -> ConvertResult:
+    res = ConvertResult(ok=False, source=source_label or xbps_path, source_kind="xbps")
+    if not os.path.exists(xbps_path):
+        res.error = f"File not found: {xbps_path}"
+        return res
+    if not _which("bsdtar"):
+        res.error = "Required tool missing: bsdtar"
+        return res
+
+    try:
+        from .mappings import load_mappings
+
+        mappings = load_mappings()
+    except Exception:
+        mappings = {}
+
+    with tempfile.TemporaryDirectory(prefix="omni-xbps2arch-") as td:
+        extract = os.path.join(td, "extract")
+        os.makedirs(extract)
+        code, _out, err = _run(["bsdtar", "-xf", os.path.abspath(xbps_path), "-C", extract])
+        if code != 0:
+            res.error = f"Failed to extract xbps package: {err.decode('utf-8', 'ignore').strip()[-500:]}"
+            return res
+
+        props_path = os.path.join(extract, "props.plist")
+        if not os.path.exists(props_path):
+            res.error = "xbps package missing props.plist."
+            return res
+        with open(props_path, "rb") as f:
+            props = plistlib.load(f)
+        if not isinstance(props, dict):
+            res.error = "Invalid props.plist in xbps package."
+            return res
+
+        pkgname = str(props.get("pkgname") or "").strip().lower()
+        version_field = str(props.get("version") or "").strip()
+        arch_raw = str(props.get("architecture") or "x86_64").strip().lower()
+        arch_map = {
+            "x86_64": "x86_64",
+            "noarch": "any",
+            "aarch64": "aarch64",
+            "armv7l": "armv7h",
+            "i686": "i686",
+        }
+        arch = arch_map.get(arch_raw, "x86_64")
+        desc = str(props.get("short_desc") or props.get("desc") or pkgname).strip()
+        url = str(props.get("homepage") or "").strip()
+        maintainer = _single_line(str(props.get("maintainer") or ""))
+
+        if not _PKGNAME_RE.match(pkgname):
+            res.error = f"Invalid xbps package name for conversion: {pkgname!r}"
+            return res
+        if not version_field:
+            res.error = "xbps props missing version."
+            return res
+        if arch_raw not in arch_map:
+            res.notes.append(f"Unknown xbps architecture {arch_raw!r}; assuming x86_64.")
+
+        if "_" in version_field and version_field.rsplit("_", 1)[1].isdigit():
+            upstream, revision = version_field.rsplit("_", 1)
+        else:
+            upstream, revision = version_field, "1"
+        pkgver = f"{_sanitize_version(upstream)}.{_sanitize_version(revision)}-1"
+        res.pkgname = pkgname
+        res.pkgver = pkgver
+        res.arch = arch
+
+        for script_name in ("INSTALL", "REMOVE"):
+            sp = os.path.join(extract, script_name)
+            if os.path.exists(sp) and os.path.getsize(sp) > 0:
+                with open(sp, "r", encoding="utf-8", errors="ignore") as fh:
+                    body = fh.read()
+                if not _script_body_is_trivial(body):
+                    res.notes.append(f"xbps {script_name} script not translated to Arch .INSTALL (dropped).")
+                break
+
+        for meta in ("props.plist", "files.plist", "INSTALL", "REMOVE", "INSTALL.rshlibs", "REMOVE.rshlibs"):
+            p = os.path.join(extract, meta)
+            if os.path.lexists(p):
+                os.remove(p)
+
+        res.notes.extend(_usrmerge(extract))
+
+        depends: List[str] = []
+        for dep in list(props.get("run_depends") or props.get("depends") or []):
+            dname, op, dver = _parse_void_dep(str(dep))
+            arch_name = _mapped_name(dname, mappings, "void", "arch", VOID_TO_ARCH_DEP)
+            if not arch_name:
+                continue
+            formatted = arch_name
+            if op and dver:
+                formatted = f"{arch_name}{op}{_sanitize_version(dver)}"
+            if formatted not in depends:
+                depends.append(formatted)
+        for shlib in list(props.get("shlib-requires") or []):
+            arch_name = _xbps_shlib_to_arch(str(shlib), mappings)
+            if not arch_name:
+                continue
+            # Skip if run_depends already covers this package (bare or versioned).
+            if any(
+                d == arch_name or d.startswith((arch_name + ">", arch_name + "<", arch_name + "="))
+                for d in depends
+            ):
+                continue
+            depends.append(arch_name)
+        res.depends = depends
+
+        provides: List[str] = []
+        for prov in list(props.get("provides") or []):
+            m = re.match(r"^(.+?)-([0-9].*)$", str(prov).strip())
+            pname = m.group(1) if m else str(prov).strip()
+            arch_name = _mapped_name(pname, mappings, "void", "arch", VOID_TO_ARCH_DEP)
+            if arch_name and arch_name != pkgname and arch_name not in provides:
+                provides.append(arch_name)
+        res.provides = provides
+
+        license_raw = str(props.get("license") or "unknown")
+        licenses = []
+        for tok in license_raw.split():
+            tok = tok[7:] if tok.lower().startswith("custom:") else tok
+            if tok and tok not in licenses:
+                licenses.append(tok)
+        if not licenses:
+            licenses = ["unknown"]
+
+        size_bytes = 0
+        try:
+            size_bytes = int(props.get("installed_size") or 0)
+        except Exception:
+            size_bytes = 0
+        if not size_bytes:
+            for root, _dirs, files in os.walk(extract):
+                for fname in files:
+                    p = os.path.join(root, fname)
+                    if not os.path.islink(p):
+                        try:
+                            size_bytes += os.path.getsize(p)
+                        except OSError:
+                            pass
+
+        builddate = int(time.time())
+        packager = "OmniPM Convert (from xbps)"
+        if maintainer:
+            packager = f"OmniPM Convert (from xbps: {maintainer})"
+        pkginfo_lines = [
+            f"pkgname = {pkgname}",
+            f"pkgbase = {pkgname}",
+            "xdata = pkgtype=pkg",
+            f"pkgver = {pkgver}",
+            f"pkgdesc = {_single_line(desc)}",
+        ]
+        if url:
+            pkginfo_lines.append(f"url = {_single_line(url)}")
+        pkginfo_lines.extend(
+            [
+                f"builddate = {builddate}",
+                f"packager = {packager}",
+                f"size = {size_bytes}",
+                f"arch = {arch}",
+            ]
+        )
+        for lic in licenses:
+            pkginfo_lines.append(f"license = {lic}")
+        for dep in depends:
+            pkginfo_lines.append(f"depend = {dep}")
+        for prov in provides:
+            pkginfo_lines.append(f"provides = {prov}")
+        with open(os.path.join(extract, ".PKGINFO"), "w", encoding="utf-8") as f:
+            f.write("\n".join(pkginfo_lines) + "\n")
+
+        buildinfo_lines = [
+            "format = 2",
+            f"pkgname = {pkgname}",
+            f"pkgbase = {pkgname}",
+            f"pkgver = {pkgver}",
+            f"pkgarch = {arch}",
+            f"packager = {packager}",
+            f"builddate = {builddate}",
+            f"buildtool = omnipm",
+            f"buildtoolver = {__version__}",
+        ]
+        with open(os.path.join(extract, ".BUILDINFO"), "w", encoding="utf-8") as f:
+            f.write("\n".join(buildinfo_lines) + "\n")
+
+        if not _write_mtree(extract, builddate):
+            res.notes.append("Warning: could not generate .MTREE (package still contains .PKGINFO/.BUILDINFO).")
+
+        pkgfile, archive_error, used_fallback = _archive_package(extract, out_dir, pkgname, pkgver, arch)
+        if archive_error or not pkgfile:
+            res.error = archive_error or "Failed to create package."
+            return res
+        if used_fallback:
+            res.notes.append("Created uncompressed .pkg.tar (bsdtar --zstd unavailable).")
+
+        res.ok = True
+        res.target_package = pkgfile
+        res.install_path = pkgfile
+        res.notes.append(f"Converted {pkgname} ({arch_raw}) -> {arch} pacman package")
+        return res
+
+
+def _arch_install_to_xbps_scripts(bodies: Dict[str, str]) -> Tuple[Optional[str], Optional[str]]:
+    """Build xbps INSTALL/REMOVE scripts from usable Arch .INSTALL bodies."""
+
+    def _script(pre_bodies: List[str], post_bodies: List[str]) -> Optional[str]:
+        if not pre_bodies and not post_bodies:
+            return None
+        lines = ["#!/bin/sh", 'case "$1" in']
+        if pre_bodies:
+            lines.append("pre)")
+            for body in pre_bodies:
+                for body_line in body.splitlines():
+                    lines.append(f"    {body_line}" if body_line.strip() else "")
+            lines.append("    ;;")
+        if post_bodies:
+            lines.append("post)")
+            for body in post_bodies:
+                for body_line in body.splitlines():
+                    lines.append(f"    {body_line}" if body_line.strip() else "")
+            lines.append("    ;;")
+        lines.append("esac")
+        lines.append("exit 0")
+        return "\n".join(lines) + "\n"
+
+    install_text = _script(
+        [bodies[k] for k in ("pre_install", "pre_upgrade") if k in bodies],
+        [bodies[k] for k in ("post_install", "post_upgrade") if k in bodies],
+    )
+    remove_text = _script(
+        [bodies["pre_remove"]] if "pre_remove" in bodies else [],
+        [bodies["post_remove"]] if "post_remove" in bodies else [],
+    )
+    return install_text, remove_text
+
+
+def convert_arch_to_xbps_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:
+    """Convert a local .pkg.tar.zst/.pkg.tar path or URL into a binary .xbps package."""
+    is_url = source.startswith(("http://", "https://"))
+    out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
+    os.makedirs(out_dir, exist_ok=True)
+    if is_url:
+        try:
+            local = _download_file(source, out_dir)
+        except Exception as e:
+            return ConvertResult(ok=False, source=source, source_kind="arch", error=f"Download failed: {e}")
+        return _convert_local_arch_to_xbps(local, out_dir, source_label=source)
+    return _convert_local_arch_to_xbps(source, out_dir, source_label=source)
+
+
+def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optional[str] = None) -> ConvertResult:
+    res = ConvertResult(ok=False, source=source_label or pkg_path, source_kind="arch")
+    if not os.path.exists(pkg_path):
+        res.error = f"File not found: {pkg_path}"
+        return res
+    if not _which("bsdtar"):
+        res.error = "Required tool missing: bsdtar"
+        return res
+
+    try:
+        from .mappings import load_mappings
+
+        mappings = load_mappings()
+    except Exception:
+        mappings = {}
+
+    with tempfile.TemporaryDirectory(prefix="omni-arch2xbps-") as td:
+        extract = os.path.join(td, "extract")
+        os.makedirs(extract)
+        code, _out, err = _run(["bsdtar", "-xf", os.path.abspath(pkg_path), "-C", extract])
+        if code != 0:
+            res.error = f"Failed to extract Arch package: {err.decode('utf-8', 'ignore').strip()[-500:]}"
+            return res
+
+        pkginfo_path = os.path.join(extract, ".PKGINFO")
+        if not os.path.exists(pkginfo_path):
+            res.error = "Arch package missing .PKGINFO."
+            return res
+        with open(pkginfo_path, "r", encoding="utf-8", errors="ignore") as f:
+            pkginfo = _parse_pkginfo(f.read())
+
+        pkgname = (pkginfo.get("pkgname") or "").strip().lower()
+        raw_version = (pkginfo.get("pkgver") or "").strip()
+        arch_raw = (pkginfo.get("arch") or pkginfo.get("pkgarch") or "x86_64").strip().lower()
+        arch_map = {
+            "x86_64": "x86_64",
+            "any": "noarch",
+            "aarch64": "aarch64",
+            "armv7h": "armv7l",
+            "i686": "i686",
+            "ppc64le": "ppc64le",
+            "s390x": "s390x",
+            "riscv64": "riscv64",
+        }
+        void_arch = arch_map.get(arch_raw, "x86_64")
+        desc = (pkginfo.get("pkgdesc") or pkgname).strip()
+        url = (pkginfo.get("url") or "").strip()
+        licenses = pkginfo.get("licenses") or ([pkginfo.get("license")] if pkginfo.get("license") else [])
+        license_text = " ".join(str(x).strip() for x in licenses if str(x).strip()) or "custom:unknown"
+
+        if not _PKGNAME_RE.match(pkgname):
+            res.error = f"Invalid Arch package name for conversion: {pkgname!r}"
+            return res
+        if not raw_version:
+            res.error = "Arch package missing pkgver."
+            return res
+
+        if "-" in raw_version:
+            version_part, release_part = raw_version.rsplit("-", 1)
+        else:
+            version_part, release_part = raw_version, "1"
+        version_core = _sanitize_version(version_part)
+        revision = _sanitize_version(release_part)
+        version_field = f"{version_core}_{revision}"
+        res.pkgname = pkgname
+        res.pkgver = version_field
+        res.arch = void_arch
+        if arch_raw not in arch_map:
+            res.notes.append(f"Unknown Arch architecture {arch_raw!r}; assuming x86_64.")
+
+        control_top = {".PKGINFO", ".MTREE", ".BUILDINFO", ".INSTALL"}
+        payload_entries: List[str] = []
+        dirs_list: List[Dict[str, str]] = []
+        files_list: List[Dict[str, object]] = []
+        links_list: List[Dict[str, str]] = []
+        size_bytes = 0
+        for root, dirs, files in os.walk(extract):
+            dirs.sort()
+            files.sort()
+            for dname in dirs:
+                full = os.path.join(root, dname)
+                rel = os.path.relpath(full, extract)
+                if rel.split(os.sep)[0] in control_top:
+                    continue
+                payload_entries.append(rel)
+                if os.path.islink(full):
+                    try:
+                        links_list.append({"file": f"/{rel}", "target": os.readlink(full)})
+                    except OSError:
+                        pass
+                else:
+                    dirs_list.append({"file": f"/{rel}"})
+            for fname in files:
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, extract)
+                if rel.split(os.sep)[0] in control_top:
+                    continue
+                if os.path.islink(full):
+                    payload_entries.append(rel)
+                    try:
+                        links_list.append({"file": f"/{rel}", "target": os.readlink(full)})
+                    except OSError:
+                        pass
+                elif os.path.isfile(full):
+                    payload_entries.append(rel)
+                    try:
+                        st = os.lstat(full)
+                        digest = _sha256_file(full)
+                        fsize = int(st.st_size)
+                        size_bytes += fsize
+                        files_list.append(
+                            {
+                                "file": f"/{rel}",
+                                "mtime": int(st.st_mtime),
+                                "sha256": digest,
+                                "size": fsize,
+                            }
+                        )
+                    except OSError:
+                        continue
+        payload_entries = sorted(set(payload_entries))
+        dirs_list.sort(key=lambda d: d["file"])
+        files_list.sort(key=lambda d: str(d["file"]))
+        links_list.sort(key=lambda d: d["file"])
+
+        run_depends: List[str] = []
+        depends_out: List[str] = []
+        for dep in list(pkginfo.get("depend", [])):
+            dep_str = str(dep).strip()
+            m = re.match(r"^([^<>=]+?)\s*(>=|<=|=|>|<)\s*(\S.*)$", dep_str)
+            if m:
+                base, op, ver = m.group(1).strip(), m.group(2), m.group(3).strip()
+            else:
+                base, op, ver = dep_str, "", ""
+            void_name = _mapped_name(base, mappings, "arch", "void", ARCH_TO_VOID_DEP)
+            if not void_name:
+                continue
+            if op and ver:
+                base_ver = _sanitize_version(ver.rsplit("-", 1)[0] if "-" in ver else ver)
+                formatted = f"{void_name}{op}{base_ver}_1"
+            else:
+                # xbps dep parsing requires a version comparator.
+                formatted = f"{void_name}>=0_1"
+            if formatted not in run_depends:
+                run_depends.append(formatted)
+                depends_out.append(formatted)
+        res.depends = depends_out
+        res.notes.append("shlib-requires not generated for converted xbps package (run_depends only).")
+
+        provides: List[str] = []
+        for prov in list(pkginfo.get("provides", [])):
+            base = re.split(r"[<>=]", str(prov))[0].strip()
+            if not base:
+                continue
+            void_name = _mapped_name(base, mappings, "arch", "void", ARCH_TO_VOID_DEP)
+            entry = f"{void_name}-{version_field}"
+            if void_name != pkgname and entry not in provides:
+                provides.append(entry)
+        res.provides = provides
+
+        conflicts = list(pkginfo.get("conflict", []))
+        if conflicts:
+            res.notes.append(f"Arch conflicts not translated to xbps: {', '.join(str(c) for c in conflicts)}")
+
+        install_text = None
+        remove_text = None
+        install_script = os.path.join(extract, ".INSTALL")
+        if os.path.exists(install_script) and os.path.getsize(install_script) > 0:
+            with open(install_script, "r", encoding="utf-8", errors="ignore") as fh:
+                install_bodies = _parse_arch_install_script(fh.read())
+            usable_bodies, skipped_funcs = _usable_install_bodies(install_bodies)
+            install_text, remove_text = _arch_install_to_xbps_scripts(usable_bodies)
+            if install_text or remove_text:
+                res.notes.append("Translated Arch .INSTALL functions to xbps INSTALL/REMOVE scripts.")
+            if skipped_funcs:
+                res.notes.append(
+                    f"Skipped Arch .INSTALL functions referencing $1/$2 (need manual port): {', '.join(sorted(skipped_funcs))}"
+                )
+
+        props: Dict[str, object] = {
+            "architecture": void_arch,
+            "installed_size": int(size_bytes),
+            "license": license_text,
+            "maintainer": "OmniPM Convert (from Arch)",
+            "pkgname": pkgname,
+            "pkgver": f"{pkgname}-{version_field}",
+            "run_depends": run_depends,
+            "short_desc": _single_line(desc),
+            "version": version_field,
+        }
+        if url:
+            props["homepage"] = _single_line(url)
+        if provides:
+            props["provides"] = provides
+        files_plist: Dict[str, object] = {"dirs": dirs_list, "files": files_list}
+        if links_list:
+            files_plist["links"] = links_list
+
+        with open(os.path.join(extract, "props.plist"), "wb") as f:
+            plistlib.dump(props, f)
+        with open(os.path.join(extract, "files.plist"), "wb") as f:
+            plistlib.dump(files_plist, f)
+        script_entries: List[str] = []
+        if install_text:
+            with open(os.path.join(extract, "INSTALL"), "w", encoding="utf-8") as f:
+                f.write(install_text)
+            os.chmod(os.path.join(extract, "INSTALL"), 0o755)
+            script_entries.append("./INSTALL")
+        if remove_text:
+            with open(os.path.join(extract, "REMOVE"), "w", encoding="utf-8") as f:
+                f.write(remove_text)
+            os.chmod(os.path.join(extract, "REMOVE"), 0o755)
+            script_entries.append("./REMOVE")
+
+        xbps_name = f"{pkgname}-{version_field}.{void_arch}.xbps"
+        xbps_path = os.path.join(out_dir, xbps_name)
+        tar_entries = ["./props.plist", "./files.plist"] + script_entries + [f"./{p}" for p in payload_entries]
+        input_data = b"\0".join(e.encode("utf-8") for e in tar_entries) + b"\0"
+        code, _out, err = _run(
+            [
+                "bsdtar",
+                "--zstd",
+                "--no-recursion",
+                "--uid",
+                "0",
+                "--gid",
+                "0",
+                "--uname",
+                "root",
+                "--gname",
+                "root",
+                "-caf",
+                xbps_path,
+                "--format=ustar",
+                "--null",
+                "--files-from",
+                "-",
+            ],
+            cwd=extract,
+            input_data=input_data,
+        )
+        if code != 0 or not os.path.exists(xbps_path):
+            res.error = f"Failed to create xbps package: {err.decode('utf-8', 'ignore').strip()[-500:]}"
+            return res
+
+        res.ok = True
+        res.target_package = xbps_path
+        res.install_path = xbps_path
+        res.notes.append(f"Converted {pkgname} ({arch_raw}) -> xbps ({void_arch})")
+        return res

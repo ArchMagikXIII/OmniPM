@@ -568,11 +568,11 @@ def cmd_install(args: argparse.Namespace) -> int:
     target_family = _target_family_from_args(args, info.distro_family)
     source_family = _source_family_from_args(args)
 
-    # Foreign package input (.deb/.rpm): convert to a native Arch package
-    # and install it through pacman (on Arch hosts).
+    # Foreign package input (.deb/.rpm/.xbps): convert to a native Arch
+    # package and install it through pacman (on Arch hosts).
     foreign_input = None
     for cand in (source_url, args.package):
-        if _is_deb_input(cand) or _is_rpm_input(cand):
+        if _is_deb_input(cand) or _is_rpm_input(cand) or _is_xbps_input(cand):
             foreign_input = cand
             break
     if foreign_input:
@@ -607,6 +607,20 @@ def cmd_install(args: argparse.Namespace) -> int:
     if getattr(args, "rpm", False):
         return (
             _fetch_and_convert_rpm(
+                args.package,
+                out_dir=getattr(args, "out", None),
+                install=True,
+                yes=bool(args.yes or direct_source_mode),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                json_out=bool(getattr(args, "json", False)),
+                auto=False,
+            )
+            or 0
+        )
+
+    if getattr(args, "xbps", False):
+        return (
+            _fetch_and_convert_xbps(
                 args.package,
                 out_dir=getattr(args, "out", None),
                 install=True,
@@ -838,9 +852,22 @@ def cmd_install(args: argparse.Namespace) -> int:
                     json_out=False,
                     auto=True,
                 )
+            if rc is None and res.repology_project:
+                # Void repo index is large; only consult it when Repology
+                # confirmed the project exists somewhere.
+                print("Trying Void xbps conversion...")
+                rc = _fetch_and_convert_xbps(
+                    res.canonical or res.query,
+                    out_dir=getattr(args, "out", None),
+                    install=True,
+                    yes=bool(args.yes),
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                    json_out=False,
+                    auto=True,
+                )
             if rc is not None:
                 return rc
-            print("No convertible Debian/RPM package found; falling back to source build...")
+            print("No convertible Debian/RPM/Void package found; falling back to source build...")
 
         # Best-effort fallback: build from source for host system
         from .bridge import build_from_source
@@ -1280,6 +1307,13 @@ def _is_rpm_input(value: Optional[str]) -> bool:
     return clean.endswith(".rpm")
 
 
+def _is_xbps_input(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    clean = value.split("?", 1)[0].split("#", 1)[0].strip().lower()
+    return clean.endswith(".xbps")
+
+
 def _is_arch_input(value: Optional[str]) -> bool:
     if not value:
         return False
@@ -1318,9 +1352,18 @@ def _convert_and_maybe_install(
     fedora_url: Optional[str] = None,
     fedora_release: Optional[str] = None,
 ) -> int:
-    from .convert import convert_deb_to_arch_package, convert_rpm_to_arch_package
+    from .convert import (
+        convert_deb_to_arch_package,
+        convert_rpm_to_arch_package,
+        convert_xbps_to_arch_package,
+    )
 
-    converter = convert_rpm_to_arch_package if _is_rpm_input(src) else convert_deb_to_arch_package
+    if _is_xbps_input(src):
+        converter = convert_xbps_to_arch_package
+    elif _is_rpm_input(src):
+        converter = convert_rpm_to_arch_package
+    else:
+        converter = convert_deb_to_arch_package
     out = converter(src, out_dir=out_dir)
     payload = {
         "mode": f"converted-{out.source_kind}-arch",
@@ -1509,6 +1552,56 @@ def _fetch_and_convert_rpm(
     )
 
 
+def _fetch_and_convert_xbps(
+    name: str,
+    *,
+    out_dir: Optional[str],
+    install: bool,
+    yes: bool,
+    dry_run: bool = False,
+    json_out: bool = False,
+    auto: bool = False,
+) -> Optional[int]:
+    """Fetch a Void package by name, convert it to Arch, and optionally install it."""
+    from .convert import fetch_xbps_package_by_name
+
+    dl_dir = out_dir or (
+        os.path.expanduser("~/.cache/omnipkg/xbps-downloads") if auto else os.getcwd()
+    )
+    os.makedirs(dl_dir, exist_ok=True)
+    if not json_out:
+        print(f"[omni] Looking up Void package: {name}")
+    fetched = fetch_xbps_package_by_name(name, out_dir=dl_dir)
+    if not fetched:
+        msg = f"Void package not found: {name}"
+        if json_out:
+            _emit_json(
+                {
+                    "mode": "converted-xbps-arch",
+                    "source_kind": "xbps",
+                    "source": name,
+                    "ok": False,
+                    "error": msg,
+                    "installed": False,
+                }
+            )
+            return 1
+        print(msg)
+        return None if auto else 1
+    xbps_path, xbps_url, used_name = fetched
+    if not json_out:
+        print(f"[omni] Found Void package {used_name}: {xbps_url}")
+    return _convert_and_maybe_install(
+        xbps_path,
+        out_dir=out_dir,
+        install=install,
+        yes=yes,
+        dry_run=dry_run,
+        json_out=json_out,
+        record_source=xbps_url,
+    )
+
+
 def _convert_arch_input(
     src: str,
     *,
@@ -1519,10 +1612,19 @@ def _convert_arch_input(
     dry_run: bool = False,
     json_out: bool = False,
 ) -> int:
-    """Convert an Arch package file to .deb (target=deb) or .rpm (target=rpm)."""
-    from .convert import convert_arch_to_deb_package, convert_arch_to_rpm_package
+    """Convert an Arch package file to .deb/.rpm/.xbps (target=deb|rpm|xbps)."""
+    from .convert import (
+        convert_arch_to_deb_package,
+        convert_arch_to_rpm_package,
+        convert_arch_to_xbps_package,
+    )
 
-    converter = convert_arch_to_rpm_package if target == "rpm" else convert_arch_to_deb_package
+    if target == "rpm":
+        converter = convert_arch_to_rpm_package
+    elif target == "xbps":
+        converter = convert_arch_to_xbps_package
+    else:
+        converter = convert_arch_to_deb_package
     out = converter(src, out_dir=out_dir)
     payload = {
         "mode": f"converted-{out.source_kind}-{target}",
@@ -1560,6 +1662,9 @@ def _convert_arch_input(
     if target == "rpm":
         tool = "rpm"
         install_cmd = ["rpm", "-i", "--nosignature", out.target_package]
+    elif target == "xbps":
+        tool = "xbps-install"
+        install_cmd = ["xbps-install", "-y", out.target_package]
     else:
         tool = "dpkg"
         install_cmd = ["dpkg", "-i", out.target_package]
@@ -1605,6 +1710,17 @@ def cmd_convert(args: argparse.Namespace) -> int:
             )
             or 0
         )
+    if getattr(args, "xbps", False):
+        return (
+            _fetch_and_convert_xbps(
+                src,
+                out_dir=args.out,
+                install=bool(args.install),
+                yes=bool(args.yes),
+                auto=False,
+            )
+            or 0
+        )
     if getattr(args, "arch", False):
         from .convert import fetch_arch_package_by_name
 
@@ -1632,6 +1748,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
     kind = None
     if _is_arch_input(src):
         kind = "arch"
+    elif _is_xbps_input(src):
+        kind = "xbps"
     elif _is_rpm_input(src):
         kind = "rpm"
     elif _is_deb_input(src):
@@ -1668,11 +1786,18 @@ def cmd_convert(args: argparse.Namespace) -> int:
         for n in out.notes:
             print(f"- {n}")
         if args.install:
-            tool = "rpm" if target == "rpm" else "dpkg"
+            if target == "rpm":
+                tool = "rpm"
+                install_cmd = [tool, "-i", "--nosignature", out.target_package]
+            elif target == "xbps":
+                tool = "xbps-install"
+                install_cmd = [tool, "-y", out.target_package]
+            else:
+                tool = "dpkg"
+                install_cmd = [tool, "-i", out.target_package]
             if shutil.which(tool) is None:
                 print(f"Note: {tool} not found on this host; install the converted package on the target system with `{tool} -i`.")
                 return 0
-            install_cmd = [tool, "-i", out.target_package] if target == "deb" else [tool, "-i", "--nosignature", out.target_package]
             cmd = (["sudo"] if shutil.which("sudo") else []) + install_cmd
             print()
             print("Install command:", shlex.join(cmd))
@@ -1903,6 +2028,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("-U", "--source-url", help="Source git URL (or repo URL) to build/install from directly")
     i.add_argument("--deb", action="store_true", help="Fetch this package from Debian by name, convert it to Arch, and install it")
     i.add_argument("--rpm", action="store_true", help="Fetch this package from Fedora by name, convert it to Arch, and install it")
+    i.add_argument("--xbps", action="store_true", help="Fetch this package from Void by name, convert it to Arch, and install it")
     i.add_argument("--arch", action="store_true", help="Fetch this Arch package by name, convert it to the host format (.deb/.rpm), and install it")
     i.add_argument("--out", help="Output directory for converted .deb packages")
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
@@ -1948,8 +2074,9 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--out", help="Output directory")
     cv.add_argument("--deb", action="store_true", help="Treat the argument as a Debian package name to fetch and convert")
     cv.add_argument("--rpm", action="store_true", help="Treat the argument as a Fedora package name to fetch and convert")
+    cv.add_argument("--xbps", action="store_true", help="Treat the argument as a Void package name to fetch and convert")
     cv.add_argument("--arch", action="store_true", help="Treat the argument as an Arch package name to fetch and convert")
-    cv.add_argument("--target", choices=["arch", "deb", "rpm"], default=None, help="Target format (default: arch for .deb/.rpm inputs, deb for Arch inputs)")
+    cv.add_argument("--target", choices=["arch", "deb", "rpm", "xbps"], default=None, help="Target format (default: arch for .deb/.rpm/.xbps inputs, deb for Arch inputs)")
     cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
     cv.set_defaults(func=cmd_convert)

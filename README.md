@@ -179,6 +179,8 @@ omni remove -U recent          # remove the last tracked install
 omni versions ripgrep          # list versions across Debian/Arch/Fedora/Void
 omni convert package.deb --install  # convert a .deb into a native Arch package and install it
 omni convert package.rpm --install  # convert an RPM into a native Arch package and install it
+omni convert package.xbps --install # convert a Void package into a native Arch package and install it
+omni install sl --xbps              # fetch a Void package by name, convert, and install
 omni convert package.pkg.tar.zst    # reverse: convert an Arch package into a .deb (--install uses dpkg when present)
 omni convert package.pkg.tar.zst --target rpm  # reverse: convert an Arch package into an .rpm
 omni convert package.deb --target rpm   # cross: Deb -> RPM via Arch pivot (validated with real rpm)
@@ -253,6 +255,7 @@ tests/                # Unit tests
 - Repology provides cross-distro index data, but not every package/repo is perfectly represented.
 - Installing packages still depends on the native package manager and your system's configured repos.
 - `omni convert` handles Debian/RPM → Arch conversion (metadata, mapped dependencies/provides including soname libraries e.g. `libgit2-1.9` → `libgit2` and ELF sonames like `libncurses.so.6` → `ncurses`, usrmerge, gzipped `.MTREE`, simple maintainer scripts/scriptlets) and is proven end-to-end for a Debian data package (`fortunes-debian-hints`), a tiny gcc-compiled binary, Debian’s `bat` binary, and Fedora’s `hello` RPM (`Hello, world!`, `pacman -Qkk` clean). It also handles the reverse **Arch → Debian** conversion (`.PKGINFO` → Debian control with parenthesised version constraints, mapped dependencies, `Installed-Size`/`md5sums`, `ar` archive; validated with real `dpkg-deb`/`dpkg` on Arch’s `sl`) and **Arch → RPM** conversion (hand-built RPM header with immutable trailers, aligned store, SHA1/SHA256/MD5 signature digests and full file-list tags, gzip cpio payload; validated with real `rpm -i`/`-q`/`-e` on Arch’s `sl`). Simple Arch `.INSTALL` functions (bodies not referencing `$1`/`$2`) are translated to Debian maintainer scripts / RPM scriptlets in reverse conversions; `$1`-referencing bodies are skipped with a warning. Complex scripts (debconf/ucf/systemd helpers, `$1`-conditional logic) are skipped with a warning and need a manual port; binaries may still fail if their libraries are incompatible (e.g. Fedora’s `sl` needs narrow `libncurses.so.6`, which Arch doesn’t ship). Source RPMs (`.src.rpm`) are rejected.
+- Void `.xbps` conversion works both ways (xbps → Arch and Arch → xbps, including fetch-by-name from Void's repo index), proven with real Void/Arch `sl` packages and a real `xbps-install` install/run/erase cycle. Converted xbps packages omit `shlib-requires` (run_depends only).
 - Source builds are best-effort and depend on the upstream build system and dependencies being discoverable.
 
 ## License

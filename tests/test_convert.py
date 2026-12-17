@@ -1,6 +1,8 @@
 import gzip
+import hashlib
 import io
 import os
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -25,11 +27,14 @@ from omni.convert import (
     _translate_maintainer_scripts,
     convert_arch_to_deb_package,
     convert_arch_to_rpm_package,
+    convert_arch_to_xbps_package,
     convert_deb_to_arch_package,
     convert_package,
     convert_rpm_to_arch_package,
+    convert_xbps_to_arch_package,
     detect_package_kind,
     fetch_arch_package_by_name,
+    fetch_xbps_package_by_name,
     is_newer_debian_version,
     parse_rpm_header,
 )
@@ -442,7 +447,7 @@ class TestConvertArchToDeb(unittest.TestCase):
                 {
                     "usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n",
                     "usr/share/doc/test-pkg/README": "test-pkg documentation\n",
-                    ".INSTALL": "post_install() {\n  echo installed-from-install\n}\npre_remove() {\n  echo $1\n}\n",
+                    ".INSTALL": "post_install() {\n  echo installed-from-install\n}\npost_upgrade() {\n  echo upgraded $1\n}\npre_remove() {\n  echo $1\n}\n",
                 },
             )
 
@@ -507,6 +512,7 @@ class TestConvertArchToDeb(unittest.TestCase):
             ).stdout
             self.assertIn("echo installed-from-install", postinst_text)
             self.assertIn('case "$1" in', postinst_text)
+            self.assertIn("echo upgraded 1.0-1", postinst_text)
 
             # Verify data.tar contains payload
             data_raw = subprocess.run(
@@ -591,7 +597,7 @@ class TestConvertArchToRpm(unittest.TestCase):
                 },
                 {
                     "usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n",
-                    ".INSTALL": "post_install() {\n  echo installed-from-install\n}\npre_remove() {\n  echo $1\n}\n",
+                    ".INSTALL": "post_install() {\n  echo installed-from-install\n}\npost_upgrade() {\n  echo upgraded $1\n}\npre_remove() {\n  echo $1\n}\n",
                 },
             )
             out_dir = root / "out"
@@ -616,6 +622,7 @@ class TestConvertArchToRpm(unittest.TestCase):
             self.assertIn("ncurses", tags[1049])
             # .INSTALL post_install translated to %post (1024); $1-using pre_remove skipped.
             self.assertIn("echo installed-from-install", str(tags.get(1024) or ""))
+            self.assertIn("echo upgraded 1.0-1", str(tags.get(1024) or ""))
             self.assertIsNone(tags.get(1025))
 
             listing = subprocess.run(
@@ -704,6 +711,137 @@ class TestConvertPivot(unittest.TestCase):
             ).stdout
             self.assertIn("Package: hello-rpm", control_text)
             self.assertIn("libc6", control_text)
+
+
+@unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required for xbps conversion tests")
+class TestConvertXbps(unittest.TestCase):
+    def _make_xbps(self, path: Path) -> None:
+        stage = path.parent / "xstage"
+        (stage / "usr/bin").mkdir(parents=True, exist_ok=True)
+        payload = b"#!/bin/sh\necho test-xpkg\n"
+        bin_path = stage / "usr/bin/test-xpkg"
+        bin_path.write_bytes(payload)
+        bin_path.chmod(0o755)
+        props = {
+            "architecture": "x86_64",
+            "homepage": "https://example.com/test-xpkg",
+            "installed_size": len(payload),
+            "license": "MIT",
+            "maintainer": "Test <test@example.com>",
+            "pkgname": "test-xpkg",
+            "pkgver": "test-xpkg-1.0_2",
+            "run_depends": ["glibc>=2.39_1", "ncurses-libs>=6.4_1"],
+            "shlib-requires": ["libc.so.6", "libncursesw.so.6"],
+            "short_desc": "Test xbps package",
+            "version": "1.0_2",
+        }
+        files = {
+            "dirs": [{"file": "/usr"}, {"file": "/usr/bin"}],
+            "files": [
+                {
+                    "file": "/usr/bin/test-xpkg",
+                    "mtime": 1700000000,
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "size": len(payload),
+                }
+            ],
+        }
+        with open(stage / "props.plist", "wb") as f:
+            plistlib.dump(props, f)
+        with open(stage / "files.plist", "wb") as f:
+            plistlib.dump(files, f)
+        entries = b"./props.plist\x00./files.plist\x00./usr\x00./usr/bin\x00./usr/bin/test-xpkg\x00"
+        subprocess.run(
+            ["bsdtar", "--zstd", "--no-recursion", "--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root", "-caf", str(path), "--format=ustar", "--null", "--files-from", "-"],
+            cwd=stage,
+            input=entries,
+            check=True,
+        )
+
+    def test_detect_xbps_kind(self):
+        self.assertEqual(detect_package_kind("/tmp/sl-5.05_1.x86_64.xbps"), "xbps")
+
+    def test_fetch_xbps_by_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(
+                    convert_module,
+                    "_load_void_repo_index",
+                    return_value={"sl": {"pkgver": "sl-5.05_1", "architecture": "x86_64"}},
+                ),
+                mock.patch.object(convert_module, "_download_file", return_value="/tmp/sl.xbps") as dl,
+            ):
+                fetched = fetch_xbps_package_by_name("sl", out_dir=td, host_arch="x86_64")
+            self.assertIsNotNone(fetched)
+            _path, url, used = fetched
+            self.assertEqual(used, "sl")
+            self.assertTrue(url.endswith("current/sl-5.05_1.x86_64.xbps"))
+            dl.assert_called_once()
+
+    def test_xbps_to_arch_conversion(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            xbps_pkg = root / "test-xpkg-1.0_2.x86_64.xbps"
+            self._make_xbps(xbps_pkg)
+            out_dir = root / "out"
+            result = convert_xbps_to_arch_package(str(xbps_pkg), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.source_kind, "xbps")
+            self.assertEqual(result.pkgname, "test-xpkg")
+            self.assertEqual(result.pkgver, "1.0.2-1")
+            self.assertEqual(result.depends, ["glibc>=2.39", "ncurses>=6.4"])
+            pkginfo = subprocess.run(
+                ["bsdtar", "-xOf", result.target_package, ".PKGINFO"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertIn("pkgname = test-xpkg", pkginfo)
+            self.assertIn("license = MIT", pkginfo)
+            self.assertIn("depend = glibc>=2.39", pkginfo)
+
+    def test_arch_to_xbps_conversion(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arch_pkg = root / "test-pkg-1.0-1-x86_64.pkg.tar.zst"
+            _build_arch_pkg_fixture(
+                arch_pkg,
+                {
+                    "pkgname": "test-pkg",
+                    "pkgver": "1.0-1",
+                    "pkgdesc": "Test Arch package",
+                    "url": "https://example.com/test-pkg",
+                    "license": "MIT",
+                    "arch": "x86_64",
+                    "depend": ["glibc>=2.39", "ncurses"],
+                },
+                {"usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n"},
+            )
+            out_dir = root / "out"
+            result = convert_arch_to_xbps_package(str(arch_pkg), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.source_kind, "arch")
+            self.assertEqual(result.pkgname, "test-pkg")
+            self.assertEqual(result.arch, "x86_64")
+
+            xbps_path = Path(result.target_package)
+            self.assertTrue(xbps_path.name.endswith(".x86_64.xbps"))
+            listing = subprocess.run(
+                ["bsdtar", "-tf", str(xbps_path)], capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+            self.assertEqual(listing[0], "./props.plist")
+            props_raw = subprocess.run(
+                ["bsdtar", "-xOf", str(xbps_path), "./props.plist"], capture_output=True, check=True
+            ).stdout
+            props = plistlib.loads(props_raw)
+            self.assertEqual(props["pkgname"], "test-pkg")
+            self.assertEqual(props["version"], "1.0_1")
+            self.assertIn("glibc>=2.39_1", props["run_depends"])
+            self.assertTrue(any(d.startswith("ncurses-libs") for d in props["run_depends"]))
+            files_raw = subprocess.run(
+                ["bsdtar", "-xOf", str(xbps_path), "./files.plist"], capture_output=True, check=True
+            ).stdout
+            files_plist = plistlib.loads(files_raw)
+            file_paths = [f["file"] for f in files_plist.get("files", [])]
+            self.assertIn("/usr/bin/test-pkg", file_paths)
 
 
 class TestConvertedRemoval(unittest.TestCase):
