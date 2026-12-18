@@ -4642,6 +4642,20 @@ def _subst_dollar1_expansions(text: str, new_version: str) -> Optional[str]:
     return text
 
 
+_VERCMP_SUBST_RE = re.compile(r'(?<!")\$\(vercmp\b[^()\n]*\)')
+
+
+def _quote_vercmp_tests(text: str) -> str:
+    """Quote $(vercmp ...) inside test expressions to prevent word splitting."""
+    lines: List[str] = []
+    for line in text.splitlines():
+        if re.search(r"\bvercmp\b", line) and re.match(r"\s*(?:if|elif|while|until|test|\[)", line):
+            line = _VERCMP_SUBST_RE.sub(lambda match: f'"{match.group(0)}"', line)
+        lines.append(line)
+    result = "\n".join(lines)
+    return result + ("\n" if text.endswith("\n") else "")
+
+
 def _deb_transform_body(
     body: str, *, upgrade: bool, keep_dollar2: bool, new_version: str, is_remove: bool = False
 ) -> Optional[str]:
@@ -4677,7 +4691,7 @@ def _deb_transform_body(
             return None
         if _DOLLAR2_EXP_RE.search(text):
             return None
-    return text
+    return _quote_vercmp_tests(text)
 
 
 _HEREDOC_START_RE = re.compile(
@@ -4888,6 +4902,7 @@ def _arch_install_to_rpm_scriptlets(
 ARCH_TO_DEB_DEP = {
     "glibc": "libc6",
     "gcc-libs": "libstdc++6",
+    "libgcc": "libgcc-s1",
     "gtk3": "libgtk-3-0",
     "gtk4": "libgtk-4-1",
     "libadwaita": "libadwaita-1-0",

@@ -2339,6 +2339,12 @@ class TestConvertArchToDeb(unittest.TestCase):
             ["sh", "perl-carp (= 1.54)"],
         )
 
+    def test_arch_libgcc_maps_to_debian_runtime(self):
+        self.assertEqual(
+            convert_module._map_arch_dependency_field(["libgcc"], {}),
+            ["libgcc-s1"],
+        )
+
     def test_arch_soname_dependencies_map_to_provider(self):
         deps = convert_module._map_arch_dependency_field(
             [
@@ -3101,6 +3107,14 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         self.assertEqual(skipped, [])
         self.assertIn('if [ "$4" = yes ]', install)
         self.assertIn('echo "2"', install)
+
+    def test_deb_quotes_vercmp_substitution_in_tests(self):
+        bodies = {
+            "post_upgrade": 'if [ $(vercmp "$1" "$2") -ne 0 ]; then\n  echo changed\nfi\n'
+        }
+        scripts, skipped = _arch_install_to_deb_scripts(bodies, "2.0-1")
+        self.assertEqual(skipped, [])
+        self.assertIn('if [ "$(vercmp "2.0-1" "$2")" -ne 0 ]; then', scripts["postinst"])
 
     def test_deb_vercmp_gets_dpkg_helper_and_bash_shebang(self):
         bodies = {
