@@ -1303,7 +1303,7 @@ def _postgresql_init_script(pkgname: str) -> str:
         "fi\n"
         "if [ ! -s /var/lib/postgres/data/PG_VERSION ]; then\n"
         "    install -dm700 -o postgres -g postgres /var/lib/postgres/data\n"
-        f'    su postgres -s /bin/bash -c "{bindir}/initdb -D /var/lib/postgres/data" >/dev/null 2>&1 || true\n'
+        f'    su postgres -s /bin/bash -c "{bindir}/initdb -D /var/lib/postgres/data --auth-local=peer --auth-host=scram-sha-256" >/dev/null 2>&1 || true\n'
         "fi\n"
         "# Upgrade an existing cluster when its catalog version differs from this package's server.\n"
         "if [ -s /var/lib/postgres/data/PG_VERSION ]; then\n"
@@ -1313,7 +1313,7 @@ def _postgresql_init_script(pkgname: str) -> str:
         "        systemctl stop postgresql >/dev/null 2>&1 || true\n"
         "        _omni_tmp=$(mktemp -d)\n"
         "        chown postgres:postgres \"$_omni_tmp\" || true\n"
-        f"        su postgres -s /bin/bash -c \"{bindir}/initdb -D '$_omni_tmp'\" >/dev/null 2>&1 || true\n"
+        f"        su postgres -s /bin/bash -c \"{bindir}/initdb -D '$_omni_tmp' --auth-local=peer --auth-host=scram-sha-256\" >/dev/null 2>&1 || true\n"
         f"        su postgres -s /bin/bash -c \"{bindir}/pg_upgrade --old-datadir=/var/lib/postgres/data --new-datadir='$_omni_tmp' --old-bindir=/usr/lib/postgresql/$_omni_cur/bin --new-bindir={bindir}\" >/dev/null 2>&1 || true\n"
         '        if [ -s "$_omni_tmp/PG_VERSION" ]; then\n'
         '            mv /var/lib/postgres/data "/var/lib/postgres/data.bak-$_omni_cur"\n'
@@ -1462,6 +1462,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
     joined = body.replace("\\\n", " ")
     variables: Dict[str, str] = {}
     debconf_vars: Dict[str, str] = {}
+    composite_vars: Dict[str, str] = {}
     mktemp_vars: set[str] = set()
     pending_question: Optional[str] = None
     blocks: List[List[str]] = []
@@ -1471,7 +1472,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
     def _env_name(question: str) -> str:
         return "OMNI_DEBCONF_" + re.sub(r"[^A-Za-z0-9]+", "_", question).strip("_").upper()
 
-    def _subst_text(text: str) -> Optional[str]:
+    def _subst_text(text: str, *, keep_composite: bool = False) -> Optional[str]:
         if "$(" in text:
             return None
 
@@ -1484,6 +1485,8 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
                 return "${" + _env_name(question) + ":-" + defaults.get(question, "") + "}"
             if var in variables:
                 return variables[var]
+            if keep_composite and var in composite_vars:
+                return "$" + var
             return "\x00" + m.group(0)
 
         out = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _repl, text)
@@ -1516,11 +1519,21 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
             if "mktemp" in val:
                 mktemp_vars.add(var_name)
             elif "$(" not in val:
-                resolved = _subst_text(val.strip('"').strip("'"))
-                if resolved is None:
-                    variables.pop(var_name, None)
-                else:
+                raw_val = val.strip('"').strip("'")
+                resolved = _subst_text(raw_val)
+                if resolved is not None:
                     variables[var_name] = resolved
+                    composite_vars.pop(var_name, None)
+                else:
+                    kept = _subst_text(raw_val, keep_composite=True)
+                    if kept is not None and re.search(r"\$[A-Za-z_]", kept):
+                        # Composite assignment referencing debconf/composite vars:
+                        # emit it as a preamble assignment in the generated script.
+                        composite_vars[var_name] = kept
+                        variables.pop(var_name, None)
+                    else:
+                        variables.pop(var_name, None)
+                        composite_vars.pop(var_name, None)
             if pending_question and re.search(r"\$\{?RET\}?$", val.strip('"')):
                 debconf_vars[var_name] = pending_question
                 pending_question = None
@@ -1564,7 +1577,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
                 if quoted_heredoc:
                     processed.append(content_line)
                 else:
-                    substituted = _subst_text(content_line)
+                    substituted = _subst_text(content_line, keep_composite=True)
                     if substituted is None:
                         failed = True
                         break
@@ -1591,7 +1604,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
             if dst is None or not dst.startswith("/"):
                 _flush_echo_group()
                 continue
-            content = _subst_text(echo_match.group(2))
+            content = _subst_text(echo_match.group(2), keep_composite=True)
             if content is None:
                 _flush_echo_group()
                 return None
@@ -1606,6 +1619,8 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
         return None
     header = "# Generated by OmniPM: generated config files ported from Debian postinst (other commands dropped)"
     flat: List[str] = [header]
+    for var_name, template in composite_vars.items():
+        flat.append(f'{var_name}="{template}"')
     for block in blocks:
         flat.extend(block)
     return "\n".join(flat) + "\n"

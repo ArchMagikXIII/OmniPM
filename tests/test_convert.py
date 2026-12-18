@@ -393,6 +393,7 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("postinst", kept)
             self.assertIsNotNone(text)
             self.assertIn("/usr/lib/postgresql/17/bin/initdb", text)
+            self.assertIn("--auth-host=scram-sha-256", text)
             self.assertIn("getent passwd postgres", text)
             self.assertIn("pg_upgrade", text)
             self.assertIn("PG_VERSION", text)
@@ -443,6 +444,33 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("Static=yes", text)
             self.assertIn('echo "Extra=yes" > /etc/foo/generated.conf', text)
             self.assertNotIn("$mode", text)
+
+    def test_generated_config_composite_debconf_vars(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "db_get foo/area\n"
+                'AREA="$RET"\n'
+                "db_get foo/zone\n"
+                'ZONE="$RET"\n'
+                'TIMEZONE="$AREA/$ZONE"\n'
+                'echo "$TIMEZONE" > /etc/timezone\n',
+                encoding="utf-8",
+            )
+            (root / "templates").write_text(
+                "Template: foo/area\nType: string\nDefault: Etc\nDescription: area?\n\n"
+                "Template: foo/zone\nType: string\nDefault: UTC\nDescription: zone?\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn(
+                'echo "${OMNI_DEBCONF_FOO_AREA:-Etc}/${OMNI_DEBCONF_FOO_ZONE:-UTC}" > /etc/timezone',
+                text,
+            )
+            self.assertNotIn("$AREA", text)
 
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")
