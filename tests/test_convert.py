@@ -234,6 +234,8 @@ class TestConvertDebToArch(unittest.TestCase):
                 'if [ "$1" = configure ] || [ "$1" = abort-upgrade ]; then\n'
                 "    deb-systemd-helper unmask 'foo.service' >/dev/null || true\n"
                 "    deb-systemd-helper enable 'foo.service' >/dev/null || true\n"
+                "    deb-systemd-helper --user enable 'foo-user.service' >/dev/null || true\n"
+                "    invoke-rc.d --skip-systemd-native foo start || exit 1\n"
                 "    if deb-systemd-helper --quiet was-enabled 'foo.service'; then\n"
                 "        _dh_action=try-restart\n"
                 "    else\n"
@@ -255,6 +257,8 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("systemctl daemon-reload", text)
             self.assertIn("systemctl enable foo.service", text)
             self.assertIn("systemctl try-restart foo.service", text)
+            self.assertIn("systemctl --global enable foo-user.service", text)
+            self.assertNotIn("try-restart foo-user.service", text)
             self.assertIn("systemctl stop foo.service", text)
 
     def test_ldconfig_postinst_passthrough(self):
@@ -316,6 +320,26 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("useradd -r -d /var/lib/snmp -s /bin/false", text)
             self.assertIn("usermod -L Debian-snmp", text)
             self.assertIn("systemctl try-restart snmpd.service", text)
+
+    def test_ucf_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "ucf --three-way --debconf-ok /usr/share/foo/foo.conf /etc/foo.conf\n"
+                "ucfr foo /etc/foo.conf\n",
+                encoding="utf-8",
+            )
+            (root / "postrm").write_text(
+                "#!/bin/sh\nset -e\nucf --purge /etc/foo.conf\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIn("postrm", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("test -e /etc/foo.conf || cp /usr/share/foo/foo.conf /etc/foo.conf", text)
+            self.assertIn("rm -f /etc/foo.conf", text)
 
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")

@@ -488,35 +488,59 @@ def _systemd_actions_script(body: str) -> Optional[str]:
     """Port systemd restart/enable actions from a Debian postinst body.
 
     Handles both direct ``systemctl`` calls and debhelper's
-    ``deb-systemd-helper``/``deb-systemd-invoke`` snippets. Only systemd
+    ``deb-systemd-helper``/``deb-systemd-invoke`` snippets, plus sysvinit
+    ``invoke-rc.d`` service starts. Units referenced with ``--user`` are
+    user units (ported to ``systemctl --global enable`` and never restarted
+    from the system postinst, matching Debian behaviour). Only systemd
     actions are ported (other commands in the body are dropped, which the
     generated script states in its header comment).
     """
-    if "systemd" not in body and "systemctl" not in body:
+    if "systemd" not in body and "systemctl" not in body and "invoke-rc.d" not in body:
         return None
     units: List[str] = []
     enable_units: List[str] = []
     restart_units: List[str] = []
+    user_units: List[str] = []
     for raw_line in body.replace("\\\n", " ").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        found = _SYSTEMD_UNIT_RE.findall(line)
+        found = [u.strip("'\"") for u in _SYSTEMD_UNIT_RE.findall(line)]
+        # invoke-rc.d lines name services without the .service suffix.
+        invoke_match = re.search(r"invoke-rc\.d\s+(?:--[A-Za-z0-9-]+\s+)*([A-Za-z0-9_.@-]+)", line)
+        invoke_unit: Optional[str] = None
+        if invoke_match:
+            svc = invoke_match.group(1).strip("'\"")
+            if not re.search(r"\.(service|socket|timer|path|target)$", svc):
+                svc = svc + ".service"
+            invoke_unit = svc
+            if svc not in found:
+                found.append(svc)
         if not found:
             continue
+        is_user_line = "--user" in line
         for unit in found:
-            base = unit.strip("'\"")
-            if base not in units:
-                units.append(base)
+            if unit not in units:
+                units.append(unit)
+            if is_user_line and unit not in user_units:
+                user_units.append(unit)
         if ("systemctl" in line or "deb-systemd-helper" in line) and (
             " enable" in line or "--now" in line or "preset" in line
         ):
             for unit in found:
                 if unit not in enable_units:
                     enable_units.append(unit)
-        if "try-restart" in line or " restart" in line or "deb-systemd-invoke" in line or "deb-systemd-restart" in line or " start" in line:
-            for unit in found:
-                if unit not in restart_units:
+        if (
+            "try-restart" in line
+            or " restart" in line
+            or "deb-systemd-invoke" in line
+            or "deb-systemd-restart" in line
+            or " start" in line
+            or invoke_unit is not None
+        ):
+            targets = [invoke_unit] if invoke_unit is not None else found
+            for unit in targets:
+                if unit and unit not in restart_units:
                     restart_units.append(unit)
     if not units:
         return None
@@ -525,8 +549,13 @@ def _systemd_actions_script(body: str) -> Optional[str]:
         "systemctl daemon-reload >/dev/null 2>&1 || true",
     ]
     for unit in enable_units:
-        lines.append(f"systemctl enable {unit} >/dev/null 2>&1 || true")
+        if unit in user_units:
+            lines.append(f"systemctl --global enable {unit} >/dev/null 2>&1 || true")
+        else:
+            lines.append(f"systemctl enable {unit} >/dev/null 2>&1 || true")
     for unit in units:
+        if unit in user_units:
+            continue  # user units are enabled globally above, never system-restarted
         if unit in restart_units or not enable_units:
             lines.append(f"systemctl try-restart {unit} >/dev/null 2>&1 || true")
     return "\n".join(lines) + "\n"
@@ -924,6 +953,101 @@ def _user_group_script(body: str, *, allow_systemd_lines: bool = False) -> Optio
     return "\n".join(out_lines) + "\n"
 
 
+def _ucf_port_script(body: str, *, remove: bool = False) -> Optional[str]:
+    """Port ucf config-file installs/purges from a Debian script (partial).
+
+    Extracts ``ucf`` invocations with literal (or simply-assigned variable)
+    paths: installs become install-if-absent copies (Arch has no ucf
+    registry), purges become ``rm -f``. ``ucfr`` registration lines are
+    dropped. Invocations with unresolved variables are skipped.
+    """
+    import shlex as _shlex
+
+    variables: Dict[str, str] = {}
+    out_lines: List[str] = []
+    for raw_line in body.replace("\\\n", " ").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", line)
+        if assign and not line.startswith(("if", "for", "while")):
+            val = assign.group(2).strip().strip('"').strip("'")
+            if "$(" not in val and not re.search(r"\$[A-Za-z_]", val):
+                variables[assign.group(1)] = val
+            continue
+        if not (line.startswith("ucf ") or line.startswith("ucf\t") or line.startswith("ucfr ")):
+            continue
+        try:
+            tokens = _shlex.split(line)
+        except ValueError:
+            continue
+
+        def _subst(tok: str) -> str:
+            return re.sub(
+                r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                lambda m: variables.get(m.group(1) or m.group(2), m.group(0)),
+                tok,
+            )
+
+        tokens = [_subst(tok) for tok in tokens]
+        if tokens[0] == "ucfr":
+            continue
+        positional: List[str] = []
+        purge = False
+        bad = False
+        i = 1
+        value_flags = {"--sum-file"}
+        plain_flags = {
+            "--three-way",
+            "--debconf-ok",
+            "--debconf-noninteractive",
+            "--force-confnew",
+            "--force-confold",
+            "--force-confdef",
+            "--force-confmiss",
+            "--verbose",
+            "-v",
+            "--yes",
+            "-y",
+            "--replace-old",
+            "--replace-new",
+        }
+        while i < len(tokens):
+            arg = tokens[i]
+            if arg == "--purge":
+                purge = True
+            elif arg in plain_flags:
+                pass
+            elif arg in value_flags:
+                i += 1
+                if i >= len(tokens):
+                    bad = True
+                    break
+            elif arg.startswith("-"):
+                bad = True
+                break
+            else:
+                positional.append(arg)
+            i += 1
+        if bad:
+            continue
+        if any(re.search(r"\$[A-Za-z_{]", tok) for tok in positional):
+            continue
+        if remove:
+            if purge and positional:
+                out_lines.append(f"rm -f {_shlex.quote(positional[-1])}")
+        elif not purge and len(positional) >= 2:
+            src, dst = positional[-2], positional[-1]
+            out_lines.append(f"test -e {_shlex.quote(dst)} || cp {_shlex.quote(src)} {_shlex.quote(dst)}")
+    if not out_lines:
+        return None
+    if remove:
+        header = "# Generated by OmniPM: ucf purges ported (other commands dropped)"
+    else:
+        header = "# Generated by OmniPM: ucf config installs ported as install-if-absent (other commands dropped)"
+    return "\n".join([header] + out_lines) + "\n"
+
+
 def _translate_maintainer_scripts(control_dir: str) -> Tuple[Optional[str], List[str], List[str], List[str]]:
     """Return (.INSTALL text or None, kept, skipped, trivial) script names."""
     kept: Dict[str, str] = {}
@@ -963,15 +1087,11 @@ def _translate_maintainer_scripts(control_dir: str) -> Tuple[Optional[str], List
                 continue
         if name == "postinst":
             ug_script = _user_group_script(body, allow_systemd_lines=True)
+            ucf_script = _ucf_port_script(body)
             systemd_script = _systemd_actions_script(body)
-            if ug_script is not None and systemd_script is not None:
-                kept[name] = ug_script + systemd_script
-                continue
-            if ug_script is not None and "systemd" not in body and "systemctl" not in body:
-                kept[name] = ug_script
-                continue
-            if systemd_script is not None:
-                kept[name] = systemd_script
+            combined = "".join(p for p in (ug_script, ucf_script, systemd_script) if p)
+            if combined:
+                kept[name] = combined
                 continue
         if name == "preinst":
             ug_script = _user_group_script(body)
@@ -980,7 +1100,13 @@ def _translate_maintainer_scripts(control_dir: str) -> Tuple[Optional[str], List
                 continue
         if name in ("prerm", "postrm"):
             stop_script = _systemd_stop_script(body)
-            if stop_script is not None:
+            if name == "postrm":
+                ucf_remove = _ucf_port_script(body, remove=True)
+                combined_remove = (stop_script or "") + (ucf_remove or "")
+                if combined_remove:
+                    kept[name] = combined_remove
+                    continue
+            elif stop_script is not None:
                 kept[name] = stop_script
                 continue
         if name == "postrm" and "remove_dangling_symlinks" in body:
