@@ -177,6 +177,27 @@ def _make_rpm(path: Path, payload_cpio: bytes) -> bytes:
 
 @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required for converter integration test")
 class TestConvertDebToArch(unittest.TestCase):
+    def test_ca_certificates_postinst_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n. /usr/share/debconf/confmodule\nupdate-ca-certificates\n",
+                encoding="utf-8",
+            )
+            (root / "postrm").write_text(
+                "#!/bin/sh\nset -e\nremove_dangling_symlinks() { find /etc/ssl/certs -type l -delete; }\nremove_dangling_symlinks\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIn("postrm", kept)
+            self.assertEqual(skipped, [])
+            self.assertIsNotNone(text)
+            self.assertIn("/etc/ssl/certs/ca-certificates.crt", text)
+            self.assertIn("openssl x509 -hash", text)
+            self.assertIn("find /etc/ssl/certs -type l", text)
+            self.assertNotIn("debconf", text)
+
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")
         alts = _parse_dep_alternatives("libc6 (>= 2.31) | glibc2")
@@ -584,6 +605,32 @@ class TestConvertArchToRpm(unittest.TestCase):
         self.assertEqual(args.target, "rpm")
         args2 = parser.parse_args(["install", "sl", "--arch"])
         self.assertTrue(args2.arch)
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc required for ELF soname requires test")
+    def test_arch_to_rpm_soname_requires_from_elf(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "hello.c"
+            src.write_text('#include <stdio.h>\nint main(void){puts("hi");return 0;}\n')
+            binary = root / "test-pkg-bin"
+            subprocess.run(["gcc", "-O2", "-o", str(binary), str(src)], check=True)
+            arch_pkg = root / "test-pkg-1.0-1-x86_64.pkg.tar.zst"
+            _build_arch_pkg_fixture(
+                arch_pkg,
+                {
+                    "pkgname": "test-pkg",
+                    "pkgver": "1.0-1",
+                    "pkgdesc": "Test Arch package",
+                    "arch": "x86_64",
+                    "depend": ["glibc"],
+                },
+                {"usr/bin/test-pkg": binary.read_bytes()},
+            )
+            out_dir = root / "out"
+            result = convert_arch_to_rpm_package(str(arch_pkg), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            tags, _off = parse_rpm_header(Path(result.target_package).read_bytes())
+            self.assertIn("libc.so.6()(64bit)", tags[1049])
 
     def test_arch_to_rpm_conversion(self):
         with tempfile.TemporaryDirectory() as td:
