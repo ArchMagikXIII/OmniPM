@@ -420,6 +420,188 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("_omni_had_db", text)
             self.assertIn("systemctl try-restart mariadb.service", text)
 
+    def test_mv_conffile_preinst_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "preinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'dpkg-maintscript-helper mv_conffile /etc/default/docker.io /etc/default/docker 1.2.0\\~ -- "$@"\n'
+                'dpkg-maintscript-helper mv_conffile /etc/init.d/docker.io /etc/init.d/docker 1.2.0\\~ -- "$@"\n'
+                'dpkg-maintscript-helper rm_conffile /etc/init/docker.conf 18.06.0\\~ -- "$@"\n'
+                'if [ "$1" = "install" ] && [ -e "/etc/init.d/docker" ]; then chmod +x "/etc/init.d/docker" >/dev/null || true; fi\n',
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("preinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("pre_install()", text)
+            self.assertIn(
+                "if [ -e /etc/default/docker.io ] && [ ! -e /etc/default/docker ]; then mv /etc/default/docker.io /etc/default/docker; fi",
+                text,
+            )
+            self.assertIn("rm_conffile lines dropped", text)
+            self.assertNotIn("rm -f /etc/init/docker.conf", text)
+
+    def test_daemon_reload_only_postrm_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postrm").write_text(
+                "#!/bin/sh\nset -e\n"
+                'if [ "$1" = "purge" ]; then\n    rm -rf /var/lib/postfix /etc/postfix\nfi\n'
+                'if [ -z "$DPKG_ROOT" ] && [ "$1" = "purge" ]; then\n    update-rc.d postfix remove >/dev/null\nfi\n'
+                'if [ "$1" = remove ] && [ -d /run/systemd/system ]; then\n    systemctl --system daemon-reload >/dev/null || true\nfi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postrm", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("post_remove()", text)
+            self.assertIn("systemctl daemon-reload", text)
+            # Purge actions must not be ported to Arch removal.
+            self.assertNotIn("rm -rf /var/lib/postfix", text)
+            self.assertNotIn("update-rc.d", text)
+
+    def test_sudo_prerm_remove_guard_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "prerm").write_text(
+                "#!/bin/sh\nset -e\n"
+                "check_password() {\n"
+                '    if [ ! "$SUDO_FORCE_REMOVE" = "yes" ]; then\n'
+                "        passwd=$(getent shadow root|cut -f2 -d:)\n"
+                '        if [ "x$passwd" = "x*" ]; then echo "Refusing to remove sudo."; exit 1; fi\n'
+                "    fi\n}\n"
+                "case $1 in\n    remove) check_password;;\n    *) ;;\nesac\n"
+                'if [ -z "$DPKG_ROOT" ] && [ "$1" = remove ] && [ -x "/etc/init.d/sudo" ]; then\n'
+                "    invoke-rc.d --skip-systemd-native sudo stop || exit 1\nfi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("prerm", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("pre_remove()", text)
+            self.assertIn("Refusing to remove sudo", text)
+            self.assertIn("SUDO_FORCE_REMOVE", text)
+            self.assertIn("systemctl stop sudo.service", text)
+            # Remove-only guard: emitted once (pre_remove), not in pre_upgrade.
+            self.assertEqual(text.count("Refusing to remove sudo"), 1)
+            self.assertNotIn("pre_upgrade()", text)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for sudo guard runtime test")
+    def test_sudo_remove_guard_runtime(self):
+        script = "pre_remove() {\n" + convert_module._SUDO_REMOVE_GUARD_SCRIPT + "}\npre_remove\n"
+        cases = [
+            ("root:*:18900:0:99999:7:::", {}, 1),
+            ("root:!:18900:0:99999:7:::", {}, 1),
+            ("root:*:18900:0:99999:7:::", {"SUDO_FORCE_REMOVE": "yes"}, 0),
+            ("root:$6$rounds=5000$salt$hash:18900:0:99999:7:::", {}, 0),
+        ]
+        for shadow_root, extra_env, expected_rc in cases:
+            with tempfile.TemporaryDirectory() as td:
+                bindir = Path(td) / "bin"
+                bindir.mkdir()
+                getent = bindir / "getent"
+                getent.write_text(
+                    '#!/bin/sh\nprintf "%s\\n" "$OMNI_FAKE_SHADOW_ROOT"\n', encoding="utf-8"
+                )
+                getent.chmod(0o755)
+                env = dict(os.environ)
+                env.pop("SUDO_FORCE_REMOVE", None)
+                env["PATH"] = f"{bindir}:{env['PATH']}"
+                env["OMNI_FAKE_SHADOW_ROOT"] = shadow_root
+                env.update(extra_env)
+                result = subprocess.run(
+                    ["bash", "-c", script], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, expected_rc, result.stderr + result.stdout)
+
+    def test_locales_postinst_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'LG="/etc/locale.gen"\n'
+                "db_get locales/locales_to_be_generated && SELECTED_LOCALES=$RET\n"
+                "if [ ! -e $LG ]; then touch $LG; fi\n"
+                "locale-gen\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("locale-gen", text)
+            self.assertIn("OMNI_DEBCONF_LOCALES_LOCALES_TO_BE_GENERATED", text)
+            self.assertIn("/etc/locale.gen", text)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for locales runtime test")
+    def test_locales_script_runtime(self):
+        script = convert_module._LOCALES_SCRIPT
+        cases = [
+            (
+                {"OMNI_DEBCONF_LOCALES_LOCALES_TO_BE_GENERATED": "de_DE.UTF-8 UTF-8, en_US.UTF-8 UTF-8"},
+                None,
+                ["de_DE.UTF-8 UTF-8", "en_US.UTF-8 UTF-8"],
+                None,
+            ),
+            (
+                {},
+                "en_US.UTF-8",
+                ["en_US.UTF-8 UTF-8"],
+                "LANG=en_US.UTF-8",
+            ),
+            ({}, "C", [], None),
+        ]
+        for extra_env, lang, expected_lines, expected_conf in cases:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "SUPPORTED").write_text(
+                    "en_US.UTF-8 UTF-8\nde_DE.UTF-8 UTF-8\n", encoding="utf-8"
+                )
+                (root / "locale.gen").write_text(
+                    "# header\n# en_US.UTF-8 UTF-8\n", encoding="utf-8"
+                )
+                bindir = root / "bin"
+                bindir.mkdir()
+                marker = root / "locale-gen.called"
+                stub = bindir / "locale-gen"
+                stub.write_text(
+                    '#!/bin/sh\ntouch "$OMNI_TEST_MARKER"\n', encoding="utf-8"
+                )
+                stub.chmod(0o755)
+                rewritten = (
+                    script.replace("/etc/locale.gen", f"{td}/locale.gen")
+                    .replace("/usr/share/i18n/SUPPORTED", f"{td}/SUPPORTED")
+                    .replace("/etc/locale.conf", f"{td}/locale.conf")
+                )
+                env = dict(os.environ)
+                env["PATH"] = f"{bindir}:{env['PATH']}"
+                env["OMNI_TEST_MARKER"] = str(marker)
+                for key in list(env):
+                    if key.startswith("OMNI_DEBCONF_LOCALES"):
+                        env.pop(key)
+                if lang is None:
+                    env.pop("LANG", None)
+                else:
+                    env["LANG"] = lang
+                env.update(extra_env)
+                result = subprocess.run(
+                    ["bash", "-c", rewritten], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(marker.exists())
+                gen_lines = (root / "locale.gen").read_text().splitlines()
+                for expected in expected_lines:
+                    self.assertIn(expected, gen_lines)
+                if expected_conf is None:
+                    self.assertFalse((root / "locale.conf").exists())
+                else:
+                    self.assertEqual(
+                        (root / "locale.conf").read_text().strip(), expected_conf
+                    )
+
     def test_generated_config_porting(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
