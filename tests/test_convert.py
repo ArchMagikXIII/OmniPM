@@ -1537,6 +1537,144 @@ class TestConvertDebToArch(unittest.TestCase):
             _text, kept, skipped, trivial = _translate_maintainer_scripts(str(root))
             self.assertNotIn("postinst", trivial)
 
+    def test_cryptsetup_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                ". /lib/cryptsetup/functions\n"
+                "crypttab_foreach_entry crypttab_parse_options || true\n"
+                "for file in cryptdisks_start cryptdisks_stop; do\n"
+                '    ln -s "/sbin/$file" "/usr/sbin/$file"\n'
+                "done\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (root / "postrm").write_text(
+                "#!/bin/sh\nset -e\n"
+                "for file in cryptdisks_start cryptdisks_stop; do\n"
+                '    if [ -L /usr/sbin/$file ]; then rm /usr/sbin/$file; fi\n'
+                "done\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (root / "prerm").write_text(
+                "#!/bin/sh\nset -e\n"
+                "cryptmap=\"$(dmsetup table --target crypt)\"\n"
+                'db_get cryptsetup/prerm_active_mappings\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIn("postrm", kept)
+            self.assertIn("prerm", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("crypttab_foreach_entry crypttab_parse_options", text)
+            self.assertIn("/etc/crypttab", text)
+            self.assertIn("post_remove()", text)
+            self.assertIn("pre_remove()", text)
+            # Remove-only guard: emitted once (pre_remove), not pre_upgrade.
+            self.assertEqual(text.count("Refusing to remove cryptsetup"), 1)
+            self.assertNotIn("pre_upgrade()", text)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for cryptsetup runtime test")
+    def test_cryptsetup_script_runtime(self):
+        script = convert_module._CRYPTSETUP_SCRIPT
+        for preexisting in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                sbin = root / "sbin"
+                sbin.mkdir(parents=True)
+                (sbin / "cryptdisks_start").write_text("# start\n", encoding="utf-8")
+                (sbin / "cryptdisks_stop").write_text("# stop\n", encoding="utf-8")
+                funcs = root / "lib" / "cryptsetup"
+                funcs.mkdir(parents=True)
+                (funcs / "functions").write_text(
+                    'crypttab_foreach_entry() { touch "$OMNI_TEST_MARKER"; }\n',
+                    encoding="utf-8",
+                )
+                (root / "etc").mkdir(parents=True)
+                crypttab = root / "etc" / "crypttab"
+                if preexisting:
+                    crypttab.write_text("existing\n", encoding="utf-8")
+                marker = root / "parse.called"
+                rewritten = (
+                    script.replace('"/sbin/', f'"{td}/sbin/')
+                    .replace("/usr/sbin", f"{td}/sbin")
+                    .replace("/etc/crypttab", f"{td}/etc/crypttab")
+                    .replace("/lib/cryptsetup", f"{td}/lib/cryptsetup")
+                )
+                env = dict(os.environ)
+                env["OMNI_TEST_MARKER"] = str(marker)
+                result = subprocess.run(
+                    ["bash", "-c", rewritten], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if preexisting:
+                    self.assertEqual(crypttab.read_text(), "existing\n")
+                else:
+                    self.assertTrue(crypttab.exists())
+                    self.assertEqual(crypttab.read_text(), "")
+                self.assertTrue(marker.exists())
+                start_link = sbin / "cryptdisks_start"
+                # Payload /sbin files were replaced by symlinks only when the
+                # destination was absent; here src==dst dir, so the guard
+                # leaves the regular files in place.
+                self.assertTrue(start_link.exists())
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for cryptsetup postrm runtime test")
+    def test_cryptsetup_postrm_runtime(self):
+        script = convert_module._CRYPTSETUP_POSTRM_SCRIPT
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sbin = root / "sbin"
+            sbin.mkdir(parents=True)
+            (sbin / "cryptdisks_start").symlink_to("/somewhere/start")
+            (sbin / "cryptdisks_stop").write_text("regular\n", encoding="utf-8")
+            rewritten = script.replace("/usr/sbin", f"{td}/sbin")
+            result = subprocess.run(
+                ["bash", "-c", rewritten], text=True, capture_output=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(os.path.lexists(sbin / "cryptdisks_start"))
+            self.assertTrue((sbin / "cryptdisks_stop").exists())
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for cryptsetup prerm runtime test")
+    def test_cryptsetup_prerm_guard_runtime(self):
+        script = "pre_remove() {\n" + convert_module._CRYPTSETUP_PRERM_SCRIPT + "}\npre_remove\n"
+        cases = [
+            ({}, 0),
+            ({"OMNI_DEBCONF_CRYPTSETUP_PRERM_ACTIVE_MAPPINGS": "true"}, 0),
+            ({"OMNI_DEBCONF_CRYPTSETUP_PRERM_ACTIVE_MAPPINGS": "false"}, 1),
+        ]
+        for extra_env, expected_rc in cases:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bindir = root / "bin"
+                bindir.mkdir()
+                (bindir / "grep").write_text(
+                    "#!/bin/sh\n"
+                    'for a in "$@"; do if [ "$a" = /proc/modules ]; then exit 0; fi; done\n'
+                    'exec /usr/bin/grep "$@"\n',
+                    encoding="utf-8",
+                )
+                (bindir / "grep").chmod(0o755)
+                (bindir / "dmsetup").write_text(
+                    "#!/bin/sh\n"
+                    "printf '%s\\n' 'crypthome: 0 2097152 cryptsetup 238:1 0 1 sha256'\n",
+                    encoding="utf-8",
+                )
+                (bindir / "dmsetup").chmod(0o755)
+                env = dict(os.environ)
+                env["PATH"] = f"{bindir}:{env['PATH']}"
+                env.pop("OMNI_DEBCONF_CRYPTSETUP_PRERM_ACTIVE_MAPPINGS", None)
+                env.update(extra_env)
+                result = subprocess.run(
+                    ["bash", "-c", script], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, expected_rc, result.stderr + result.stdout)
+
     def test_generated_config_porting(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

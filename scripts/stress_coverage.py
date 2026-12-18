@@ -36,6 +36,10 @@ DEFAULT_PACKAGES = [
     "network-manager", "wpasupplicant", "bluez", "fwupd", "flatpak",
     "docker.io", "nginx", "apache2", "postfix", "mariadb-server",
     "postgresql", "redis-server", "vim", "neovim", "tmux", "htop",
+    "libvirt-daemon-system", "qemu-system-x86", "winbind", "squid",
+    "haproxy", "keepalived", "pure-ftpd", "vsftpd", "tftpd-hpa",
+    "spamassassin", "gpsd", "monit", "cryptsetup", "btrfs-progs",
+    "xfsprogs", "multipath-tools",
 ]
 
 _TRIVIAL_LINES = {"set -e", "set -eu", "exit 0"}
