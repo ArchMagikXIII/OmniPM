@@ -1675,6 +1675,48 @@ class TestConvertDebToArch(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, expected_rc, result.stderr + result.stdout)
 
+    def test_rtkit_prerm_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "prerm").write_text(
+                "#!/bin/sh\nset -e\n"
+                'dpkg-maintscript-helper rm_conffile /etc/dbus-1/system.d/org.freedesktop.RealtimeKit1.conf 0.12-1\\~ rtkit -- "$@"\n'
+                'if [ "$1" = "remove" ] ; then\n'
+                "\trtkitctl --exit 2>/dev/null || true\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("prerm", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("pre_remove()", text)
+            self.assertIn("rtkitctl --exit", text)
+            self.assertEqual(text.count("rtkitctl --exit"), 1)
+            self.assertNotIn("pre_upgrade()", text)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for rtkit runtime test")
+    def test_rtkit_prerm_runtime(self):
+        script = "pre_remove() {\n" + convert_module._RTKIT_PRERM_SCRIPT + "}\npre_remove\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bindir = root / "bin"
+            bindir.mkdir()
+            marker = root / "rtkitctl.called"
+            stub = bindir / "rtkitctl"
+            stub.write_text(
+                '#!/bin/sh\ntouch "$OMNI_TEST_MARKER"\n', encoding="utf-8"
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{bindir}:{env['PATH']}"
+            env["OMNI_TEST_MARKER"] = str(marker)
+            result = subprocess.run(
+                ["bash", "-c", script], env=env, text=True, capture_output=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(marker.exists())
+
     def test_generated_config_porting(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

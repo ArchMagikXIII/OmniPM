@@ -12,6 +12,7 @@ This is a development/analysis tool, not part of the installed omni package.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -39,7 +40,9 @@ DEFAULT_PACKAGES = [
     "libvirt-daemon-system", "qemu-system-x86", "winbind", "squid",
     "haproxy", "keepalived", "pure-ftpd", "vsftpd", "tftpd-hpa",
     "spamassassin", "gpsd", "monit", "cryptsetup", "btrfs-progs",
-    "xfsprogs", "multipath-tools",
+    "xfsprogs", "multipath-tools", "pipewire", "wireplumber",
+    "accountsservice", "colord", "rtkit", "sane-utils", "bolt",
+    "power-profiles-daemon", "upower",
 ]
 
 _TRIVIAL_LINES = {"set -e", "set -eu", "exit 0"}
@@ -50,6 +53,16 @@ def _substantive_lines(body: str) -> int:
     for line in body.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or stripped in _TRIVIAL_LINES:
+            continue
+        # Mirror _translate_maintainer_scripts' trivial-line rules.
+        if "dpkg-maintscript-helper" in stripped and any(
+            marker in stripped
+            for marker in ("rm_conffile", "dir_to_symlink", "symlink_to_dir")
+        ):
+            continue
+        if stripped.startswith("if ") and "/etc/init.d/" in stripped:
+            continue
+        if re.match(r'^chmod\s+[+-]x\s+"?/etc/init\.d/', stripped):
             continue
         count += 1
     return count
