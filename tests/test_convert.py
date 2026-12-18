@@ -3190,6 +3190,29 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         self.assertEqual(skipped, [])
         self.assertIn("_260_1_changes() {", scripts["postinst"])
 
+    def test_xbps_skips_bash_only_install_body(self):
+        bodies = {"post_install": "if [[ -d /run/systemd/system ]]; then\n  echo active\nfi\n"}
+        install, remove, skipped = _arch_install_to_xbps_scripts(bodies, "1.0-1")
+        self.assertIsNone(install)
+        self.assertIsNone(remove)
+        self.assertEqual(skipped, ["post_install"])
+
+    def test_xbps_skips_bash_only_helper(self):
+        install_text = (
+            "#!/bin/bash\n"
+            "sd_booted() {\n"
+            "  [[ -d run/systemd/system ]]\n"
+            "}\n"
+            "post_install() {\n"
+            "  sd_booted\n"
+            "}\n"
+        )
+        bodies = convert_module._parse_arch_install_script(install_text)
+        install, remove, skipped = _arch_install_to_xbps_scripts(bodies, "1.0-1")
+        self.assertIsNone(install)
+        self.assertIsNone(remove)
+        self.assertEqual(skipped, ["post_install"])
+
     def test_rpm_install_keeps_eq1_test_valid(self):
         bodies = {
             "post_install": (

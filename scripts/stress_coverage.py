@@ -24,6 +24,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from omni.convert import (  # noqa: E402
+    _BASHISM_RE,
     _arch_install_to_deb_scripts,
     _arch_install_to_rpm_scriptlets,
     _arch_install_to_xbps_scripts,
@@ -148,6 +149,16 @@ def _syntax_check(script: str, shell: str = "bash"):
         os.unlink(path)
 
 
+def _bashism_error(script: str):
+    """Return a message if a /bin/sh script uses bash-only syntax."""
+    match = _BASHISM_RE.search(script)
+    if not match:
+        return None
+    line_no = script[: match.start()].count("\n") + 1
+    line = script.splitlines()[line_no - 1].strip()
+    return f"bash-only syntax at line {line_no}: {line}"
+
+
 def _reverse_record(name: str, cache_dir: str) -> dict:
     found = fetch_arch_package_by_name(name, cache_dir)
     if not found:
@@ -169,6 +180,8 @@ def _reverse_record(name: str, cache_dir: str) -> dict:
         shell = "sh" if script_text.startswith("#!/bin/sh") else "bash"
         checked, err = _syntax_check(script_text, shell)
         syntax_checked += int(checked)
+        if not err and shell == "sh":
+            err = _bashism_error(script_text)
         if err:
             syntax_failures[f"deb:{script_name}"] = err
     for scriptlet_name, script_text in rpm_scriptlets.items():
@@ -181,6 +194,8 @@ def _reverse_record(name: str, cache_dir: str) -> dict:
             continue
         checked, err = _syntax_check(script_text, "sh")
         syntax_checked += int(checked)
+        if not err:
+            err = _bashism_error(script_text)
         if err:
             syntax_failures[f"xbps:{script_name}"] = err
     lines_by_func = {

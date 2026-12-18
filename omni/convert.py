@@ -6319,12 +6319,22 @@ def _arch_install_to_xbps_scripts(
     ``$4 = yes`` guards, matching Arch's fresh-vs-upgrade distinction.
     """
 
+    def _bash_only(func_name: str) -> bool:
+        body = bodies.get(func_name)
+        if body is None or not body.strip() or _script_body_is_trivial(body):
+            return False
+        transformed = _xbps_transform_body(body, func_name, new_version)
+        if transformed is None:
+            return False
+        helpers = _select_arch_helpers(bodies, transformed)
+        return bool(_BASHISM_RE.search(transformed) or (helpers and _BASHISM_RE.search(helpers)))
+
     def _guarded(func_name: str, guard: Optional[str]) -> Optional[str]:
         body = bodies.get(func_name)
         if body is None or not body.strip() or _script_body_is_trivial(body):
             return None
         transformed = _xbps_transform_body(body, func_name, new_version)
-        if transformed is None:
+        if transformed is None or _bash_only(func_name):
             return None
         if guard is None:
             return transformed
@@ -6368,7 +6378,7 @@ def _arch_install_to_xbps_scripts(
         body = bodies.get(func_name)
         if body is None or not body.strip() or _script_body_is_trivial(body):
             continue
-        if _xbps_transform_body(body, func_name, new_version) is None:
+        if _xbps_transform_body(body, func_name, new_version) is None or _bash_only(func_name):
             skipped.append(func_name)
     return install_text, remove_text, sorted(skipped)
 
