@@ -1947,6 +1947,25 @@ class TestConvertDebToArch(unittest.TestCase):
         )
         self.assertIn("systemd-tmpfiles --create a.conf b.conf", out)
 
+    def test_active_init_removal_guard_is_ported_to_pre_remove(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "prerm").write_text(
+                "#!/bin/sh\nset -e\n"
+                'if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then\n'
+                '    echo "systemd is the active init system, please switch to another before removing systemd."\n'
+                "    exit 1\n"
+                "fi\n"
+                "dpkg-maintscript-helper rm_conffile /etc/systemd/resolved.conf 251.3-2~ -- \"$@\"\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(td)
+            self.assertEqual(kept, ["prerm"])
+            self.assertEqual(skipped, [])
+            self.assertIn("pre_remove()", text)
+            self.assertNotIn("pre_upgrade()", text)
+            self.assertIn("[ -d /run/systemd/system ]", text)
+            self.assertIn("return 1", text)
+
     def test_is_deb_input(self):
         self.assertTrue(_is_deb_input("https://example.com/x.deb?dl=1"))
         self.assertTrue(_is_deb_input("/tmp/x.deb"))
