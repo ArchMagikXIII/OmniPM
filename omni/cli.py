@@ -1246,6 +1246,37 @@ def _pipx_manages_omnipkg() -> bool:
         return False
 
 
+def _pipx_editable_repo() -> Optional[str]:
+    """Repo path pipx's omnipkg venv is editable-installed from, or None."""
+    pipx_home = os.environ.get("PIPX_HOME") or os.path.expanduser("~/.local/share/pipx")
+    venv = os.path.join(pipx_home, "venvs", "omnipkg")
+    for lib in ("lib", "lib64"):
+        lib_dir = os.path.join(venv, lib)
+        if not os.path.isdir(lib_dir):
+            continue
+        for py_entry in sorted(os.listdir(lib_dir)):
+            site_pkg = os.path.join(lib_dir, py_entry, "site-packages")
+            if not os.path.isdir(site_pkg):
+                continue
+            for entry in sorted(os.listdir(site_pkg)):
+                if not (entry.startswith("omnipkg-") and entry.endswith(".dist-info")):
+                    continue
+                direct_url_path = os.path.join(site_pkg, entry, "direct_url.json")
+                if not os.path.exists(direct_url_path):
+                    continue
+                try:
+                    with open(direct_url_path, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                except Exception:
+                    continue
+                if not (data.get("dir_info") or {}).get("editable"):
+                    continue
+                url = str(data.get("url") or "")
+                if url.startswith("file://"):
+                    return urllib.parse.unquote(url[len("file://") :])
+    return None
+
+
 def _pip_distribution_exists() -> bool:
     try:
         from importlib import metadata
@@ -1543,10 +1574,20 @@ def cmd_self_update(args: argparse.Namespace) -> int:
         if p.returncode != 0:
             return p.returncode
         if _pipx_manages_omnipkg():
-            print("[omni] Refreshing pipx editable install...")
-            p = subprocess.run(["pipx", "install", "-e", repo, "--force"], text=True)
-            if p.returncode != 0:
-                return p.returncode
+            editable_repo = _pipx_editable_repo()
+            if editable_repo and os.path.realpath(editable_repo) == os.path.realpath(repo):
+                # Editable installs track the checkout live; no reinstall
+                # needed (and pipx --force can fail on older venv metadata).
+                print("[omni] pipx editable install already tracks this checkout.")
+            else:
+                print("[omni] Installing editable checkout into pipx...")
+                p = subprocess.run(["pipx", "install", "-e", repo, "--force"], text=True)
+                if p.returncode != 0:
+                    print("[omni] pipx refresh failed; recreating pipx venv...")
+                    subprocess.run(["pipx", "uninstall", "omnipkg"], text=True)
+                    p = subprocess.run(["pipx", "install", "-e", repo], text=True)
+                if p.returncode != 0:
+                    return p.returncode
         print("Omni updated.")
         return 0
 

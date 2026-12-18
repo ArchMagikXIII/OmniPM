@@ -1,6 +1,8 @@
 import ast
 import contextlib
 import io
+import os
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -11,6 +13,7 @@ from omni import backend
 from omni.cli import (
     _is_newer_version,
     _latest_github_release,
+    _pipx_editable_repo,
     _normalize_argv,
     _npm_update_cmd,
     _ollama_models,
@@ -304,6 +307,79 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         self.assertIn(
             "git clone https://github.com/ArchMagikXIII/OmniPM.git", buf.getvalue()
         )
+
+    def test_pipx_editable_repo_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            dist_info = (
+                Path(td)
+                / "venvs"
+                / "omnipkg"
+                / "lib"
+                / "python3.13"
+                / "site-packages"
+                / "omnipkg-0.34.0.dist-info"
+            )
+            dist_info.mkdir(parents=True)
+            (dist_info / "direct_url.json").write_text(
+                '{"dir_info": {"editable": true}, "url": "file:///some/repo"}',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"PIPX_HOME": td}):
+                self.assertEqual(_pipx_editable_repo(), "/some/repo")
+            # Non-editable direct_url -> None.
+            (dist_info / "direct_url.json").write_text(
+                '{"dir_info": {}, "url": "file:///some/repo"}', encoding="utf-8"
+            )
+            with mock.patch.dict(os.environ, {"PIPX_HOME": td}):
+                self.assertIsNone(_pipx_editable_repo())
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"PIPX_HOME": td}):
+                self.assertIsNone(_pipx_editable_repo())
+
+    def test_self_update_skips_pipx_refresh_when_editable(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0)
+
+        buf = io.StringIO()
+        with mock.patch("omni.cli._source_checkout", return_value="/fake/repo"), mock.patch(
+            "omni.cli._pipx_manages_omnipkg", return_value=True
+        ), mock.patch(
+            "omni.cli._pipx_editable_repo", return_value="/fake/repo"
+        ), mock.patch(
+            "omni.cli.subprocess.run", side_effect=fake_run
+        ), contextlib.redirect_stdout(
+            buf
+        ):
+            rc = cmd_self_update(types.SimpleNamespace())
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [["git", "-C", "/fake/repo", "pull", "--ff-only"]])
+        self.assertIn("already tracks this checkout", buf.getvalue())
+
+    def test_self_update_pipx_refresh_fallback(self):
+        calls = []
+        returncodes = iter([0, 1, 0, 0])
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=next(returncodes))
+
+        buf = io.StringIO()
+        with mock.patch("omni.cli._source_checkout", return_value="/fake/repo"), mock.patch(
+            "omni.cli._pipx_manages_omnipkg", return_value=True
+        ), mock.patch(
+            "omni.cli._pipx_editable_repo", return_value=None
+        ), mock.patch(
+            "omni.cli.subprocess.run", side_effect=fake_run
+        ), contextlib.redirect_stdout(
+            buf
+        ):
+            rc = cmd_self_update(types.SimpleNamespace())
+        self.assertEqual(rc, 0)
+        self.assertIn(["pipx", "uninstall", "omnipkg"], calls)
+        self.assertIn(["pipx", "install", "-e", "/fake/repo"], calls)
 
     def test_setup_void_packages_verified_names(self):
         info = types.SimpleNamespace(
