@@ -1343,7 +1343,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     common = ["git", "cmake", "meson", "ninja", "make", "gcc", "cargo", "go", "python3-pip"]
     # map package names per family
     pkgs = {
-        "debian": ["git","cmake","meson","ninja-build","make","gcc","g++","cargo","golang-go","python3-pip","patch","pkg-config","nodejs","npm","libasound2-dev","libmpg123-dev","libflac-dev","libogg-dev","libvorbis-dev"],
+        "debian": ["git","cmake","meson","ninja-build","make","gcc","g++","cargo","golang-go","python3-pip","patch","pkg-config","nodejs","npm","libasound2-dev","libmpg123-dev","libflac-dev","libogg-dev","libvorbis-dev","libglib2.0-dev","libgtk-4-dev","libadwaita-1-dev","libudev-dev","libdrm-dev","libgbm-dev","libdbus-1-dev","gettext","desktop-file-utils","appstream"],
         "arch":   ["git","cmake","meson","ninja","make","gcc","rust","go","python-pip","patch","pkgconf","nodejs","npm"],
         "fedora": ["git","cmake","meson","ninja-build","make","gcc","gcc-c++","cargo","golang","python3-pip","patch","pkgconf-pkg-config","nodejs","npm"],
         "void":   ["git","cmake","meson","ninja","make","gcc","cargo","go","python3-pip","patch","pkg-config","nodejs"],
