@@ -2959,6 +2959,49 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         self.assertIn('if [ "$4" = yes ]', install)
         self.assertIn('echo "2"', install)
 
+    def test_deb_vercmp_gets_dpkg_helper_and_bash_shebang(self):
+        bodies = {
+            "post_upgrade": (
+                'if [[ $(vercmp "$2" 1.2-1) -lt 0 ]]; then\n'
+                '  echo upgrade\n'
+                'fi\n'
+            )
+        }
+        scripts, skipped = _arch_install_to_deb_scripts(bodies, "2.0-1")
+        self.assertEqual(skipped, [])
+        postinst = scripts["postinst"]
+        self.assertTrue(postinst.startswith("#!/bin/bash\nset -e\nvercmp() {\n"))
+        self.assertIn("dpkg --compare-versions", postinst)
+        self.assertIn('$(vercmp "$2" 1.2-1)', postinst)
+
+    def test_deb_plain_body_keeps_sh_and_no_helper(self):
+        bodies = {"post_install": "echo hello\n"}
+        scripts, _skipped = _arch_install_to_deb_scripts(bodies, "1.0-1")
+        postinst = scripts["postinst"]
+        self.assertTrue(postinst.startswith("#!/bin/sh\nset -e\ncase"))
+        self.assertNotIn("vercmp()", postinst)
+
+    def test_deb_heredoc_lines_not_indented(self):
+        bodies = {
+            "post_install": (
+                "if true; then\n"
+                "  cat <<EOM\n"
+                "line one\n"
+                "EOM\n"
+                "fi\n"
+            )
+        }
+        scripts, _skipped = _arch_install_to_deb_scripts(bodies, "1.0-1")
+        postinst = scripts["postinst"]
+        self.assertIn("    cat <<EOM\nline one\nEOM\n", postinst)
+        self.assertIn("    fi\n", postinst)
+
+    def test_xbps_heredoc_lines_not_indented(self):
+        bodies = {"post_install": "cat <<-'EOM'\n\tbody line\n\tEOM\n"}
+        install, _remove, skipped = _arch_install_to_xbps_scripts(bodies, "1.0-1")
+        self.assertEqual(skipped, [])
+        self.assertIn("cat <<-'EOM'\n\tbody line\n\tEOM\n", install)
+
 
 if __name__ == "__main__":
     unittest.main()

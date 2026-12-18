@@ -4520,6 +4520,59 @@ def _deb_transform_body(
     return text
 
 
+_HEREDOC_START_RE = re.compile(
+    r"<<(?!<)(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))"
+)
+
+
+def _emit_indented_lines(body: str, indent: str) -> List[str]:
+    """Indent shell lines for a block, leaving heredoc bodies untouched.
+
+    Heredoc content and its terminator line must keep their original
+    columns; indenting the terminator stops it matching and breaks the
+    script syntax.
+    """
+    out: List[str] = []
+    pending: List[Tuple[bool, str]] = []
+    current: Optional[Tuple[bool, str]] = None
+    for line in body.splitlines():
+        if current is not None:
+            out.append(line)
+            strip_tabs, delim = current
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate == delim:
+                current = pending.pop(0) if pending else None
+            continue
+        out.append(f"{indent}{line}" if line.strip() else "")
+        for m in _HEREDOC_START_RE.finditer(line):
+            delim = next(g for g in m.groups()[1:] if g is not None)
+            pending.append((m.group(1) == "-", delim))
+        if pending:
+            current = pending.pop(0)
+    return out
+
+
+# bash-only shell constructs that dash (Debian /bin/sh) rejects.
+_BASHISM_RE = re.compile(
+    r"\[\[|(?<!\$)\(\(|\b(?:function|select|source)\s|\b[A-Za-z_][A-Za-z0-9_]*\s*=\s*\(|\$\{?[A-Za-z_][A-Za-z0-9_]*\[|"
+    r"\$\{[A-Za-z_][A-Za-z0-9_]*/|\$\{[A-Za-z_][A-Za-z0-9_]*:[^=?+\-]|\$\{[A-Za-z_][A-Za-z0-9_]*\^|"
+    r"\[[^\]\n]*==[^\]\n]*\]"
+)
+
+# Debian scripts call Arch's vercmp command; replace it with a dpkg-based helper.
+_DEB_VERCMP_HELPER = (
+    "vercmp() {\n"
+    '  if dpkg --compare-versions "$1" lt "$2" 2>/dev/null; then\n'
+    "    echo -1\n"
+    '  elif dpkg --compare-versions "$1" gt "$2" 2>/dev/null; then\n'
+    "    echo 1\n"
+    "  else\n"
+    "    echo 0\n"
+    "  fi\n"
+    "}\n"
+)
+
+
 def _arch_install_to_deb_scripts(bodies: Dict[str, str], new_version: str) -> Tuple[Dict[str, str], List[str]]:
     """Map Arch .INSTALL functions to Debian maintainer scripts.
 
@@ -4555,11 +4608,14 @@ def _arch_install_to_deb_scripts(bodies: Dict[str, str], new_version: str) -> Tu
             parts.append((case_value, transformed))
         if not parts:
             continue
-        lines = ["#!/bin/sh", "set -e", 'case "$1" in']
+        combined = "\n".join(body for _case, body in parts)
+        lines = ["#!/bin/bash" if _BASHISM_RE.search(combined) else "#!/bin/sh", "set -e"]
+        if re.search(r"\bvercmp\b", combined):
+            lines.append(_DEB_VERCMP_HELPER.rstrip("\n"))
+        lines.append('case "$1" in')
         for case_value, body in parts:
             lines.append(f"  {case_value})")
-            for body_line in body.splitlines():
-                lines.append(f"    {body_line}" if body_line.strip() else "")
+            lines.extend(_emit_indented_lines(body, "    "))
             lines.append("    ;;")
         lines.append("esac")
         lines.append("exit 0")
@@ -6094,9 +6150,7 @@ def _arch_install_to_xbps_scripts(
             return None
         if guard is None:
             return transformed
-        indented = "\n".join(
-            f"    {line}" if line.strip() else "" for line in transformed.splitlines()
-        )
+        indented = "\n".join(_emit_indented_lines(transformed, "    "))
         return f'if [ "$4" {guard} ]; then\n{indented}\nfi'
 
     def _script(pre_parts: List[str], post_parts: List[str]) -> Optional[str]:
@@ -6108,14 +6162,12 @@ def _arch_install_to_xbps_scripts(
         if pre_parts:
             lines.append("pre)")
             for part in pre_parts:
-                for body_line in part.splitlines():
-                    lines.append(f"    {body_line}" if body_line.strip() else "")
+                lines.extend(_emit_indented_lines(part, "    "))
             lines.append("    ;;")
         if post_parts:
             lines.append("post)")
             for part in post_parts:
-                for body_line in part.splitlines():
-                    lines.append(f"    {body_line}" if body_line.strip() else "")
+                lines.extend(_emit_indented_lines(part, "    "))
             lines.append("    ;;")
         lines.append("esac")
         lines.append("exit 0")
