@@ -3149,6 +3149,47 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         self.assertTrue(scripts["postinst"].startswith("#!/bin/bash\n"))
         self.assertTrue(scripts["postinst"].startswith("#!/bin/bash\nset -e\nsd_booted() {"))
 
+    def test_unused_install_helpers_are_not_copied(self):
+        install = (
+            "#!/bin/bash\n"
+            "sd_booted() {\n"
+            "  [[ -d run/systemd/system ]]\n"
+            "}\n"
+            "post_common() {\n"
+            "  echo common\n"
+            "}\n"
+            "post_install() {\n"
+            "  post_common\n"
+            "}\n"
+        )
+        bodies = convert_module._parse_arch_install_script(install)
+        inst, _rem, skipped = _arch_install_to_xbps_scripts(bodies, "1.0-1")
+        self.assertEqual(skipped, [])
+        self.assertIn("post_common() {", inst)
+        self.assertNotIn("sd_booted() {", inst)
+        self.assertNotIn("[[", inst)
+        rpm, rpm_skipped = _arch_install_to_rpm_scriptlets(bodies, "1.0-1")
+        self.assertEqual(rpm_skipped, [])
+        postin = rpm[convert_module._RPM_POSTIN]
+        self.assertIn("post_common() {", postin)
+        self.assertNotIn("sd_booted() {", postin)
+
+    def test_install_helpers_with_dynamic_call_are_all_kept(self):
+        install = (
+            "#!/bin/bash\n"
+            "_260_1_changes() {\n"
+            "  echo changes\n"
+            "}\n"
+            "post_upgrade() {\n"
+            "  ver='260-1'\n"
+            '  "_${ver//[.-]/_}_changes"\n'
+            "}\n"
+        )
+        bodies = convert_module._parse_arch_install_script(install)
+        scripts, skipped = _arch_install_to_deb_scripts(bodies, "1.0-1")
+        self.assertEqual(skipped, [])
+        self.assertIn("_260_1_changes() {", scripts["postinst"])
+
     def test_rpm_install_keeps_eq1_test_valid(self):
         bodies = {
             "post_install": (

@@ -4516,6 +4516,49 @@ def _parse_arch_install_script(text: str) -> Dict[str, str]:
     return bodies
 
 
+_HELPER_FUNC_RE = re.compile(
+    r"(?ms)^([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{.*?^\}"
+)
+
+# A command whose name comes from a variable, e.g. "_${ver//./_}_changes".
+_DYNAMIC_CALL_RE = re.compile(r'(?m)^\s*(?:"|\$|eval\b|exec\b)')
+
+
+def _select_arch_helpers(bodies: Dict[str, str], used_text: str) -> str:
+    """Return only the Arch .INSTALL helper functions ``used_text`` calls.
+
+    Unused helpers are dropped so generated scripts do not carry unrelated
+    code (for example bash-only helpers in an xbps /bin/sh script). If the
+    kept text or a kept helper calls a function through a variable, keep all
+    helpers because the target cannot be determined statically.
+    """
+    helper_text = bodies.get(_ARCH_INSTALL_HELPERS_KEY, "").strip("\n")
+    if not helper_text:
+        return ""
+    defs = [(m.group(1), m.group(0)) for m in _HELPER_FUNC_RE.finditer(helper_text)]
+    if not defs:
+        return helper_text
+    by_name = dict(defs)
+    chosen: List[str] = []
+    seen: set[str] = set()
+    pending = [used_text]
+    while pending:
+        text = pending.pop(0)
+        if _DYNAMIC_CALL_RE.search(text):
+            return helper_text
+        for name, body in defs:
+            if name in seen or name not in by_name:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text):
+                seen.add(name)
+                chosen.append(body)
+                pending.append(body)
+    if not chosen:
+        return ""
+    order = [name for name, _body in defs if name in seen]
+    return "\n\n".join(by_name[name] for name in order)
+
+
 def _usable_install_bodies(bodies: Dict[str, str]) -> Tuple[Dict[str, str], List[str]]:
     """Drop bodies referencing $1/$2 (Arch vs Debian/RPM argument semantics differ)."""
     usable: Dict[str, str] = {}
@@ -4705,7 +4748,6 @@ def _arch_install_to_deb_scripts(bodies: Dict[str, str], new_version: str) -> Tu
     scripts: Dict[str, str] = {}
     kept_funcs: set[str] = set()
     candidate_funcs: set[str] = set()
-    helpers = bodies.get(_ARCH_INSTALL_HELPERS_KEY, "").strip("\n")
     for script_name, cases in contexts.items():
         parts: List[Tuple[str, str]] = []
         for case_value, func_name, is_upgrade, keep2 in cases:
@@ -4727,6 +4769,7 @@ def _arch_install_to_deb_scripts(bodies: Dict[str, str], new_version: str) -> Tu
         if not parts:
             continue
         combined = "\n".join(body for _case, body in parts)
+        helpers = _select_arch_helpers(bodies, combined)
         all_code = f"{helpers}\n{combined}" if helpers else combined
         lines = ["#!/bin/bash" if _BASHISM_RE.search(all_code) else "#!/bin/sh", "set -e"]
         if helpers:
@@ -4798,12 +4841,12 @@ def _arch_install_to_rpm_scriptlets(
                 skipped.append(func_name)
             continue
         combined[tag].append(transformed)
-    helpers = bodies.get(_ARCH_INSTALL_HELPERS_KEY, "").strip("\n")
     scriptlets = {}
     for tag, parts in combined.items():
         if not parts:
             continue
         text = "\n".join(parts)
+        helpers = _select_arch_helpers(bodies, text)
         scriptlets[tag] = (f"{helpers}\n{text}\n" if helpers else f"{text}\n")
     return scriptlets, sorted(skipped)
 
@@ -6288,13 +6331,12 @@ def _arch_install_to_xbps_scripts(
         indented = "\n".join(_emit_indented_lines(transformed, "    "))
         return f'if [ "$4" {guard} ]; then\n{indented}\nfi'
 
-    helpers = bodies.get(_ARCH_INSTALL_HELPERS_KEY, "").strip("\n")
-
     def _script(pre_parts: List[str], post_parts: List[str]) -> Optional[str]:
         pre_parts = [p for p in pre_parts if p]
         post_parts = [p for p in post_parts if p]
         if not pre_parts and not post_parts:
             return None
+        helpers = _select_arch_helpers(bodies, "\n".join(pre_parts + post_parts))
         lines = ["#!/bin/sh"]
         if helpers:
             lines.append(helpers)
