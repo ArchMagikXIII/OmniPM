@@ -1500,6 +1500,43 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("pre_install()", text)
             self.assertIn("systemctl stop foo.service", text)
 
+    def test_dir_to_symlink_and_initd_guard_trivial(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'dpkg-maintscript-helper dir_to_symlink /usr/share/doc/foo libvirt-common 10.6.0-2\\~ -- "$@"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (root / "preinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'dpkg-maintscript-helper rm_conffile /etc/foo.conf 1.0 -- "$@"\n'
+                'if [ "$1" = "install" ] && [ -n "$2" ] && [ -e "/etc/init.d/winbind" ] ; then\n'
+                '\tchmod +x "/etc/init.d/winbind" >/dev/null || true\n'
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", trivial)
+            self.assertIn("preinst", trivial)
+            self.assertNotIn("postinst", skipped)
+            self.assertNotIn("preinst", skipped)
+        # An init.d guard around substantive content stays non-trivial.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'if [ -e "/etc/init.d/foo" ] ; then\n'
+                "    echo hello\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            _text, kept, skipped, trivial = _translate_maintainer_scripts(str(root))
+            self.assertNotIn("postinst", trivial)
+
     def test_generated_config_porting(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

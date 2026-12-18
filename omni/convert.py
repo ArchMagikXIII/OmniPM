@@ -402,6 +402,21 @@ def _script_body_is_trivial(body: str) -> bool:
         # because _mv_conffile_script ports them.
         if "dpkg-maintscript-helper" in line and "rm_conffile" in line:
             continue
+        # dir_to_symlink/symlink_to_dir doc-dir conversions are handled by
+        # the payload/pacman on Arch; no scriptlet action needed.
+        if "dpkg-maintscript-helper" in line and (
+            "dir_to_symlink" in line or "symlink_to_dir" in line
+        ):
+            continue
+        # debhelper sysvinit boilerplate: chmod +x/-x on /etc/init.d/<svc>
+        # guarded by an existence test. Meaningless on Arch (init.d files
+        # are inert and payload modes are preserved).
+        if line.startswith("if ") and "/etc/init.d/" in line:
+            continue
+        if re.match(r'^chmod\s+[+-]x\s+"?/etc/init\.d/', line):
+            continue
+        if line == "fi":
+            continue
         return False
     return True
 
