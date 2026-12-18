@@ -7,6 +7,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, List, Optional
 
 from . import __version__
@@ -43,6 +46,26 @@ def _infer_project_from_url(url: str) -> str:
     if name.endswith(".git"):
         name = name[:-4]
     return name or "project"
+
+
+def _fetch_aur_git_url(name: str) -> Optional[str]:
+    """Query the AUR RPC API for a package's Git clone URL."""
+    encoded = urllib.parse.quote(name.strip())
+    url = f"https://aur.archlinux.org/rpc/?v=5&type=info&arg={encoded}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+    except Exception:
+        return None
+    results = data.get("results") or []
+    if not results:
+        return None
+    for entry in results:
+        if str(entry.get("PackageBase") or "").strip().lower() == name.strip().lower():
+            return entry.get("URL") or entry.get("URLPath") or None
+    entry = results[0]
+    return entry.get("URL") or entry.get("URLPath") or None
 
 
 def _emit_json(data: Any) -> None:
@@ -666,6 +689,31 @@ def cmd_install(args: argparse.Namespace) -> int:
             dry_run=bool(getattr(args, "dry_run", False)),
             json_out=bool(getattr(args, "json", False)),
         )
+
+    if getattr(args, "aur", False):
+        from .bridge import build_from_source
+
+        git_url = _fetch_aur_git_url(args.package)
+        if not git_url:
+            if getattr(args, "json", False):
+                _emit_json(
+                    {
+                        "mode": "aur",
+                        "source_kind": "aur",
+                        "source": args.package,
+                        "ok": False,
+                        "error": f"AUR package not found: {args.package}",
+                        "installed": False,
+                    }
+                )
+            else:
+                print(f"AUR package not found: {args.package}")
+            return 1
+        if not getattr(args, "json", False):
+            print(f"[omni] Found AUR package: {args.package} -> {git_url}")
+        source_url = git_url
+        direct_source_mode = True
+        args.package = _infer_project_from_url(source_url)
 
     # Direct source URL mode: skip package-manager resolution and go straight to build/install.
     if direct_source_mode:
@@ -2072,6 +2120,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--rpm", action="store_true", help="Fetch this package from Fedora by name, convert it to Arch, and install it")
     i.add_argument("--xbps", action="store_true", help="Fetch this package from Void by name, convert it to Arch, and install it")
     i.add_argument("--arch", action="store_true", help="Fetch this Arch package by name, convert it to the host format (.deb/.rpm), and install it")
+    i.add_argument("--aur", action="store_true", help="Fetch this package from the AUR by name and build/install it from source")
     i.add_argument("--out", help="Output directory for converted .deb packages")
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
     i.add_argument("--system", action="store_true", help="Use system-wide install for source-build fallback (may use sudo)")

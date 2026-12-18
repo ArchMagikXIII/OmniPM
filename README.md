@@ -187,6 +187,7 @@ omni convert package.deb --target rpm   # cross: Deb -> RPM via Arch pivot (vali
 omni convert package.rpm --target deb   # cross: RPM -> Deb via Arch pivot (validated with real dpkg)
 omni convert sl --arch              # fetch an Arch package by name, convert it to .deb
 omni install sl --arch              # fetch by name, convert to host format (.deb/.rpm), install
+omni install cliamp --aur            # fetch from AUR by name, build from source, and install
 omni install package.deb       # same conversion flow, via install
 omni install package.rpm       # RPM conversion flow, via install
 omni install https://example.com/package.deb  # download, convert, and install
