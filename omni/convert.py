@@ -4418,21 +4418,105 @@ def _usable_install_bodies(bodies: Dict[str, str]) -> Tuple[Dict[str, str], List
 _TEST_EQ1_RE = re.compile(
     r'\[\s*"?\$1"?\s*(?:-eq\s*1|=+\s*"?1"?)\s*\]|\btest\s+"?\$1"?\s+-eq\s+1\b'
 )
+_TEST_EQ2_RE = re.compile(
+    r'\[\s*"?\$1"?\s*(?:-eq\s*2|=+\s*"?2"?)\s*\]|\btest\s+"?\$1"?\s+-eq\s+2\b'
+)
 _DOLLAR1_RE = re.compile(r"\$\{1\}|\$1(?![0-9])")
 _DOLLAR2_RE = re.compile(r"\$\{2\}|\$2(?![0-9])")
+# $1/$2 in any form, including parameter expansions like ${1%%[!0-9]*}.
+_DOLLAR1_EXP_RE = re.compile(r"\$\{1[^}]*\}|\$1(?![0-9])")
+_DOLLAR2_EXP_RE = re.compile(r"\$\{2[^}]*\}|\$2(?![0-9])")
+_DOLLAR1_STRIP_RE = re.compile(r"\$\{1(##?|%%?)([^}]*)\}")
 
 
-def _deb_transform_body(body: str, *, upgrade: bool, keep_dollar2: bool, new_version: str) -> Optional[str]:
+def _shell_strip(op: str, pattern: str, value: str) -> Optional[str]:
+    """Evaluate the shell pattern-strip operators for a fixed value.
+
+    ``op`` is one of #, ##, %, %%. Patterns support the usual glob syntax
+    (fnmatch, including [!0-9] character classes). Returns None when the
+    pattern cannot be evaluated.
+    """
+    import fnmatch
+
+    if op in ("#", "##"):
+        lengths = range(len(value) + 1)
+        if op == "##":
+            lengths = reversed(lengths)
+        for i in lengths:
+            if fnmatch.fnmatchcase(value[:i], pattern):
+                return value[i:]
+        return value  # no match: shell leaves the value unchanged
+    if op in ("%", "%%"):
+        lengths = range(len(value) + 1)
+        if op == "%%":
+            lengths = reversed(lengths)
+        for i in lengths:
+            if fnmatch.fnmatchcase(value[len(value) - i:], pattern):
+                return value[: len(value) - i]
+        return value  # no match: shell leaves the value unchanged
+    return None
+
+
+def _subst_dollar1_expansions(text: str, new_version: str) -> Optional[str]:
+    """Replace ${1...} expansions with values derived from the new version.
+
+    Returns None if an expansion is not understood or if a parameter form
+    remains after substitution.
+    """
+    failed = False
+
+    def repl(m: re.Match) -> str:
+        nonlocal failed
+        result = _shell_strip(m.group(1), m.group(2), new_version)
+        if result is None:
+            failed = True
+            return m.group(0)
+        return result
+
+    text = _DOLLAR1_STRIP_RE.sub(repl, text)
+    if failed:
+        return None
+    text = _DOLLAR1_RE.sub(new_version, text)
+    if _DOLLAR1_EXP_RE.search(text):
+        return None
+    return text
+
+
+def _deb_transform_body(
+    body: str, *, upgrade: bool, keep_dollar2: bool, new_version: str, is_remove: bool = False
+) -> Optional[str]:
+    """Transform an Arch .INSTALL body for a Debian maintainer script.
+
+    Arch install/upgrade functions receive the new version in $1 and (for
+    upgrade functions) the old version in $2; Debian postinst/preinst
+    upgrade cases receive the old version in $2 too, so vercmp-style $2
+    guards carry over directly there. $1 forms (including ${1%%...}
+    expansions) are replaced by the literal new version in install/upgrade
+    contexts. Remove contexts have no version in $1, so any remaining
+    $1/$2 reference makes the body unusable.
+    """
     text = body
     if upgrade:
-        text = _DOLLAR1_RE.sub(new_version, text)
-    else:
-        # Arch install/remove-only functions always see $1 == 1.
+        text = _TEST_EQ2_RE.sub("true", text)
+        text = _TEST_EQ1_RE.sub("false", text)
+        text = _subst_dollar1_expansions(text, new_version)
+        if text is None:
+            return None
+        if _DOLLAR2_EXP_RE.search(text) and not keep_dollar2:
+            return None
+    elif is_remove:
         text = _TEST_EQ1_RE.sub("true", text)
-    if _DOLLAR1_RE.search(text):
-        return None
-    if _DOLLAR2_RE.search(text) and not keep_dollar2:
-        return None
+        text = _TEST_EQ2_RE.sub("false", text)
+        if _DOLLAR1_EXP_RE.search(text) or _DOLLAR2_EXP_RE.search(text):
+            return None
+    else:  # install
+        text = _TEST_EQ1_RE.sub("true", text)
+        text = _TEST_EQ2_RE.sub("false", text)
+        text = _subst_dollar1_expansions(text, new_version)
+        if text is None:
+            return None
+        if _DOLLAR2_EXP_RE.search(text):
+            return None
     return text
 
 
@@ -4449,20 +4533,25 @@ def _arch_install_to_deb_scripts(bodies: Dict[str, str], new_version: str) -> Tu
         "postrm": [("remove", "post_remove", False, False), ("upgrade", "post_upgrade", True, False)],
     }
     scripts: Dict[str, str] = {}
-    skipped: List[str] = []
+    kept_funcs: set[str] = set()
+    candidate_funcs: set[str] = set()
     for script_name, cases in contexts.items():
         parts: List[Tuple[str, str]] = []
         for case_value, func_name, is_upgrade, keep2 in cases:
             body = bodies.get(func_name)
             if body is None or not body.strip() or _script_body_is_trivial(body):
                 continue
+            candidate_funcs.add(func_name)
             transformed = _deb_transform_body(
-                body, upgrade=is_upgrade, keep_dollar2=keep2, new_version=new_version
+                body,
+                upgrade=is_upgrade,
+                keep_dollar2=keep2,
+                new_version=new_version,
+                is_remove=(case_value == "remove"),
             )
             if transformed is None:
-                if func_name not in skipped:
-                    skipped.append(func_name)
                 continue
+            kept_funcs.add(func_name)
             parts.append((case_value, transformed))
         if not parts:
             continue
@@ -4475,25 +4564,29 @@ def _arch_install_to_deb_scripts(bodies: Dict[str, str], new_version: str) -> Tu
         lines.append("esac")
         lines.append("exit 0")
         scripts[script_name] = "\n".join(lines) + "\n"
-    return scripts, sorted(skipped)
+    return scripts, sorted(candidate_funcs - kept_funcs)
 
 
 def _rpm_transform_body(body: str, func_name: str, new_version: str) -> Optional[str]:
     text = body
     if func_name in ("pre_upgrade", "post_upgrade"):
-        text = _DOLLAR1_RE.sub(new_version, text)
-        if _DOLLAR2_RE.search(text):
+        text = _TEST_EQ2_RE.sub("true", text)
+        text = _TEST_EQ1_RE.sub("false", text)
+        text = _subst_dollar1_expansions(text, new_version)
+        if text is None or _DOLLAR2_EXP_RE.search(text):
             return None
     elif func_name in ("pre_remove", "post_remove"):
         text = _TEST_EQ1_RE.sub("true", text)
-        if _DOLLAR1_RE.search(text) or _DOLLAR2_RE.search(text):
+        text = _TEST_EQ2_RE.sub("false", text)
+        if _DOLLAR1_EXP_RE.search(text) or _DOLLAR2_EXP_RE.search(text):
             return None
     else:  # pre_install / post_install: $1 -eq 1 tests stay valid in RPM (fresh install == 1)
         stripped = _TEST_EQ1_RE.sub("", text)
-        if _DOLLAR1_RE.search(stripped) or _DOLLAR2_RE.search(stripped):
+        stripped = _TEST_EQ2_RE.sub("false", stripped)
+        stripped = _subst_dollar1_expansions(stripped, new_version)
+        if stripped is None or _DOLLAR2_EXP_RE.search(stripped):
             return None
-    if _DOLLAR1_RE.search(text) and func_name in ("pre_upgrade", "post_upgrade"):
-        return None
+        return stripped
     return text
 
 
@@ -5955,26 +6048,30 @@ def _xbps_transform_body(body: str, func_name: str, new_version: str) -> Optiona
     """Transform one Arch .INSTALL body for xbps INSTALL/REMOVE scripts.
 
     xbps scripts receive $1=pre|post, $2=pkgname, $3=version, $4=update(yes/no).
-    Arch install-only bodies ($1==1) map to the ``$4 != yes`` guard; upgrade
-    bodies get $1 replaced by the literal new version; remove bodies treat
-    ``$1 -eq 1`` tests as true. Anything else referencing $1/$2 is unsafe.
+    Arch install-only bodies ($1==1) map to the ``$4 != yes`` guard and
+    upgrade-only bodies ($1==2) to the ``$4 = yes`` guard; upgrade bodies get
+    $1 (including ${1...} expansions) replaced by the literal new version;
+    remove bodies treat ``$1 -eq 1`` tests as true. Anything else referencing
+    $1/$2 is unsafe, and no old version ($2) is available in xbps.
     """
     text = body
     if func_name in ("pre_upgrade", "post_upgrade"):
-        text = _DOLLAR1_RE.sub(new_version, text)
-        if _DOLLAR2_RE.search(text):
+        text = _TEST_EQ2_RE.sub("true", text)
+        text = _TEST_EQ1_RE.sub("false", text)
+        text = _subst_dollar1_expansions(text, new_version)
+        if text is None or _DOLLAR2_EXP_RE.search(text):
             return None
     elif func_name in ("pre_remove", "post_remove"):
         text = _TEST_EQ1_RE.sub("true", text)
-        if _DOLLAR1_RE.search(text) or _DOLLAR2_RE.search(text):
+        text = _TEST_EQ2_RE.sub("false", text)
+        if _DOLLAR1_EXP_RE.search(text) or _DOLLAR2_EXP_RE.search(text):
             return None
     else:  # pre_install / post_install
         text = _TEST_EQ1_RE.sub('[ "$4" != yes ]', text)
-        stripped = _TEST_EQ1_RE.sub("", text)
-        if _DOLLAR1_RE.search(stripped) or _DOLLAR2_RE.search(stripped):
+        text = _TEST_EQ2_RE.sub('[ "$4" = yes ]', text)
+        text = _subst_dollar1_expansions(text, new_version)
+        if text is None or _DOLLAR2_EXP_RE.search(text):
             return None
-    if _DOLLAR1_RE.search(text) and func_name in ("pre_upgrade", "post_upgrade"):
-        return None
     return text
 
 

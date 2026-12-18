@@ -22,8 +22,13 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from omni.convert import (  # noqa: E402
+    _arch_install_to_deb_scripts,
+    _arch_install_to_rpm_scriptlets,
+    _arch_install_to_xbps_scripts,
     _download_file,
+    _parse_arch_install_script,
     _translate_maintainer_scripts,
+    fetch_arch_package_by_name,
     find_debian_package,
 )
 
@@ -100,6 +105,49 @@ def _extract_control(deb_path: str, ctl_dir: str) -> None:
         fh.write("ok\n")
 
 
+ARCH_PACKAGES = [
+    "bash", "coreutils", "systemd", "util-linux", "openssh", "sudo",
+    "git", "curl", "wget", "python", "perl", "rsyslog", "cronie",
+    "logrotate", "man-db", "dbus", "polkit", "udisks2", "avahi",
+    "cups", "samba", "nginx", "apache", "postfix", "mariadb",
+    "redis", "vim", "neovim", "tmux", "htop", "grep", "sed", "tar",
+    "gzip", "flatpak", "docker", "pipewire", "wireplumber",
+    "accountsservice", "colord", "rtkit", "sane", "fwupd",
+    "networkmanager", "wpa_supplicant", "bluez", "bind", "nfs-utils",
+    "openvpn", "dhcpcd",
+]
+
+
+def _reverse_record(name: str, cache_dir: str) -> dict:
+    found = fetch_arch_package_by_name(name, cache_dir)
+    if not found:
+        return {"package": name, "error": "not found in Arch repos"}
+    pkg_path = found[0]
+    proc = subprocess.run(
+        ["bsdtar", "-xOf", pkg_path, ".INSTALL"],
+        capture_output=True,
+        text=True,
+    )
+    install_text = proc.stdout if proc.returncode == 0 else ""
+    bodies = _parse_arch_install_script(install_text)
+    deb_scripts, deb_skipped = _arch_install_to_deb_scripts(bodies, "1.0")
+    rpm_scriptlets, rpm_skipped = _arch_install_to_rpm_scriptlets(bodies, "1.0")
+    _inst, _rem, xbps_skipped = _arch_install_to_xbps_scripts(bodies, "1.0")
+    skipped_detail = {
+        func: _substantive_lines(bodies.get(func, "")) for func in deb_skipped
+    }
+    return {
+        "package": name,
+        "functions": sorted(bodies),
+        "deb_kept": sorted(deb_scripts),
+        "deb_skipped": skipped_detail,
+        "rpm_skipped": rpm_skipped,
+        "xbps_skipped": xbps_skipped,
+        "skipped_lines": sum(skipped_detail.values()),
+        "pkg": os.path.basename(pkg_path),
+    }
+
+
 def _package_record(name: str, cache_dir: str) -> dict:
     found = find_debian_package(name)
     if not found:
@@ -128,26 +176,43 @@ def _package_record(name: str, cache_dir: str) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("packages", nargs="*", help="Debian package names (default: built-in popular list)")
+    parser.add_argument("packages", nargs="*", help="Package names (default: built-in popular list)")
     parser.add_argument("--cache-dir", default="/tmp/omni-coverage")
     parser.add_argument("--json-out", default=None)
     parser.add_argument("--limit", type=int, default=None, help="Only process the first N packages")
+    parser.add_argument(
+        "--reverse",
+        action="store_true",
+        help="Measure Arch .INSTALL translation to deb/rpm/xbps instead of Debian->Arch",
+    )
     args = parser.parse_args(argv)
 
-    names = args.packages or DEFAULT_PACKAGES
+    names = args.packages or (ARCH_PACKAGES if args.reverse else DEFAULT_PACKAGES)
     if args.limit:
         names = names[: args.limit]
     os.makedirs(args.cache_dir, exist_ok=True)
+    record_fn = _reverse_record if args.reverse else _package_record
 
     records = []
     for name in names:
         try:
-            record = _package_record(name, args.cache_dir)
+            record = record_fn(name, args.cache_dir)
         except Exception as exc:  # keep going: this is a report tool
             record = {"package": name, "error": str(exc)}
         records.append(record)
         if "error" in record:
             print(f"{name}: ERROR {record['error']}", flush=True)
+        elif args.reverse:
+            skipped = ", ".join(
+                f"{func}({lines})" for func, lines in sorted(record["deb_skipped"].items())
+            ) or "-"
+            print(
+                f"{name}: funcs={','.join(record['functions']) or '-'} "
+                f"deb_kept={','.join(record['deb_kept']) or '-'} deb_skipped={skipped} "
+                f"rpm_skipped={','.join(record['rpm_skipped']) or '-'} "
+                f"xbps_skipped={','.join(record['xbps_skipped']) or '-'}",
+                flush=True,
+            )
         else:
             skipped = ", ".join(
                 f"{script}({lines})" for script, lines in sorted(record["skipped"].items())
@@ -159,19 +224,30 @@ def main(argv=None) -> int:
             )
 
     ok_records = [r for r in records if "error" not in r]
-    total_kept = sum(len(r["kept"]) for r in ok_records)
-    total_skipped = sum(len(r["skipped"]) for r in ok_records)
     total_skipped_lines = sum(r["skipped_lines"] for r in ok_records)
     print()
     print(f"Packages: {len(ok_records)}/{len(records)} processed")
-    print(f"Scripts kept: {total_kept}, skipped: {total_skipped} ({total_skipped_lines} substantive lines)")
+    if args.reverse:
+        total_funcs = sum(len(r["functions"]) for r in ok_records)
+        total_kept = sum(len(r["deb_kept"]) for r in ok_records)
+        total_skipped = sum(len(r["deb_skipped"]) for r in ok_records)
+        print(
+            f"Debian scripts kept: {total_kept}, functions skipped: {total_skipped} "
+            f"(of {total_funcs} .INSTALL functions, {total_skipped_lines} substantive lines)"
+        )
+        skipped_key = "deb_skipped"
+    else:
+        total_kept = sum(len(r["kept"]) for r in ok_records)
+        total_skipped = sum(len(r["skipped"]) for r in ok_records)
+        print(f"Scripts kept: {total_kept}, skipped: {total_skipped} ({total_skipped_lines} substantive lines)")
+        skipped_key = "skipped"
     print()
     print("Worst offenders (by skipped substantive lines):")
     for record in sorted(ok_records, key=lambda r: -r["skipped_lines"])[:15]:
         if record["skipped_lines"] == 0:
             continue
         detail = ", ".join(
-            f"{script}:{lines}" for script, lines in sorted(record["skipped"].items())
+            f"{script}:{lines}" for script, lines in sorted(record[skipped_key].items())
         )
         print(f"  {record['package']}: {record['skipped_lines']} lines ({detail})")
 

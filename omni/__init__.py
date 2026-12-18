@@ -1,3 +1,3 @@
 """OmniPackageManager - cross-distro package name translator and resolver."""
 
-__version__ = "0.37.0"
+__version__ = "0.38.0"

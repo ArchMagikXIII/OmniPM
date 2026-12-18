@@ -17,6 +17,8 @@ from omni import convert as convert_module
 from omni.cli import _is_deb_input, _upgrade_converted_installs, build_parser
 from omni.cli import _is_rpm_input
 from omni.convert import (
+    _arch_install_to_deb_scripts,
+    _arch_install_to_xbps_scripts,
     _choose_debian_entry,
     _elf_host_soname_warnings,
     _elf_needed_sonames,
@@ -29,6 +31,7 @@ from omni.convert import (
     _parse_packages_index,
     _sanitize_version,
     _translate_maintainer_scripts,
+    _xbps_transform_body,
     convert_arch_to_deb_package,
     convert_arch_to_rpm_package,
     convert_arch_to_xbps_package,
@@ -2907,6 +2910,54 @@ class TestConvertedRemoval(unittest.TestCase):
                 self.assertEqual(seen["xbps_name"], "hello-x")
                 self.assertEqual(seen["xbps_url"], "https://example.com/hello-x-2.0_1.x86_64.xbps")
                 self.assertTrue(seen["yes"])
+
+
+class TestArchInstallArgumentTransform(unittest.TestCase):
+    def test_deb_upgrade_handles_version_expansions(self):
+        bodies = {
+            "post_upgrade": (
+                'if [ "${1%%[!0-9]*}" != "${2%%[!0-9]*}" ]; then\n'
+                '  echo feature-release\n'
+                'fi\n'
+            ),
+            "pre_upgrade": 'if [ "$1" = 2 ]; then\n  echo upgrading\nfi\n',
+            "post_install": 'if [ "$1" = 2 ]; then\n  echo never\nfi\necho fresh\n',
+        }
+        scripts, skipped = _arch_install_to_deb_scripts(bodies, "2.5-1")
+        self.assertEqual(skipped, [])
+        postinst = scripts["postinst"]
+        self.assertIn('"2" != "${2%%[!0-9]*}"', postinst)
+        self.assertIn("echo fresh", postinst)
+        self.assertIn("if false", postinst)
+        preinst = scripts["preinst"]
+        self.assertIn("echo upgrading", preinst)
+        self.assertIn("if true; then", preinst)
+
+    def test_deb_remove_rejects_version_reference(self):
+        bodies = {"pre_remove": 'echo "${1%%[!0-9]*}"\n'}
+        scripts, skipped = _arch_install_to_deb_scripts(bodies, "1.0-1")
+        self.assertEqual(scripts, {})
+        self.assertEqual(skipped, ["pre_remove"])
+
+    def test_xbps_upgrade_handles_expansions_and_skips_old_version(self):
+        body = 'if [ "${1%%[!0-9]*}" = "2" ]; then\n  echo feature\nfi\n'
+        out = _xbps_transform_body(body, "post_upgrade", "2.5-1")
+        self.assertIn('"2" = "2"', out)
+        self.assertIsNone(_xbps_transform_body('echo "${2%%[!0-9]*}"\n', "post_upgrade", "2.5-1"))
+
+    def test_xbps_install_maps_eq2_guard(self):
+        body = 'if [ "$1" -eq 2 ]; then\n  echo only-upgrade\nfi\necho fresh ${1%%[!0-9]*}\n'
+        out = _xbps_transform_body(body, "post_install", "3.0-1")
+        self.assertIn('[ "$4" = yes ]', out)
+        self.assertIn("echo fresh 3", out)
+
+    def test_xbps_scripts_keep_post_upgrade_with_expansion(self):
+        bodies = {"post_upgrade": 'echo "${1%%.*}"\n'}
+        install, remove, skipped = _arch_install_to_xbps_scripts(bodies, "2.1-1")
+        self.assertIsNone(remove)
+        self.assertEqual(skipped, [])
+        self.assertIn('if [ "$4" = yes ]', install)
+        self.assertIn('echo "2"', install)
 
 
 if __name__ == "__main__":
