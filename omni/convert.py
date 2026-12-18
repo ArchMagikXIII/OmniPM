@@ -1063,31 +1063,44 @@ def _load_void_repo_index(arch: str) -> Dict[str, object]:
     return index
 
 
+def find_xbps_package(
+    name: str, host_arch: Optional[str] = None
+) -> Optional[Tuple[str, str, str]]:
+    """Find (url, version_field, used_name) for a Void package without downloading."""
+    import platform
+
+    arch = (host_arch or platform.machine() or "x86_64").strip().lower()
+    if arch == "armv7h":
+        arch = "armv7l"
+    try:
+        index = _load_void_repo_index(arch)
+    except Exception:
+        return None
+    entry = index.get((name or "").strip().lower())
+    if isinstance(entry, list) and entry:
+        entry = entry[0]
+    filename = _void_index_filename(entry)
+    if not filename or not isinstance(entry, dict):
+        return None
+    pkgver = str(entry.get("pkgver") or "").strip()
+    used = (name or "").strip().lower()
+    version_field = pkgver[len(used) + 1 :] if pkgver.lower().startswith(f"{used}-") else pkgver
+    url = f"https://repo-default.voidlinux.org/current/{filename}"
+    return url, version_field, used
+
+
 def fetch_xbps_package_by_name(
     name: str,
     out_dir: str,
     host_arch: Optional[str] = None,
 ) -> Optional[Tuple[str, str, str]]:
     """Download a Void package by name from the current repo."""
-    import platform
-
-    arch = (host_arch or platform.machine() or "x86_64").strip().lower()
-    if arch == "armv7h":
-        arch = "armv7l"
     os.makedirs(out_dir, exist_ok=True)
-    try:
-        index = _load_void_repo_index(arch)
-    except Exception:
+    found = find_xbps_package(name, host_arch=host_arch)
+    if not found:
         return None
-    entry = index.get((name or "").strip().lower())
-    # index.plist values are dicts; some tools wrap entries in a list.
-    if isinstance(entry, list) and entry:
-        entry = entry[0]
-    filename = _void_index_filename(entry)
-    if not filename:
-        return None
-    url = f"https://repo-default.voidlinux.org/current/{filename}"
-    return _download_file(url, out_dir), url, (name or "").strip().lower()
+    url, _version_field, used = found
+    return _download_file(url, out_dir), url, used
 
 
 def _download_file(url: str, out_dir: str) -> str:
@@ -3099,6 +3112,35 @@ ARCH_TO_VOID_DEP = {
 }
 
 
+SONAME_TO_VOID_DEP = {
+    "libc": "glibc",
+    "libm": "glibc",
+    "libpthread": "glibc",
+    "libdl": "glibc",
+    "librt": "glibc",
+    "libutil": "glibc",
+    "libncursesw": "ncurses-libs",
+    "libncurses": "ncurses-libs",
+    "libtinfo": "ncurses-libs",
+    "libstdc++": "libstdc++",
+    "libgcc_s": "libgcc",
+    "libssl": "openssl",
+    "libcrypto": "openssl",
+    "libz": "zlib",
+    "libbz2": "bzip2",
+    "liblzma": "liblzma",
+    "libffi": "libffi",
+    "libreadline": "readline",
+    "libhistory": "readline",
+    "libcurl": "libcurl",
+    "libgit2": "libgit2",
+    "libsqlite3": "libsqlite3",
+    "libexpat": "expat",
+    "libxml2": "libxml2",
+    "libncursesw": "ncurses-libs",
+}
+
+
 def _mapped_name(name: str, mappings, from_family: str, to_family: str, explicit: Dict[str, str]) -> str:
     n = (name or "").strip().lower()
     if not n:
@@ -3399,6 +3441,104 @@ def _arch_install_to_xbps_scripts(bodies: Dict[str, str]) -> Tuple[Optional[str]
     return install_text, remove_text
 
 
+def _elf_needed_sonames(path: str) -> List[str]:
+    """Return DT_NEEDED sonames of an ELF file (pure-Python parse via seeks)."""
+    try:
+        with open(path, "rb") as f:
+            ident = f.read(16)
+            if len(ident) < 16 or ident[:4] != b"\x7fELF":
+                return []
+            ei_class = ident[4]
+            ei_data = ident[5]
+            endian = "<" if ei_data == 1 else ">"
+            is64 = ei_class == 2
+            if is64:
+                f.seek(32)
+                phoff = struct.unpack(endian + "Q", f.read(8))[0]
+                f.seek(54)
+                phentsize, phnum = struct.unpack(endian + "HH", f.read(4))
+            else:
+                f.seek(28)
+                phoff = struct.unpack(endian + "I", f.read(4))[0]
+                f.seek(42)
+                phentsize, phnum = struct.unpack(endian + "HH", f.read(4))
+            if phoff == 0 or phnum == 0 or phentsize == 0:
+                return []
+
+            loads: List[Tuple[int, int, int]] = []  # (vaddr, offset, filesz)
+            dyn_offset = None
+            dyn_filesz = 0
+            for i in range(phnum):
+                f.seek(phoff + i * phentsize)
+                raw = f.read(phentsize)
+                if len(raw) < phentsize:
+                    break
+                if is64:
+                    p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _align = struct.unpack(
+                        endian + "IIQQQQQQ", raw[:56]
+                    )
+                else:
+                    p_type, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _flags, _align = struct.unpack(
+                        endian + "IIIIIIII", raw[:32]
+                    )
+                if p_type == 1:  # PT_LOAD
+                    loads.append((p_vaddr, p_offset, p_filesz))
+                elif p_type == 2:  # PT_DYNAMIC
+                    dyn_offset = p_offset
+                    dyn_filesz = p_filesz
+            if dyn_offset is None:
+                return []
+
+            needed_offsets: List[int] = []
+            strtab_vaddr = None
+            strsz = 0
+            entry_size = 16 if is64 else 8
+            f.seek(dyn_offset)
+            remaining = dyn_filesz
+            while remaining >= entry_size:
+                raw = f.read(entry_size)
+                if len(raw) < entry_size:
+                    break
+                remaining -= entry_size
+                if is64:
+                    d_tag, d_val = struct.unpack(endian + "qQ", raw)
+                else:
+                    d_tag, d_val = struct.unpack(endian + "iI", raw)
+                if d_tag == 0:
+                    break
+                if d_tag == 1:  # DT_NEEDED
+                    needed_offsets.append(int(d_val))
+                elif d_tag == 5:  # DT_STRTAB
+                    strtab_vaddr = int(d_val)
+                elif d_tag == 10:  # DT_STRSZ
+                    strsz = int(d_val)
+            if strtab_vaddr is None or not needed_offsets:
+                return []
+
+            strtab_offset = None
+            for vaddr, offset, filesz in loads:
+                if vaddr <= strtab_vaddr < vaddr + filesz:
+                    strtab_offset = offset + (strtab_vaddr - vaddr)
+                    break
+            if strtab_offset is None:
+                return []
+            f.seek(strtab_offset)
+            strtab = f.read(strsz) if strsz > 0 else b""
+            out: List[str] = []
+            for off in needed_offsets:
+                if off < 0 or off >= len(strtab):
+                    continue
+                end = strtab.find(b"\x00", off)
+                if end == -1:
+                    continue
+                name = strtab[off:end].decode("utf-8", "ignore").strip()
+                if name and name not in out:
+                    out.append(name)
+            return out
+    except Exception:
+        return []
+
+
 def convert_arch_to_xbps_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:
     """Convert a local .pkg.tar.zst/.pkg.tar path or URL into a binary .xbps package."""
     is_url = source.startswith(("http://", "https://"))
@@ -3560,7 +3700,37 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
                 run_depends.append(formatted)
                 depends_out.append(formatted)
         res.depends = depends_out
-        res.notes.append("shlib-requires not generated for converted xbps package (run_depends only).")
+
+        # shlib-requires from ELF DT_NEEDED entries of payload binaries.
+        shlib_requires: List[str] = []
+        for rel in payload_entries:
+            full = os.path.join(extract, rel)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            for soname in _elf_needed_sonames(full):
+                if soname not in shlib_requires:
+                    shlib_requires.append(soname)
+        if shlib_requires:
+            res.notes.append(f"Generated shlib-requires from ELF binaries: {', '.join(shlib_requires)}")
+            # xbps verifies shlib-requires against installed providers, so
+            # ensure the providing packages are in run_depends (Arch omits
+            # implicit deps like glibc that Void lists explicitly).
+            for soname in shlib_requires:
+                m = re.match(r"^(.+?)\.so(?:\.\d+(?:\.\d+)*)?$", soname)
+                if not m:
+                    continue
+                void_pkg = SONAME_TO_VOID_DEP.get(m.group(1).strip().lower())
+                if not void_pkg:
+                    continue
+                if any(
+                    rd == void_pkg or rd.startswith((void_pkg + ">", void_pkg + "<", void_pkg + "="))
+                    for rd in run_depends
+                ):
+                    continue
+                entry = f"{void_pkg}>=0_1"
+                run_depends.append(entry)
+                depends_out.append(entry)
+                res.depends = depends_out
 
         provides: List[str] = []
         for prov in list(pkginfo.get("provides", [])):
@@ -3607,6 +3777,8 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
             props["homepage"] = _single_line(url)
         if provides:
             props["provides"] = provides
+        if shlib_requires:
+            props["shlib-requires"] = shlib_requires
         files_plist: Dict[str, object] = {"dirs": dirs_list, "files": files_list}
         if links_list:
             files_plist["links"] = links_list

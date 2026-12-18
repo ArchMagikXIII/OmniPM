@@ -387,6 +387,8 @@ def record_converted_install(
     fedora_name: Optional[str] = None,
     fedora_url: Optional[str] = None,
     fedora_release: Optional[str] = None,
+    xbps_name: Optional[str] = None,
+    xbps_url: Optional[str] = None,
 ) -> None:
     entry = {
         "type": "converted",
@@ -400,6 +402,8 @@ def record_converted_install(
         "fedora_name": fedora_name,
         "fedora_url": fedora_url,
         "fedora_release": fedora_release,
+        "xbps_name": xbps_name,
+        "xbps_url": xbps_url,
         "package_file": package_file,
         "build_dir": os.path.dirname(package_file) if package_file else None,
         "install_prefix": "/",

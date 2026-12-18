@@ -18,6 +18,7 @@ from omni.cli import _is_deb_input, _upgrade_converted_installs, build_parser
 from omni.cli import _is_rpm_input
 from omni.convert import (
     _choose_debian_entry,
+    _elf_needed_sonames,
     _map_dependency_field,
     _map_rpm_dependencies,
     _parse_arch_desc,
@@ -798,6 +799,50 @@ class TestConvertXbps(unittest.TestCase):
             self.assertIn("license = MIT", pkginfo)
             self.assertIn("depend = glibc>=2.39", pkginfo)
 
+    @unittest.skipUnless(shutil.which("gcc"), "gcc required for ELF parser test")
+    def test_elf_needed_sonames(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "hello.c"
+            src.write_text('#include <stdio.h>\nint main(void){puts("hi");return 0;}\n')
+            binary = Path(td) / "hello-elf"
+            subprocess.run(["gcc", "-O2", "-o", str(binary), str(src)], check=True)
+            self.assertIn("libc.so.6", _elf_needed_sonames(str(binary)))
+            text_file = Path(td) / "not-elf.txt"
+            text_file.write_text("hello\n")
+            self.assertEqual(_elf_needed_sonames(str(text_file)), [])
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc required for compiled xbps test")
+    def test_arch_to_xbps_shlib_requires_from_elf(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "hello.c"
+            src.write_text('#include <stdio.h>\nint main(void){puts("hi");return 0;}\n')
+            binary = root / "test-pkg-bin"
+            subprocess.run(["gcc", "-O2", "-o", str(binary), str(src)], check=True)
+            arch_pkg = root / "test-pkg-1.0-1-x86_64.pkg.tar.zst"
+            _build_arch_pkg_fixture(
+                arch_pkg,
+                {
+                    "pkgname": "test-pkg",
+                    "pkgver": "1.0-1",
+                    "pkgdesc": "Test Arch package",
+                    "arch": "x86_64",
+                    "depend": ["glibc"],
+                },
+                {"usr/bin/test-pkg": binary.read_bytes()},
+            )
+            out_dir = root / "out"
+            result = convert_arch_to_xbps_package(str(arch_pkg), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            props_raw = subprocess.run(
+                ["bsdtar", "-xOf", result.target_package, "./props.plist"],
+                capture_output=True, check=True,
+            ).stdout
+            props = plistlib.loads(props_raw)
+            self.assertIn("libc.so.6", props.get("shlib-requires", []))
+            # Provider package for libc.so.6 is pulled into run_depends.
+            self.assertTrue(any(d.startswith("glibc") for d in props.get("run_depends", [])))
+
     def test_arch_to_xbps_conversion(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -994,6 +1039,41 @@ class TestConvertedRemoval(unittest.TestCase):
                 self.assertEqual(seen["fedora_name"], "hello-rpm")
                 self.assertEqual(seen["fedora_url"], "https://example.com/hello-2.0-1.fc42.x86_64.rpm")
                 self.assertEqual(seen["fedora_release"], "42")
+                self.assertTrue(seen["yes"])
+
+    def test_upgrade_converted_xbps_when_upstream_newer(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                bridge.record_converted_install(
+                    "hello-x",
+                    "1.0.1-1",
+                    "https://example.com/hello-x-1.0_1.x86_64.xbps",
+                    "/tmp/hello-x-1.0.1-1-x86_64.pkg.tar.zst",
+                    [],
+                    source_kind="xbps",
+                    xbps_name="hello-x",
+                    xbps_url="https://example.com/hello-x-1.0_1.x86_64.xbps",
+                )
+                seen = {}
+
+                def fake_convert(path, **kwargs):
+                    seen["path"] = path
+                    seen.update(kwargs)
+                    return 0
+
+                with (
+                    mock.patch(
+                        "omni.convert.find_xbps_package",
+                        return_value=("https://example.com/hello-x-2.0_1.x86_64.xbps", "2.0_1", "hello-x"),
+                    ),
+                    mock.patch("omni.convert._download_file", return_value="/tmp/hello-x-2.0_1.x86_64.xbps"),
+                    mock.patch("omni.cli._convert_and_maybe_install", side_effect=fake_convert),
+                ):
+                    upgraded = _upgrade_converted_installs()
+                self.assertEqual(upgraded, ["hello-x"])
+                self.assertEqual(seen["record_source"], "https://example.com/hello-x-2.0_1.x86_64.xbps")
+                self.assertEqual(seen["xbps_name"], "hello-x")
+                self.assertEqual(seen["xbps_url"], "https://example.com/hello-x-2.0_1.x86_64.xbps")
                 self.assertTrue(seen["yes"])
 
 

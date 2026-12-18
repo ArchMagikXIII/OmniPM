@@ -1090,6 +1090,7 @@ def _upgrade_converted_installs() -> List[str]:
             _download_file,
             find_debian_package,
             find_fedora_package,
+            find_xbps_package,
             is_newer_debian_version,
             is_newer_rpm_version,
         )
@@ -1105,6 +1106,41 @@ def _upgrade_converted_installs() -> List[str]:
         if not pacman_name:
             continue
         try:
+            if source_kind == "xbps":
+                xbps_name = str(entry.get("xbps_name") or "")
+                if not xbps_name and str(entry.get("source_url") or "").lower().split("?", 1)[0].endswith(".xbps"):
+                    xbps_name = pacman_name
+                if not xbps_name:
+                    continue
+                found_x = find_xbps_package(xbps_name)
+                if not found_x:
+                    continue
+                x_url, x_version, x_used = found_x
+                if not is_newer_debian_version(x_version, str(entry.get("pkgver") or "")):
+                    continue
+                print(
+                    f"\n[converted:{pacman_name}] upstream Void {x_used} {x_version} is newer; upgrading..."
+                )
+                dl_dir = os.path.expanduser("~/.cache/omnipkg/xbps-downloads")
+                os.makedirs(dl_dir, exist_ok=True)
+                try:
+                    x_path = _download_file(x_url, dl_dir)
+                    rc = _convert_and_maybe_install(
+                        x_path,
+                        out_dir=dl_dir,
+                        install=True,
+                        yes=True,  # user already confirmed `omni update`
+                        record_source=x_url,
+                        xbps_name=x_used,
+                        xbps_url=x_url,
+                    )
+                except Exception as e:
+                    print(f"[converted:{pacman_name}] upgrade failed: {e}")
+                    continue
+                if rc == 0:
+                    upgraded.append(pacman_name)
+                continue
+
             if source_kind == "rpm":
                 fedora_name = str(entry.get("fedora_name") or "")
                 if not fedora_name:
@@ -1351,6 +1387,8 @@ def _convert_and_maybe_install(
     fedora_name: Optional[str] = None,
     fedora_url: Optional[str] = None,
     fedora_release: Optional[str] = None,
+    xbps_name: Optional[str] = None,
+    xbps_url: Optional[str] = None,
 ) -> int:
     from .convert import (
         convert_deb_to_arch_package,
@@ -1434,6 +1472,8 @@ def _convert_and_maybe_install(
             fedora_name=fedora_name,
             fedora_url=fedora_url,
             fedora_release=fedora_release,
+            xbps_name=xbps_name,
+            xbps_url=xbps_url,
         )
         print("Recorded converted install for `omni remove`.")
     except Exception:
@@ -1599,6 +1639,8 @@ def _fetch_and_convert_xbps(
         dry_run=dry_run,
         json_out=json_out,
         record_source=xbps_url,
+        xbps_name=used_name,
+        xbps_url=xbps_url,
     )
 
 
