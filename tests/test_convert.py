@@ -2238,7 +2238,7 @@ class TestConvertArchToDeb(unittest.TestCase):
                     "arch": "x86_64",
                     "depend": ["glibc", "openssl>=3.0"],
                     "optdepend": ["sqlite: database engine"],
-                    "provides": ["test-pkg-virtual"],
+                    "provides": ["test-pkg-virtual", "libcrypto.so=4-64"],
                     "conflict": ["old-pkg<=2.0"],
                     "replaces": ["replaced-pkg"],
                 },
@@ -2294,6 +2294,7 @@ class TestConvertArchToDeb(unittest.TestCase):
             self.assertIn("Depends: libc6, libssl3 (>= 3.0)", control_text)
             self.assertIn("Recommends: libsqlite3-0", control_text)
             self.assertIn("Provides: test-pkg-virtual", control_text)
+            self.assertNotIn("libcrypto.so", control_text)
             self.assertIn("Conflicts: old-pkg (<= 2.0)", control_text)
             self.assertIn("Replaces: replaced-pkg", control_text)
             self.assertIn("License: MIT", control_text)
@@ -2324,6 +2325,20 @@ class TestConvertArchToDeb(unittest.TestCase):
             self.assertIn("usr/bin/test-pkg", data_listing)
             self.assertIn("usr/share/doc/test-pkg/README", data_listing)
             self.assertNotIn(".PKGINFO", data_listing)
+    def test_arch_provides_to_deb_skips_sonames_and_formats_versions(self):
+        self.assertEqual(
+            convert_module._map_arch_provides_to_deb(
+                [
+                    "libcrypto.so=4-64",
+                    "sh",
+                    "perl-carp=1.54",
+                    "libfoo.so=1-64",
+                    "sh",
+                ]
+            ),
+            ["sh", "perl-carp (= 1.54)"],
+        )
+
     def test_arch_soname_dependencies_map_to_provider(self):
         deps = convert_module._map_arch_dependency_field(
             [
@@ -2471,6 +2486,7 @@ class TestConvertArchToRpm(unittest.TestCase):
                     "license": "MIT",
                     "arch": "x86_64",
                     "depend": ["glibc", "ncurses"],
+                    "provides": ["test-pkg-virtual", "libcrypto.so=4-64"],
                 },
                 {
                     "usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n",
@@ -2497,6 +2513,8 @@ class TestConvertArchToRpm(unittest.TestCase):
             self.assertEqual(tags[1021], "linux")  # required by rpm install path
             self.assertIn("glibc", tags[1049])
             self.assertIn("ncurses", tags[1049])
+            self.assertIn("test-pkg-virtual", tags[1047])
+            self.assertNotIn("libcrypto.so", tags[1047])
             # .INSTALL post_install translated to %post (1024); $1-using pre_remove skipped.
             self.assertIn("echo installed-from-install", str(tags.get(1024) or ""))
             self.assertIn("echo upgraded 1.0-1", str(tags.get(1024) or ""))
@@ -2798,6 +2816,7 @@ class TestConvertXbps(unittest.TestCase):
                     "license": "MIT",
                     "arch": "x86_64",
                     "depend": ["glibc>=2.39", "ncurses", "openssl", "libcrypto.so=4-64"],
+                    "provides": ["test-pkg-virtual", "libcrypto.so=4-64"],
                 },
                 {
                     "usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n",
@@ -2827,6 +2846,8 @@ class TestConvertXbps(unittest.TestCase):
             self.assertTrue(any(d.startswith("ncurses-libs") for d in props["run_depends"]))
             self.assertTrue(any(d.startswith("openssl") for d in props["run_depends"]))
             self.assertFalse(any(".so" in d for d in props["run_depends"]))
+            self.assertTrue(any(p.startswith("test-pkg-virtual") for p in props.get("provides", [])))
+            self.assertFalse(any(".so" in p for p in props.get("provides", [])))
             files_raw = subprocess.run(
                 ["bsdtar", "-xOf", str(xbps_path), "./files.plist"], capture_output=True, check=True
             ).stdout

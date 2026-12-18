@@ -5066,6 +5066,33 @@ def _map_arch_to_deb_name(name: str, mappings) -> Optional[str]:
     return deb
 
 
+def _map_arch_provides_to_deb(provides: List[str]) -> List[str]:
+    """Convert Arch .PKGINFO provides entries to Debian Provides syntax.
+
+    Arch soname provides (e.g. libcrypto.so=4-64) are not Debian package
+    names, so they are dropped; versioned provides use Debian's
+    ``name (= version)`` form.
+    """
+    out: List[str] = []
+    for prov in provides or []:
+        text = str(prov).strip()
+        if not text:
+            continue
+        m = re.match(r"^([^<>=]+?)\s*(>=|<=|=|>|<)\s*(\S.*)$", text)
+        if m:
+            base, op, ver = m.group(1).strip(), m.group(2), m.group(3).strip()
+        else:
+            base, op, ver = text, "", ""
+        if _arch_soname_libbase(base) is not None:
+            continue
+        entry = base
+        if op == "=" and ver:
+            entry = f"{base} (= {_sanitize_deb_version(ver)})"
+        if entry and entry not in out:
+            out.append(entry)
+    return out
+
+
 def _map_arch_dependency_field(
     deps: List[str], mappings, *, strip_description: bool = False
 ) -> List[str]:
@@ -5157,7 +5184,7 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
         optdepends = _map_arch_dependency_field(
             list(pkginfo.get("optdepend", [])), mappings, strip_description=True
         )
-        provides = [p for p in pkginfo.get("provides", []) if p]
+        provides = _map_arch_provides_to_deb(list(pkginfo.get("provides", [])))
         conflicts = _map_arch_dependency_field(list(pkginfo.get("conflict", [])), mappings)
         replaces = _map_arch_dependency_field(list(pkginfo.get("replaces", [])), mappings)
 
@@ -5736,6 +5763,8 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
         provide_names = [pkgname]
         for prov in list(pkginfo.get("provides", [])):
             base = re.split(r"[<>=]", str(prov))[0].strip()
+            if _arch_soname_libbase(base) is not None:
+                continue
             if base and base not in provide_names:
                 provide_names.append(base)
         # ELF DT_SONAME provides (Fedora-style libfoo.so.N()(64bit) entries).
@@ -6855,7 +6884,7 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
         provides: List[str] = []
         for prov in list(pkginfo.get("provides", [])):
             base = re.split(r"[<>=]", str(prov))[0].strip()
-            if not base:
+            if not base or _arch_soname_libbase(base) is not None:
                 continue
             void_name = _mapped_name(base, mappings, "arch", "void", ARCH_TO_VOID_DEP)
             entry = f"{void_name}-{version_field}"
