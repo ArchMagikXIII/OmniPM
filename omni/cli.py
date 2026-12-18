@@ -1092,36 +1092,120 @@ def cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
-def _update_steps(info) -> List[tuple[str, List[str]]]:
-    """Return host update commands as argv lists (one full upgrade per family)."""
-    steps: List[tuple[str, List[str]]] = []
+def _flatpak_has_remotes(scope_flag: str) -> bool:
+    """True when flatpak has at least one remote in the given scope."""
+    try:
+        p = subprocess.run(
+            ["flatpak", "remotes", scope_flag],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        return False
+    return p.returncode == 0 and bool((p.stdout or "").strip())
+
+
+def _ollama_models() -> List[str]:
+    """Installed Ollama model names (best-effort, for pull updates)."""
+    if not shutil.which("ollama"):
+        return []
+    try:
+        p = subprocess.run(
+            ["ollama", "list"], capture_output=True, text=True, timeout=30
+        )
+    except Exception:
+        return []
+    if p.returncode != 0:
+        return []
+    models: List[str] = []
+    for line in (p.stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if parts and parts[0] not in models:
+            models.append(parts[0])
+    return models
+
+
+def _update_steps(info) -> List[tuple[str, List[List[str]]]]:
+    """Whole-system update steps as (label, [argv, ...]) in topgrade order.
+
+    Only ecosystems actually present on the host are included: native system
+    packages, pacdiff configuration merge (Arch), Flatpak user/system (when
+    remotes exist), Snap, pipx, global npm packages, tldr cache, and Ollama
+    model pulls. Self-update and converted-package upgrades are internal
+    steps handled by cmd_update.
+    """
+    steps: List[tuple[str, List[List[str]]]] = []
     mgrs = set(info.package_managers)
     family = info.distro_family
 
     if family == "arch" or (family == "unknown" and ("pacman" in mgrs or "yay" in mgrs or "paru" in mgrs)):
         # yay/paru already perform a full repo+AUR upgrade; don't also run pacman -Syu.
         if "yay" in mgrs:
-            steps.append(("yay", ["yay", "-Syu"]))
+            steps.append(("System update", [["yay", "-Syu"]]))
         elif "paru" in mgrs:
-            steps.append(("paru", ["paru", "-Syu"]))
+            steps.append(("System update", [["paru", "-Syu"]]))
         elif "pacman" in mgrs:
-            steps.append(("pacman", ["sudo", "pacman", "-Syu"]))
+            steps.append(("System update", [["sudo", "pacman", "-Syu"]]))
     elif family == "debian" and ("apt" in mgrs or "apt-get" in mgrs):
-        steps.append(("apt update", ["sudo", "apt", "update"]))
-        steps.append(("apt upgrade", ["sudo", "apt", "upgrade"]))
+        steps.append(
+            ("System update", [["sudo", "apt", "update"], ["sudo", "apt", "upgrade"]])
+        )
     elif family == "fedora" and ("dnf" in mgrs or "yum" in mgrs):
-        steps.append(("dnf", ["sudo", "dnf", "upgrade"]))
+        steps.append(("System update", [["sudo", "dnf", "upgrade"]]))
     elif family == "void" and "xbps-install" in mgrs:
-        steps.append(("xbps", ["sudo", "xbps-install", "-Su"]))
+        steps.append(("System update", [["sudo", "xbps-install", "-Su"]]))
     elif family == "suse" and "zypper" in mgrs:
-        steps.append(("zypper", ["sudo", "zypper", "refresh"]))
-        steps.append(("zypper update", ["sudo", "zypper", "update"]))
+        steps.append(
+            ("System update", [["sudo", "zypper", "refresh"], ["sudo", "zypper", "update"]])
+        )
 
+    if shutil.which("pacdiff"):
+        steps.append(("Configuration update", [["pacdiff"]]))
     if shutil.which("flatpak"):
-        steps.append(("flatpak", ["flatpak", "update"]))
+        if _flatpak_has_remotes("--user"):
+            steps.append(("Flatpak User Packages", [["flatpak", "update", "--user"]]))
+        if _flatpak_has_remotes("--system"):
+            steps.append(("Flatpak System Packages", [["flatpak", "update", "--system"]]))
     if shutil.which("snap"):
-        steps.append(("snap", ["sudo", "snap", "refresh"]))
+        steps.append(("Snap", [["sudo", "snap", "refresh"]]))
+    if shutil.which("pipx"):
+        steps.append(("pipx", [["pipx", "upgrade-all"]]))
+    if shutil.which("npm"):
+        steps.append(("Node Package Manager", [["npm", "update", "-g"]]))
+    if shutil.which("tldr"):
+        steps.append(("tldr", [["tldr", "--update"]]))
+    models = _ollama_models()
+    if models:
+        steps.append(("Ollama", [["ollama", "pull", model] for model in models]))
     return steps
+
+
+def _self_update_available() -> bool:
+    """True when cmd_self_update has something to update (git checkout or pipx)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    repo = os.path.dirname(here)
+    if os.path.exists(os.path.join(repo, ".git")):
+        return True
+    if shutil.which("pipx"):
+        try:
+            cp = subprocess.run(
+                ["pipx", "list", "--short"], capture_output=True, text=True, timeout=15
+            )
+            return "omnipkg" in (cp.stdout or "")
+        except Exception:
+            return False
+    return False
+
+
+def _has_converted_installs() -> bool:
+    """True when any omni-converted package install is tracked."""
+    try:
+        from .bridge import list_installs
+
+        return any(entry.get("type") == "converted" for entry in list_installs())
+    except Exception:
+        return False
 
 
 def _upgrade_converted_installs() -> List[str]:
@@ -1262,10 +1346,15 @@ def _upgrade_converted_installs() -> List[str]:
 
 
 def cmd_update(args: argparse.Namespace) -> int:
+    """Whole-system update, topgrade-style: self, system, config, Flatpak,
+    Snap, pipx, npm globals, tldr, Ollama models, converted packages —
+    then a summary of every step."""
     info = detect_system()
     steps = _update_steps(info)
+    self_available = _self_update_available()
+    has_converted = _has_converted_installs()
 
-    if not steps:
+    if not steps and not self_available and not has_converted:
         print("No supported package managers detected to update.")
         return 1
 
@@ -1280,26 +1369,43 @@ def cmd_update(args: argparse.Namespace) -> int:
             print("Aborted.")
             return 0
 
-    failed = []
-    for name, cmd in steps:
+    results: List[Tuple[str, bool]] = []
+
+    if self_available:
+        print("\n[Self update]")
+        try:
+            rc = cmd_self_update(args)
+        except Exception as e:
+            print(f"Self update failed: {e}")
+            rc = 1
+        results.append(("Self update", rc == 0))
+
+    for name, cmds in steps:
         print(f"\n[{name}]")
-        p = subprocess.run(cmd)
-        if p.returncode != 0:
-            failed.append(name)
+        step_ok = True
+        for cmd in cmds:
+            p = subprocess.run(cmd)
+            if p.returncode != 0:
+                step_ok = False
+        results.append((name, step_ok))
 
-    upgraded: List[str] = []
-    try:
-        upgraded = _upgrade_converted_installs()
-    except Exception as e:
-        print(f"\n[converted] upgrade check failed: {e}")
-    if upgraded:
-        print(f"\nUpgraded converted packages: {', '.join(upgraded)}")
+    if has_converted:
+        print("\n[Converted packages]")
+        converted_ok = True
+        upgraded: List[str] = []
+        try:
+            upgraded = _upgrade_converted_installs()
+        except Exception as e:
+            print(f"Converted package upgrade check failed: {e}")
+            converted_ok = False
+        if upgraded:
+            print(f"Upgraded converted packages: {', '.join(upgraded)}")
+        results.append(("Converted packages", converted_ok))
 
-    if failed:
-        print(f"\nDone (some updates failed: {', '.join(failed)})")
-        return 1
-    print("\nDone.")
-    return 0
+    print("\nSummary")
+    for name, ok in results:
+        print(f"{name}: {'OK' if ok else 'FAILED'}")
+    return 0 if all(ok for _name, ok in results) else 1
 
 
 def cmd_self_update(args: argparse.Namespace) -> int:

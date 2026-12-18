@@ -1,11 +1,23 @@
 import ast
+import contextlib
+import io
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import omni.mappings as mappings_module
 from omni import backend
-from omni.cli import _normalize_argv, _update_steps, build_parser, install_argv, install_command, main
+from omni.cli import (
+    _normalize_argv,
+    _ollama_models,
+    _update_steps,
+    build_parser,
+    cmd_update,
+    install_argv,
+    install_command,
+    main,
+)
 from omni.detect import SystemInfo, is_repo_in_family, repo_family
 from omni.mappings import load_mappings, translate_with_mappings
 from omni.repology import summarize_packages
@@ -121,9 +133,106 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             package_managers=["pacman", "yay"],
             primary_manager="pacman",
         )
-        labels = [name for name, _cmd in _update_steps(info)]
-        self.assertIn("yay", labels)
-        self.assertNotIn("pacman", labels)
+        with mock.patch("omni.cli.shutil.which", return_value=False):
+            steps = _update_steps(info)
+        labels = [name for name, _cmds in steps]
+        all_cmds = [cmd for _name, cmds in steps for cmd in cmds]
+        self.assertIn("System update", labels)
+        self.assertIn(["yay", "-Syu"], all_cmds)
+        self.assertNotIn(["sudo", "pacman", "-Syu"], all_cmds)
+
+    def test_update_steps_optional_tools_off(self):
+        info = SystemInfo(
+            distro_family="arch",
+            package_managers=["pacman"],
+            primary_manager="pacman",
+        )
+        with mock.patch("omni.cli.shutil.which", return_value=False):
+            steps = _update_steps(info)
+        self.assertEqual([name for name, _cmds in steps], ["System update"])
+        self.assertEqual(steps[0][1], [["sudo", "pacman", "-Syu"]])
+
+    def test_update_steps_flatpak_scopes(self):
+        info = SystemInfo(
+            distro_family="unknown",
+            package_managers=[],
+            primary_manager=None,
+        )
+
+        def fake_which(tool):
+            return tool == "flatpak"
+
+        with mock.patch("omni.cli.shutil.which", side_effect=fake_which), mock.patch(
+            "omni.cli._flatpak_has_remotes", side_effect=lambda scope: scope == "--user"
+        ):
+            steps = _update_steps(info)
+        self.assertEqual([name for name, _cmds in steps], ["Flatpak User Packages"])
+        self.assertEqual(steps[0][1], [["flatpak", "update", "--user"]])
+
+    def test_ollama_models_parsing(self):
+        fake = types.SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "NAME              ID              SIZE    MODIFIED\n"
+                "llama3:latest     abc123          4.7 GB  2 days ago\n"
+                "qwen2.5:7b        def456          4.7 GB  3 days ago\n"
+            ),
+        )
+        with mock.patch("omni.cli.shutil.which", return_value=True), mock.patch(
+            "omni.cli.subprocess.run", return_value=fake
+        ):
+            self.assertEqual(_ollama_models(), ["llama3:latest", "qwen2.5:7b"])
+
+    def test_cmd_update_summary(self):
+        fake_steps = [
+            ("System update", [["fake-syscmd"]]),
+            ("pipx", [["pipx", "upgrade-all"]]),
+        ]
+
+        def fake_run(cmd, **_kwargs):
+            return types.SimpleNamespace(returncode=0)
+
+        buf = io.StringIO()
+        with mock.patch("omni.cli.detect_system", return_value=object()), mock.patch(
+            "omni.cli._update_steps", return_value=fake_steps
+        ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
+            "omni.cli._has_converted_installs", return_value=False
+        ), mock.patch(
+            "omni.cli.subprocess.run", side_effect=fake_run
+        ), contextlib.redirect_stdout(
+            buf
+        ):
+            rc = cmd_update(types.SimpleNamespace(yes=True))
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("Summary", out)
+        self.assertIn("System update: OK", out)
+        self.assertIn("pipx: OK", out)
+
+    def test_cmd_update_summary_failure_continues(self):
+        fake_steps = [
+            ("System update", [["fake-syscmd"]]),
+            ("pipx", [["pipx", "upgrade-all"]]),
+        ]
+
+        def fake_run(cmd, **_kwargs):
+            return types.SimpleNamespace(returncode=1 if cmd[0] == "fake-syscmd" else 0)
+
+        buf = io.StringIO()
+        with mock.patch("omni.cli.detect_system", return_value=object()), mock.patch(
+            "omni.cli._update_steps", return_value=fake_steps
+        ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
+            "omni.cli._has_converted_installs", return_value=False
+        ), mock.patch(
+            "omni.cli.subprocess.run", side_effect=fake_run
+        ), contextlib.redirect_stdout(
+            buf
+        ):
+            rc = cmd_update(types.SimpleNamespace(yes=True))
+        out = buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("System update: FAILED", out)
+        self.assertIn("pipx: OK", out)
 
     def test_simple_alias_syntax(self):
         self.assertEqual(_normalize_argv(["ripgrep"]), ["search", "ripgrep"])
