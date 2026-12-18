@@ -867,6 +867,256 @@ class TestConvertDebToArch(unittest.TestCase):
                 self.assertIn("postmaster:", aliases)
                 self.assertTrue(marker.exists(), "newaliases should have run")
 
+    def test_install_heredoc_not_indented(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "cat > /etc/foo/generated.conf <<EOF\n"
+                "Key=Value\n"
+                "EOF\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            # Heredoc terminator must be at column 0 in the .INSTALL function.
+            self.assertRegex(text, r"(?m)^OMNI_EOF$")
+            if shutil.which("bash"):
+                script_path = root / "check.sh"
+                script_path.write_text(text, encoding="utf-8")
+                result = subprocess.run(
+                    ["bash", "-n", str(script_path)], text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_user_group_parser_tolerances(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'adduser --system --group --home /usr/lib/dovecot --gecos "Dovecot mail server" \\\n'
+                "    --no-create-home --disabled-password --quiet dovecot || true\n"
+                'adduser --system --group --home /nonexistent --no-create-home --gecos "Dovecot login user" \\\n'
+                "    --disabled-password --quiet dovenull || true\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, _skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("groupadd -r dovecot", text)
+            self.assertIn("dovenull", text)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "if ! getent group ssl-cert >/dev/null; then\n"
+                "\taddgroup --quiet --system --force-badname ssl-cert\n"
+                "fi\n"
+                "make-ssl-cert generate-default-snakeoil\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, _skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("groupadd -r ssl-cert", text)
+            self.assertIn("generate-default-snakeoil", text)
+
+    def test_sslcert_postinst_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                ". /usr/share/debconf/confmodule\n"
+                "if ! getent group ssl-cert >/dev/null; then\n"
+                "\taddgroup --quiet --system --force-badname ssl-cert\n"
+                "fi\n"
+                "make-ssl-cert generate-default-snakeoil\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("create snakeoil certificate (Debian ssl-cert postinst equivalent)", text)
+            self.assertIn("make-ssl-cert generate-default-snakeoil", text)
+            self.assertIn("chmod 710 /etc/ssl/private", text)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for ssl-cert runtime test")
+    def test_sslcert_script_runtime(self):
+        script = convert_module._SSLCERT_SCRIPT
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bindir = root / "bin"
+            bindir.mkdir()
+            (bindir / "getent").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            (bindir / "getent").chmod(0o755)
+            (bindir / "groupadd").write_text(
+                '#!/bin/sh\ntouch "$OMNI_TEST_MARKER2"\n', encoding="utf-8"
+            )
+            (bindir / "groupadd").chmod(0o755)
+            (bindir / "make-ssl-cert").write_text(
+                "#!/bin/sh\n"
+                'touch "$OMNI_TEST_MARKER"\n'
+                'mkdir -p "$OMNI_TEST_ROOT/etc/ssl/certs" "$OMNI_TEST_ROOT/etc/ssl/private"\n'
+                ': > "$OMNI_TEST_ROOT/etc/ssl/certs/ssl-cert-snakeoil.pem"\n'
+                ': > "$OMNI_TEST_ROOT/etc/ssl/private/ssl-cert-snakeoil.key"\n',
+                encoding="utf-8",
+            )
+            (bindir / "make-ssl-cert").chmod(0o755)
+            private = root / "etc" / "ssl" / "private"
+            private.mkdir(parents=True)
+            marker = root / "make.called"
+            marker2 = root / "groupadd.called"
+            rewritten = script.replace(
+                "/usr/sbin/make-ssl-cert", f"{td}/bin/make-ssl-cert"
+            ).replace("/etc/ssl/private", f"{td}/etc/ssl/private")
+            env = dict(os.environ)
+            env["PATH"] = f"{bindir}:{env['PATH']}"
+            env["OMNI_TEST_ROOT"] = td
+            env["OMNI_TEST_MARKER"] = str(marker)
+            env["OMNI_TEST_MARKER2"] = str(marker2)
+            result = subprocess.run(
+                ["bash", "-c", rewritten], env=env, text=True, capture_output=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(marker.exists())
+            self.assertTrue(marker2.exists())
+            self.assertTrue((root / "etc" / "ssl" / "certs" / "ssl-cert-snakeoil.pem").exists())
+            self.assertEqual(os.stat(private).st_mode & 0o777, 0o710)
+
+    def test_exim4_postinst_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                ". /usr/share/debconf/confmodule\n"
+                'db_get exim4/dc_eximconfig_configtype || true\n'
+                "update-exim4.conf\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("configure Exim4 (Debian exim4-config postinst equivalent)", text)
+            self.assertIn("update-exim4.conf.conf", text)
+            self.assertIn("OMNI_DEBCONF_EXIM4_DC_EXIMCONFIG_CONFIGTYPE", text)
+            self.assertIn("Debian-exim", text)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for exim4 runtime test")
+    def test_exim4_script_runtime(self):
+        script = convert_module._EXIM4_SCRIPT
+        cases = [
+            ({}, "local", "mail_spool", True, None),
+            (
+                {
+                    "OMNI_DEBCONF_EXIM4_DC_EXIMCONFIG_CONFIGTYPE": "internet site; mail is sent and received directly using SMTP",
+                    "OMNI_DEBCONF_EXIM4_DC_SMARTHOST": "smtp.example.com",
+                    "OMNI_DEBCONF_EXIM4_MAILNAME": "mail.example.com",
+                    "OMNI_DEBCONF_EXIM4_DC_POSTMASTER": "admin@example.com; ops@example.com",
+                },
+                "internet",
+                "mail_spool",
+                True,
+                "root: admin@example.com,ops@example.com",
+            ),
+            (
+                {"OMNI_DEBCONF_EXIM4_DC_EXIMCONFIG_CONFIGTYPE": "no configuration at this time"},
+                "none",
+                "mail_spool",
+                False,
+                None,
+            ),
+        ]
+        for extra_env, expected_type, expected_delivery, expect_update, root_alias in cases:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bindir = root / "bin"
+                bindir.mkdir()
+                (bindir / "getent").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                (bindir / "getent").chmod(0o755)
+                marker = root / "update.called"
+                (bindir / "update-exim4.conf").write_text(
+                    '#!/bin/sh\ntouch "$OMNI_TEST_MARKER"\n'
+                    'printf "generated\\n" > "$OMNI_TEST_EXIMCONF"\n',
+                    encoding="utf-8",
+                )
+                (bindir / "update-exim4.conf").chmod(0o755)
+                rewritten = (
+                    script.replace("/usr/sbin/update-exim4.conf", f"{td}/bin/update-exim4.conf")
+                    .replace("/etc/exim4", f"{td}/etc/exim4")
+                    .replace("/etc/default", f"{td}/etc/default")
+                    .replace("/etc/aliases", f"{td}/etc/aliases")
+                    .replace("/etc/mailname", f"{td}/etc/mailname")
+                    .replace("/var/spool/exim4", f"{td}/var/spool/exim4")
+                )
+                env = dict(os.environ)
+                env["PATH"] = f"{bindir}:{env['PATH']}"
+                env["OMNI_TEST_MARKER"] = str(marker)
+                env["OMNI_TEST_EXIMCONF"] = f"{td}/etc/exim4/exim4.conf"
+                for key in list(env):
+                    if key.startswith("OMNI_DEBCONF_EXIM4"):
+                        env.pop(key)
+                env.update(extra_env)
+                result = subprocess.run(
+                    ["bash", "-c", rewritten], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                ue4cc = (root / "etc" / "exim4" / "update-exim4.conf.conf").read_text()
+                self.assertIn(f"dc_eximconfig_configtype='{expected_type}'", ue4cc)
+                self.assertIn(f"dc_localdelivery='{expected_delivery}'", ue4cc)
+                self.assertTrue((root / "etc" / "default" / "exim4").exists())
+                aliases = (root / "etc" / "aliases").read_text()
+                self.assertIn("mailer-daemon: postmaster", aliases)
+                self.assertIn("postmaster: root", aliases)
+                if root_alias is not None:
+                    self.assertIn(root_alias, aliases)
+                    self.assertEqual(
+                        (root / "etc" / "mailname").read_text().strip(),
+                        "mail.example.com",
+                    )
+                    self.assertIn("dc_smarthost='smtp.example.com'", ue4cc)
+                if expect_update:
+                    self.assertTrue(marker.exists())
+                else:
+                    self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for dovecot runtime test")
+    def test_dovecot_snakeoil_runtime(self):
+        script = convert_module._DOVECOT_SCRIPT
+        for preexisting_key in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                private = root / "etc" / "dovecot" / "private"
+                private.mkdir(parents=True)
+                (root / "etc" / "ssl" / "certs").mkdir(parents=True)
+                (root / "etc" / "ssl" / "certs" / "ssl-cert-snakeoil.pem").touch()
+                (root / "etc" / "ssl" / "private").mkdir(parents=True)
+                (root / "etc" / "ssl" / "private" / "ssl-cert-snakeoil.key").touch()
+                if preexisting_key:
+                    (private / "dovecot.key").touch()
+                rewritten = (
+                    script.replace("/etc/dovecot/private", f"{td}/etc/dovecot/private")
+                    .replace("/etc/ssl/certs", f"{td}/etc/ssl/certs")
+                    .replace("/etc/ssl/private", f"{td}/etc/ssl/private")
+                )
+                result = subprocess.run(
+                    ["bash", "-c", rewritten], text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(os.stat(private).st_mode & 0o777, 0o700)
+                if preexisting_key:
+                    self.assertFalse((private / "dovecot.pem").exists())
+                else:
+                    pem_link = private / "dovecot.pem"
+                    self.assertTrue(pem_link.is_symlink())
+                    self.assertTrue(os.readlink(pem_link).endswith("ssl-cert-snakeoil.pem"))
+                    self.assertTrue((private / "dovecot.key").is_symlink())
+
     def test_generated_config_porting(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
