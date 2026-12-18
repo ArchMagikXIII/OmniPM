@@ -183,6 +183,10 @@ class TestConvertDebToArch(unittest.TestCase):
         self.assertEqual(alts[0], ("libc6", ">=", "2.31"))
         deps, _unmapped = _map_dependency_field("libc6 (>= 2.31)", load_mappings())
         self.assertEqual(deps, ["glibc>=2.31"])
+        # Debian-infra-only deps are dropped (with an unmapped note), not mapped through.
+        deps, unmapped = _map_dependency_field("debconf (>= 0.5), openssl", load_mappings())
+        self.assertEqual(deps, ["openssl"])
+        self.assertIn("debconf", unmapped)
         # Debian soname packages map to the unversioned Arch library.
         deps, _unmapped = _map_dependency_field("libgit2-1.9 (>= 1.9.0)", load_mappings())
         self.assertEqual(deps, ["libgit2>=1.9.0"])
@@ -858,11 +862,14 @@ class TestConvertXbps(unittest.TestCase):
                     "arch": "x86_64",
                     "depend": ["glibc>=2.39", "ncurses"],
                 },
-                {"usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n"},
+                {
+                    "usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n",
+                    ".INSTALL": "post_install() {\n  echo installed-from-install\n}\npost_upgrade() {\n  echo upgraded $1\n}\npre_remove() {\n  echo $1\n}\n",
+                },
             )
             out_dir = root / "out"
             result = convert_arch_to_xbps_package(str(arch_pkg), out_dir=str(out_dir))
-            self.assertTrue(result.ok, result.error)
+            self.assertTrue(any("pre_remove" in n for n in result.notes))
             self.assertEqual(result.source_kind, "arch")
             self.assertEqual(result.pkgname, "test-pkg")
             self.assertEqual(result.arch, "x86_64")
@@ -887,6 +894,17 @@ class TestConvertXbps(unittest.TestCase):
             files_plist = plistlib.loads(files_raw)
             file_paths = [f["file"] for f in files_plist.get("files", [])]
             self.assertIn("/usr/bin/test-pkg", file_paths)
+            # .INSTALL translated to a guarded xbps INSTALL script; $1-only
+            # pre_remove was skipped, so no REMOVE script is generated.
+            self.assertIn("./INSTALL", listing)
+            self.assertNotIn("./REMOVE", listing)
+            install_raw = subprocess.run(
+                ["bsdtar", "-xOf", str(xbps_path), "./INSTALL"], capture_output=True, check=True
+            ).stdout.decode("utf-8", "ignore")
+            self.assertIn("echo installed-from-install", install_raw)
+            self.assertIn('if [ "$4" != yes ]', install_raw)
+            self.assertIn("echo upgraded 1.0-1", install_raw)
+            self.assertIn('if [ "$4" = yes ]', install_raw)
 
 
 class TestConvertedRemoval(unittest.TestCase):

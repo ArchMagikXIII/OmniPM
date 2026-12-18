@@ -290,11 +290,20 @@ def _map_one_arch_name(deb_name: str, mappings: Optional[Dict[str, object]] = No
     return [name]
 
 
+# Debian infrastructure packages with no Arch equivalent; mapping them
+# through would produce unresolvable depends, so they are dropped + noted.
+DEB_ONLY_DEPS = {"debconf", "debconf-i18n", "ucf", "dpkg", "init-system-helpers"}
+
+
 def _choose_arch_dep(alternatives: List[Tuple[str, str, str]], mappings) -> Tuple[Optional[str], List[str]]:
     """Return (formatted_arch_depend_or_None, unmapped_debian_names)."""
     unmapped: List[str] = []
     fallback: Optional[str] = None
     for deb_name, op, ver in alternatives:
+        _lower = deb_name.strip().lower()
+        if _lower in DEB_ONLY_DEPS or _lower.startswith("debconf"):
+            unmapped.append(deb_name)
+            continue
         candidates = _map_one_arch_name(deb_name, mappings)
         if not candidates:
             unmapped.append(deb_name)
@@ -3407,23 +3416,73 @@ def _convert_local_xbps_to_arch(xbps_path: str, out_dir: str, source_label: Opti
         return res
 
 
-def _arch_install_to_xbps_scripts(bodies: Dict[str, str]) -> Tuple[Optional[str], Optional[str]]:
-    """Build xbps INSTALL/REMOVE scripts from usable Arch .INSTALL bodies."""
+def _xbps_transform_body(body: str, func_name: str, new_version: str) -> Optional[str]:
+    """Transform one Arch .INSTALL body for xbps INSTALL/REMOVE scripts.
 
-    def _script(pre_bodies: List[str], post_bodies: List[str]) -> Optional[str]:
-        if not pre_bodies and not post_bodies:
+    xbps scripts receive $1=pre|post, $2=pkgname, $3=version, $4=update(yes/no).
+    Arch install-only bodies ($1==1) map to the ``$4 != yes`` guard; upgrade
+    bodies get $1 replaced by the literal new version; remove bodies treat
+    ``$1 -eq 1`` tests as true. Anything else referencing $1/$2 is unsafe.
+    """
+    text = body
+    if func_name in ("pre_upgrade", "post_upgrade"):
+        text = _DOLLAR1_RE.sub(new_version, text)
+        if _DOLLAR2_RE.search(text):
+            return None
+    elif func_name in ("pre_remove", "post_remove"):
+        text = _TEST_EQ1_RE.sub("true", text)
+        if _DOLLAR1_RE.search(text) or _DOLLAR2_RE.search(text):
+            return None
+    else:  # pre_install / post_install
+        text = _TEST_EQ1_RE.sub('[ "$4" != yes ]', text)
+        stripped = _TEST_EQ1_RE.sub("", text)
+        if _DOLLAR1_RE.search(stripped) or _DOLLAR2_RE.search(stripped):
+            return None
+    if _DOLLAR1_RE.search(text) and func_name in ("pre_upgrade", "post_upgrade"):
+        return None
+    return text
+
+
+def _arch_install_to_xbps_scripts(
+    bodies: Dict[str, str], new_version: str
+) -> Tuple[Optional[str], Optional[str], List[str]]:
+    """Build xbps INSTALL/REMOVE scripts from Arch .INSTALL bodies.
+
+    Returns (install_text, remove_text, skipped_function_names). Install-only
+    bodies are wrapped in ``$4 != yes`` guards and upgrade bodies in
+    ``$4 = yes`` guards, matching Arch's fresh-vs-upgrade distinction.
+    """
+
+    def _guarded(func_name: str, guard: Optional[str]) -> Optional[str]:
+        body = bodies.get(func_name)
+        if body is None or not body.strip() or _script_body_is_trivial(body):
+            return None
+        transformed = _xbps_transform_body(body, func_name, new_version)
+        if transformed is None:
+            return None
+        if guard is None:
+            return transformed
+        indented = "\n".join(
+            f"    {line}" if line.strip() else "" for line in transformed.splitlines()
+        )
+        return f'if [ "$4" {guard} ]; then\n{indented}\nfi'
+
+    def _script(pre_parts: List[str], post_parts: List[str]) -> Optional[str]:
+        pre_parts = [p for p in pre_parts if p]
+        post_parts = [p for p in post_parts if p]
+        if not pre_parts and not post_parts:
             return None
         lines = ["#!/bin/sh", 'case "$1" in']
-        if pre_bodies:
+        if pre_parts:
             lines.append("pre)")
-            for body in pre_bodies:
-                for body_line in body.splitlines():
+            for part in pre_parts:
+                for body_line in part.splitlines():
                     lines.append(f"    {body_line}" if body_line.strip() else "")
             lines.append("    ;;")
-        if post_bodies:
+        if post_parts:
             lines.append("post)")
-            for body in post_bodies:
-                for body_line in body.splitlines():
+            for part in post_parts:
+                for body_line in part.splitlines():
                     lines.append(f"    {body_line}" if body_line.strip() else "")
             lines.append("    ;;")
         lines.append("esac")
@@ -3431,14 +3490,21 @@ def _arch_install_to_xbps_scripts(bodies: Dict[str, str]) -> Tuple[Optional[str]
         return "\n".join(lines) + "\n"
 
     install_text = _script(
-        [bodies[k] for k in ("pre_install", "pre_upgrade") if k in bodies],
-        [bodies[k] for k in ("post_install", "post_upgrade") if k in bodies],
+        [_guarded("pre_install", "!= yes"), _guarded("pre_upgrade", "= yes")],
+        [_guarded("post_install", "!= yes"), _guarded("post_upgrade", "= yes")],
     )
     remove_text = _script(
-        [bodies["pre_remove"]] if "pre_remove" in bodies else [],
-        [bodies["post_remove"]] if "post_remove" in bodies else [],
+        [_guarded("pre_remove", "!= yes")],
+        [_guarded("post_remove", "!= yes")],
     )
-    return install_text, remove_text
+    skipped: List[str] = []
+    for func_name in ("pre_install", "post_install", "pre_upgrade", "post_upgrade", "pre_remove", "post_remove"):
+        body = bodies.get(func_name)
+        if body is None or not body.strip() or _script_body_is_trivial(body):
+            continue
+        if _xbps_transform_body(body, func_name, new_version) is None:
+            skipped.append(func_name)
+    return install_text, remove_text, sorted(skipped)
 
 
 def _elf_needed_sonames(path: str) -> List[str]:
@@ -3753,8 +3819,9 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
         if os.path.exists(install_script) and os.path.getsize(install_script) > 0:
             with open(install_script, "r", encoding="utf-8", errors="ignore") as fh:
                 install_bodies = _parse_arch_install_script(fh.read())
-            usable_bodies, skipped_funcs = _usable_install_bodies(install_bodies)
-            install_text, remove_text = _arch_install_to_xbps_scripts(usable_bodies)
+            install_text, remove_text, skipped_funcs = _arch_install_to_xbps_scripts(
+                install_bodies, raw_version
+            )
             if install_text or remove_text:
                 res.notes.append("Translated Arch .INSTALL functions to xbps INSTALL/REMOVE scripts.")
             if skipped_funcs:
