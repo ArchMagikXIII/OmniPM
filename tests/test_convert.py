@@ -1293,6 +1293,125 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertNotIn("chmod 0640", text)
             self.assertNotIn("ucfr", text)
 
+    def test_generated_config_touch_passthrough(self):
+        body = (
+            "#!/bin/sh\nset -e\n"
+            'case "$1" in\n'
+            "    configure)\n"
+            "       LOG=/var/log/fail2ban.log\n"
+            "       touch $LOG\n"
+            "       chown root:adm ${LOG}* || true\n"
+            "       chmod 640 ${LOG}* || true\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        script = convert_module._generated_config_script(body)
+        self.assertIsNotNone(script)
+        self.assertIn("touch /var/log/fail2ban.log", script)
+        self.assertIn("chown root:adm /var/log/fail2ban.log* || true", script)
+        self.assertIn("chmod 640 /var/log/fail2ban.log* || true", script)
+        self.assertNotIn("$LOG", script)
+        if shutil.which("bash"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "var" / "log").mkdir(parents=True)
+                rewritten = script.replace(
+                    "/var/log/fail2ban.log", f"{td}/var/log/fail2ban.log"
+                )
+                result = subprocess.run(
+                    ["bash", "-c", rewritten], text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                log_path = root / "var" / "log" / "fail2ban.log"
+                self.assertTrue(log_path.exists())
+                self.assertEqual(os.stat(log_path).st_mode & 0o777, 0o640)
+
+    def test_ufw_postinst_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                ". /usr/share/debconf/confmodule\n"
+                "db_get ufw/enable\n"
+                'enabled="$RET"\n'
+                "db_get ufw/allow_known_ports\n"
+                'sed -i "s/^ENABLED=.*/ENABLED=no/" /etc/ufw/ufw.conf\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("configure UFW (Debian ufw postinst equivalent)", text)
+            self.assertIn("OMNI_DEBCONF_UFW_ENABLE", text)
+            self.assertIn("user.rules user6.rules", text)
+            self.assertIn("ufw app update all", text)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for ufw runtime test")
+    def test_ufw_script_runtime(self):
+        script = convert_module._UFW_SCRIPT
+        cases = [
+            ({}, "ENABLED=no", []),
+            (
+                {
+                    "OMNI_DEBCONF_UFW_ENABLE": "true",
+                    "OMNI_DEBCONF_UFW_ALLOW_KNOWN_PORTS": "SSH, HTTPS",
+                    "OMNI_DEBCONF_UFW_ALLOW_CUSTOM_PORTS": "8080/tcp",
+                },
+                "ENABLED=yes",
+                ["allow 22/tcp", "allow 443/tcp", "allow 8080/tcp"],
+            ),
+        ]
+        for extra_env, expected_enabled, expected_calls in cases:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                share_iptables = root / "share" / "ufw" / "iptables"
+                share_iptables.mkdir(parents=True)
+                for name in ("user.rules", "user6.rules"):
+                    (share_iptables / name).write_text("# template\n", encoding="utf-8")
+                (root / "share" / "ufw" / "before.init").write_text("# init\n", encoding="utf-8")
+                (root / "share" / "ufw" / "after.init").write_text("# init\n", encoding="utf-8")
+                (root / "share" / "ufw" / "ufw.conf").write_text(
+                    "ENABLED=no\nLOGLEVEL=low\n", encoding="utf-8"
+                )
+                etc_ufw = root / "etc" / "ufw"
+                etc_ufw.mkdir(parents=True)
+                before_rules = etc_ufw / "before.rules"
+                before_rules.write_text("# rules\n", encoding="utf-8")
+                before_rules.chmod(0o644)
+                bindir = root / "bin"
+                bindir.mkdir()
+                log_file = root / "ufw.calls"
+                stub = bindir / "ufw"
+                stub.write_text(
+                    '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$OMNI_TEST_LOG"\n',
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                rewritten = script.replace(
+                    "/usr/share/ufw", f"{td}/share/ufw"
+                ).replace("/etc/ufw", f"{td}/etc/ufw")
+                env = dict(os.environ)
+                env["PATH"] = f"{bindir}:{env['PATH']}"
+                env["OMNI_TEST_LOG"] = str(log_file)
+                for key in list(env):
+                    if key.startswith("OMNI_DEBCONF_UFW"):
+                        env.pop(key)
+                env.update(extra_env)
+                result = subprocess.run(
+                    ["bash", "-c", rewritten], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((etc_ufw / "user.rules").exists())
+                self.assertTrue((etc_ufw / "before.init").exists())
+                self.assertEqual(os.stat(before_rules).st_mode & 0o777, 0o640)
+                conf = (etc_ufw / "ufw.conf").read_text()
+                self.assertIn(expected_enabled, conf)
+                calls = log_file.read_text() if log_file.exists() else ""
+                self.assertIn("app update all", calls)
+                for expected_call in expected_calls:
+                    self.assertIn(expected_call, calls)
+
     def test_generated_config_porting(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
