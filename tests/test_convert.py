@@ -1920,6 +1920,33 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertEqual(skipped, [])
             self.assertEqual(trivial, ["postrm"])
 
+    def test_tmpfiles_postinst_is_ported(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] ; then\n'
+                '\tif [ -x "$(command -v systemd-tmpfiles)" ]; then\n'
+                '\t\tsystemd-tmpfiles ${DPKG_ROOT:+--root="$DPKG_ROOT"} --create tmux.conf || true\n'
+                "\tfi\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(td)
+            self.assertEqual(kept, ["postinst"])
+            self.assertEqual(skipped, [])
+            self.assertIn("post_install()", text)
+            self.assertIn("systemd-tmpfiles --create tmux.conf", text)
+            self.assertNotIn("DPKG_ROOT:+--root", text)
+
+    def test_tmpfiles_script_skips_bare_create(self):
+        self.assertIsNone(
+            convert_module._tmpfiles_script("systemd-tmpfiles --create --exclude-prefix=/dev\n")
+        )
+        out = convert_module._tmpfiles_script(
+            "systemd-tmpfiles ${DPKG_ROOT:+--root=\"$DPKG_ROOT\"} --create a.conf b.conf || true\n"
+        )
+        self.assertIn("systemd-tmpfiles --create a.conf b.conf", out)
+
     def test_is_deb_input(self):
         self.assertTrue(_is_deb_input("https://example.com/x.deb?dl=1"))
         self.assertTrue(_is_deb_input("/tmp/x.deb"))
