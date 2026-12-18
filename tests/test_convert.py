@@ -20,6 +20,7 @@ from omni.convert import (
     _choose_debian_entry,
     _elf_needed_sonames,
     _elf_soname,
+    _generated_config_script,
     _map_dependency_field,
     _map_rpm_dependencies,
     _parse_arch_desc,
@@ -394,6 +395,7 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIsNotNone(text)
             self.assertIn("/usr/lib/postgresql/17/bin/initdb", text)
             self.assertIn("--auth-host=scram-sha-256", text)
+            self.assertIn("--locale=C.UTF-8 --encoding=UTF8", text)
             self.assertIn("getent passwd postgres", text)
             self.assertIn("pg_upgrade", text)
             self.assertIn("PG_VERSION", text)
@@ -471,6 +473,106 @@ class TestConvertDebToArch(unittest.TestCase):
                 text,
             )
             self.assertNotIn("$AREA", text)
+
+    def test_generated_config_dynamic_debconf_question(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'db_get tzdata/Areas && AREA="$RET"\n'
+                'db_get "tzdata/Zones/$AREA" && ZONE="$RET"\n'
+                'TIMEZONE="$AREA/$ZONE"\n'
+                'ln -nsf "/usr/share/zoneinfo/$TIMEZONE" "$DPKG_ROOT/etc/localtime.dpkg-new" && \\\n'
+                '\tmv -f "$DPKG_ROOT/etc/localtime.dpkg-new" "$DPKG_ROOT/etc/localtime"\n'
+                'echo "$TIMEZONE" > "$DPKG_ROOT/etc/timezone"\n',
+                encoding="utf-8",
+            )
+            (root / "templates").write_text(
+                "Template: tzdata/Areas\nType: string\nDefault: Etc\nDescription: area?\n\n"
+                "Template: tzdata/Zones/Etc\nType: string\nDefault: UTC\nDescription: zone?\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn('AREA="${OMNI_DEBCONF_TZDATA_AREAS:-Etc}"', text)
+            self.assertIn('_omni_q_zone="OMNI_DEBCONF_TZDATA_ZONES_${AREA^^}"', text)
+            self.assertIn('ZONE="${!_omni_q_zone:-UTC}"', text)
+            self.assertIn(
+                'echo "${OMNI_DEBCONF_TZDATA_AREAS:-Etc}/$ZONE" > /etc/timezone',
+                text,
+            )
+            self.assertIn(
+                'ln -nsf "/usr/share/zoneinfo/${OMNI_DEBCONF_TZDATA_AREAS:-Etc}/$ZONE" "/etc/localtime.dpkg-new"',
+                text,
+            )
+            self.assertIn('mv -f "/etc/localtime.dpkg-new" "/etc/localtime"', text)
+            self.assertIn('if [ ! -e "/etc/localtime" ] && [ ! -L "/etc/localtime" ]; then', text)
+            self.assertNotIn("$DPKG_ROOT", text)
+            self.assertNotIn("$TIMEZONE", text)
+
+    def test_generated_config_literal_debconf_defaults(self):
+        # tzdata shape: no Template defaults; the postinst's own literal
+        # assignments before db_get provide the fallback answers.
+        body = (
+            "#!/bin/sh\nset -e\n"
+            "AREA=Etc\nZONE=UTC\n"
+            'db_get tzdata/Areas && AREA="$RET"\n'
+            'db_get "tzdata/Zones/$AREA" && ZONE="$RET"\n'
+            'TIMEZONE="$AREA/$ZONE"\n'
+            'echo "$TIMEZONE" > "$DPKG_ROOT/etc/timezone"\n'
+        )
+        script = _generated_config_script(body, defaults={})
+        self.assertIsNotNone(script)
+        self.assertIn('AREA="${OMNI_DEBCONF_TZDATA_AREAS:-Etc}"', script)
+        self.assertIn('ZONE="${!_omni_q_zone:-UTC}"', script)
+        self.assertIn(
+            'echo "${OMNI_DEBCONF_TZDATA_AREAS:-Etc}/$ZONE" > /etc/timezone',
+            script,
+        )
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for dynamic debconf runtime test")
+    def test_generated_config_dynamic_runtime(self):
+        body = (
+            "#!/bin/sh\nset -e\n"
+            'db_get tzdata/Areas && AREA="$RET"\n'
+            'db_get "tzdata/Zones/$AREA" && ZONE="$RET"\n'
+            'TIMEZONE="$AREA/$ZONE"\n'
+            'ln -nsf "/usr/share/zoneinfo/$TIMEZONE" "$DPKG_ROOT/etc/localtime.dpkg-new" && \\\n'
+            'mv -f "$DPKG_ROOT/etc/localtime.dpkg-new" "$DPKG_ROOT/etc/localtime"\n'
+            'echo "$TIMEZONE" > "$DPKG_ROOT/etc/timezone"\n'
+        )
+        script = _generated_config_script(
+            body, defaults={"tzdata/Areas": "Etc", "tzdata/Zones/Etc": "UTC"}
+        )
+        self.assertIsNotNone(script)
+        cases = [
+            ({}, "Etc/UTC"),
+            (
+                {
+                    "OMNI_DEBCONF_TZDATA_AREAS": "Europe",
+                    "OMNI_DEBCONF_TZDATA_ZONES_EUROPE": "Berlin",
+                },
+                "Europe/Berlin",
+            ),
+        ]
+        for extra_env, expected_tz in cases:
+            with tempfile.TemporaryDirectory() as td:
+                rewritten = (
+                    script.replace("/etc/localtime.dpkg-new", f"{td}/localtime.dpkg-new")
+                    .replace("/etc/localtime", f"{td}/localtime")
+                    .replace("/etc/timezone", f"{td}/timezone")
+                )
+                env = dict(os.environ)
+                env.update(extra_env)
+                result = subprocess.run(
+                    ["bash", "-c", rewritten], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(Path(f"{td}/timezone").read_text().strip(), expected_tz)
+                self.assertEqual(
+                    os.readlink(f"{td}/localtime"), f"/usr/share/zoneinfo/{expected_tz}"
+                )
 
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")

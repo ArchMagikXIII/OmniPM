@@ -1303,7 +1303,7 @@ def _postgresql_init_script(pkgname: str) -> str:
         "fi\n"
         "if [ ! -s /var/lib/postgres/data/PG_VERSION ]; then\n"
         "    install -dm700 -o postgres -g postgres /var/lib/postgres/data\n"
-        f'    su postgres -s /bin/bash -c "{bindir}/initdb -D /var/lib/postgres/data --auth-local=peer --auth-host=scram-sha-256" >/dev/null 2>&1 || true\n'
+        f'    su postgres -s /bin/bash -c "{bindir}/initdb -D /var/lib/postgres/data --locale=C.UTF-8 --encoding=UTF8 --auth-local=peer --auth-host=scram-sha-256" >/dev/null 2>&1 || true\n'
         "fi\n"
         "# Upgrade an existing cluster when its catalog version differs from this package's server.\n"
         "if [ -s /var/lib/postgres/data/PG_VERSION ]; then\n"
@@ -1313,7 +1313,7 @@ def _postgresql_init_script(pkgname: str) -> str:
         "        systemctl stop postgresql >/dev/null 2>&1 || true\n"
         "        _omni_tmp=$(mktemp -d)\n"
         "        chown postgres:postgres \"$_omni_tmp\" || true\n"
-        f"        su postgres -s /bin/bash -c \"{bindir}/initdb -D '$_omni_tmp' --auth-local=peer --auth-host=scram-sha-256\" >/dev/null 2>&1 || true\n"
+        f"        su postgres -s /bin/bash -c \"{bindir}/initdb -D '$_omni_tmp' --locale=C.UTF-8 --encoding=UTF8 --auth-local=peer --auth-host=scram-sha-256\" >/dev/null 2>&1 || true\n"
         f"        su postgres -s /bin/bash -c \"{bindir}/pg_upgrade --old-datadir=/var/lib/postgres/data --new-datadir='$_omni_tmp' --old-bindir=/usr/lib/postgresql/$_omni_cur/bin --new-bindir={bindir}\" >/dev/null 2>&1 || true\n"
         '        if [ -s "$_omni_tmp/PG_VERSION" ]; then\n'
         '            mv /var/lib/postgres/data "/var/lib/postgres/data.bak-$_omni_cur"\n'
@@ -1458,9 +1458,13 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
     """
     import shlex as _shlex
 
-    defaults = defaults or {}
+    defaults = dict(defaults or {})
     joined = body.replace("\\\n", " ")
     variables: Dict[str, str] = {}
+    # Last plain-literal value assigned to each var; used as the fallback
+    # debconf default when a question has no Default: in the templates file
+    # (e.g. tzdata postinst: AREA=Etc / ZONE=UTC before the db_get calls).
+    literal_vars: Dict[str, str] = {}
     debconf_vars: Dict[str, str] = {}
     composite_vars: Dict[str, str] = {}
     mktemp_vars: set[str] = set()
@@ -1472,6 +1476,80 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
     def _env_name(question: str) -> str:
         return "OMNI_DEBCONF_" + re.sub(r"[^A-Za-z0-9]+", "_", question).strip("_").upper()
 
+    def _strip_dpkg_root(path: str) -> str:
+        return re.sub(r"^\$\{?DPKG_ROOT\}?/", "/", path)
+
+    def _dq(value: str) -> str:
+        """Double-quote a value for generated script, keeping $ expansions live."""
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`")
+        return '"' + escaped + '"'
+
+    dyn_lines: List[str] = []
+    dyn_done: set[str] = set()
+    dyn_assigned: set[str] = set()
+
+    def _static_question(question_template: str) -> str:
+        """Expand a dynamic question template with known component defaults.
+
+        Returns "" when any component question/default is unknown.
+        """
+        static_q = question_template
+        for comp in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", question_template):
+            comp_q = debconf_vars.get(comp)
+            if not comp_q or "$" in comp_q or comp_q not in defaults:
+                return ""
+            static_q = static_q.replace("${" + comp + "}", defaults[comp_q])
+            static_q = static_q.replace("$" + comp, defaults[comp_q])
+        return static_q
+
+    def _note_debconf(var: str, question: str) -> None:
+        """Record a debconf-answer variable, seeding its default if known."""
+        debconf_vars[var] = question
+        lit = literal_vars.get(var)
+        if not lit:
+            return
+        if "$" not in question:
+            defaults.setdefault(question, lit)
+        else:
+            static_q = _static_question(question)
+            if static_q:
+                defaults.setdefault(static_q, lit)
+
+    def _register_dynamic(var: str, question_template: str) -> None:
+        """Register preamble lines for a debconf var with a dynamic question name."""
+        if var in dyn_done:
+            return
+        dyn_done.add(var)
+        # Component variables first (their env assignments must precede use).
+        for comp in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", question_template):
+            comp_q = debconf_vars.get(comp)
+            if comp_q and "$" not in comp_q and comp not in dyn_assigned:
+                dyn_lines.append(
+                    f'{comp}="${{{_env_name(comp_q)}:-{defaults.get(comp_q, "")}}}"'
+                )
+                dyn_assigned.add(comp)
+        # Build runtime env-var name expression, e.g. OMNI_DEBCONF_TZDATA_ZONES_${AREA}
+        expr_parts: List[str] = []
+        for segment in re.split(r"(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)", question_template):
+            if not segment:
+                continue
+            var_match = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", segment)
+            if var_match:
+                # Uppercase at runtime so the computed env name matches the
+                # static naming convention (e.g. ..._ZONES_EUROPE).
+                expr_parts.append("${" + var_match.group(1) + "^^}")
+            else:
+                cleaned = re.sub(r"[^A-Za-z0-9]+", "_", segment).strip("_").upper()
+                if cleaned:
+                    expr_parts.append(cleaned)
+        q_var = f"_omni_q_{var.lower()}"
+        dyn_lines.append(f'{q_var}="OMNI_DEBCONF_' + "_".join(expr_parts) + '"')
+        # Default via static expansion of the template when possible,
+        # falling back to the variable's last literal assignment.
+        static_q = _static_question(question_template)
+        default = (defaults.get(static_q, "") if static_q else "") or literal_vars.get(var, "")
+        dyn_lines.append(f'{var}="${{{"!" + q_var}:-{default}}}"')
+
     def _subst_text(text: str, *, keep_composite: bool = False) -> Optional[str]:
         if "$(" in text:
             return None
@@ -1481,6 +1559,9 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
             question = debconf_vars.get(var)
             if question is None and var == "RET":
                 question = pending_question
+            if question is not None and "$" in question:
+                _register_dynamic(var, question)
+                return "$" + var
             if question is not None:
                 return "${" + _env_name(question) + ":-" + defaults.get(question, "") + "}"
             if var in variables:
@@ -1524,6 +1605,8 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
                 if resolved is not None:
                     variables[var_name] = resolved
                     composite_vars.pop(var_name, None)
+                    if "$" not in resolved and "`" not in resolved:
+                        literal_vars[var_name] = resolved
                 else:
                     kept = _subst_text(raw_val, keep_composite=True)
                     if kept is not None and re.search(r"\$[A-Za-z_]", kept):
@@ -1535,7 +1618,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
                         variables.pop(var_name, None)
                         composite_vars.pop(var_name, None)
             if pending_question and re.search(r"\$\{?RET\}?$", val.strip('"')):
-                debconf_vars[var_name] = pending_question
+                _note_debconf(var_name, pending_question)
                 pending_question = None
             continue
         try:
@@ -1546,6 +1629,12 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
             continue
         if tokens[0] == "db_get" and len(tokens) >= 2:
             pending_question = tokens[1]
+            # Handle compound lines like: db_get q && VAR="$RET"
+            for tok in tokens[2:]:
+                m_ret = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)=\"?\$\{?RET\}?\"?$', tok)
+                if m_ret:
+                    _note_debconf(m_ret.group(1), pending_question)
+                    pending_question = None
             continue
         # Heredoc config generation: cat > <dst> <<EOF
         heredoc_match = re.match(
@@ -1568,6 +1657,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
             dst_var_match = re.match(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$", dst_raw)
             if dst_var_match and dst_var_match.group(1) in mktemp_vars:
                 continue  # owned by the debconf template port
+            dst_raw = _strip_dpkg_root(dst_raw)
             dst = _subst_text(dst_raw)
             if dst is None or not dst.startswith("/"):
                 continue
@@ -1593,6 +1683,57 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
             block.append("OMNI_EOF")
             blocks.append(block)
             continue
+        # Temp-symlink rename pattern: ln -nsf <src> <tmp> && mv -f <tmp> <dst>
+        # (e.g. tzdata's /etc/localtime handling). Ported as an
+        # install-if-absent block so a converted package never clobbers an
+        # existing host configuration file/symlink.
+        if tokens[0] == "ln":
+            _flush_echo_group()
+            try:
+                and_idx = tokens.index("&&")
+            except ValueError:
+                and_idx = len(tokens)
+            ln_tokens = tokens[1:and_idx]
+            tail_tokens = tokens[and_idx + 1 :] if and_idx < len(tokens) else []
+            ln_flags = "".join(t.lstrip("-") for t in ln_tokens if t.startswith("-"))
+            ln_args = [t for t in ln_tokens if not t.startswith("-")]
+            if (
+                "s" in ln_flags
+                and "f" in ln_flags
+                and len(ln_args) == 2
+                and tail_tokens
+                and tail_tokens[0] == "mv"
+            ):
+                mv_args = [t for t in tail_tokens[1:] if not t.startswith("-")]
+                src_raw = _strip_dpkg_root(ln_args[0])
+                tmp_raw = _strip_dpkg_root(ln_args[1])
+                mv_src_raw = _strip_dpkg_root(mv_args[0]) if mv_args else ""
+                mv_dst_raw = _strip_dpkg_root(mv_args[1]) if len(mv_args) == 2 else ""
+                if len(mv_args) == 2 and mv_src_raw == tmp_raw:
+                    src = _subst_text(src_raw, keep_composite=True)
+                    tmp = _subst_text(tmp_raw, keep_composite=True)
+                    final = _subst_text(mv_dst_raw, keep_composite=True)
+                    if (
+                        src is not None
+                        and tmp is not None
+                        and final is not None
+                        and tmp.startswith("/")
+                        and final.startswith("/")
+                        and "`" not in src
+                        and "`" not in tmp
+                        and "`" not in final
+                    ):
+                        block = [
+                            f"if [ ! -e {_dq(final)} ] && [ ! -L {_dq(final)} ]; then"
+                        ]
+                        parent = os.path.dirname(tmp)
+                        if parent and parent != "/":
+                            block.append(f"    mkdir -p {_dq(parent)}")
+                        block.append(f"    ln -nsf {_dq(src)} {_dq(tmp)}")
+                        block.append(f"    mv -f {_dq(tmp)} {_dq(final)}")
+                        block.append("fi")
+                        blocks.append(block)
+            continue
         # Echo chains building a config file.
         echo_match = re.match(r"^(echo|printf)\s+(.+?)\s*(>>?)\s*(\S+)\s*$", line)
         if echo_match:
@@ -1600,7 +1741,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
             dst_var_match = re.match(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$", echo_dst_raw)
             if dst_var_match and dst_var_match.group(1) in mktemp_vars:
                 continue  # owned by the debconf template port
-            dst = _subst_text(echo_dst_raw)
+            dst = _subst_text(_strip_dpkg_root(echo_dst_raw))
             if dst is None or not dst.startswith("/"):
                 _flush_echo_group()
                 continue
@@ -1619,6 +1760,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
         return None
     header = "# Generated by OmniPM: generated config files ported from Debian postinst (other commands dropped)"
     flat: List[str] = [header]
+    flat.extend(dyn_lines)
     for var_name, template in composite_vars.items():
         flat.append(f'{var_name}="{template}"')
     for block in blocks:
