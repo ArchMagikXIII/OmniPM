@@ -353,12 +353,16 @@ class TestConvertDebToArch(unittest.TestCase):
                 'if [ "$RET" != true ]; then\n'
                 "    sed -i 's/^X refused/X yes/' \"$new_config\"\n"
                 "fi\n"
+                "db_get foo/mode\n"
+                'mode="$RET"\n'
+                "sed -i \"s/^Mode .*/Mode $mode/\" \"$new_config\"\n"
                 "ucf --three-way \"$new_config\" /etc/foo/foo.conf\n"
                 "ucfr foo /etc/foo.conf\n",
                 encoding="utf-8",
             )
             (root / "templates").write_text(
-                "Template: foo/bar\nType: boolean\nDefault: true\nDescription: test?\n",
+                "Template: foo/bar\nType: boolean\nDefault: true\nDescription: test?\n\n"
+                "Template: foo/mode\nType: string\nDefault: custom\nDescription: mode?\n",
                 encoding="utf-8",
             )
             text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
@@ -367,6 +371,8 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("OMNI_DEBCONF_FOO_BAR", text)
             self.assertIn('test -e /etc/foo/foo.conf || cp "$_tmp" /etc/foo/foo.conf', text)
             self.assertIn("sed -i", text)
+            self.assertIn("OMNI_DEBCONF_FOO_MODE:-custom", text)
+            self.assertNotIn("$mode", text)
             self.assertNotIn("conditional edits dropped", text)
 
     def test_postgresql_configure_version_porting(self):
@@ -388,6 +394,8 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIsNotNone(text)
             self.assertIn("/usr/lib/postgresql/17/bin/initdb", text)
             self.assertIn("getent passwd postgres", text)
+            self.assertIn("pg_upgrade", text)
+            self.assertIn("PG_VERSION", text)
 
     def test_mariadb_install_db_porting(self):
         with tempfile.TemporaryDirectory() as td:
@@ -405,6 +413,8 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIsNotNone(text)
             self.assertIn("mariadb-install-db", text)
             self.assertIn("/var/lib/mysql/mysql", text)
+            self.assertIn("mariadb-upgrade", text)
+            self.assertIn("_omni_had_db", text)
             self.assertIn("systemctl try-restart mariadb.service", text)
 
     def test_dependency_parsing_and_version_sanitize(self):

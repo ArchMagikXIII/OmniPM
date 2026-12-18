@@ -1085,9 +1085,9 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
     variables: Dict[str, str] = {}
     templates: Dict[str, str] = {}
     installs: List[Tuple[str, str]] = []
-    # (env_name, default, op, [sed lines]) for ported conditional blocks
-    cond_blocks: List[Tuple[str, str, str, List[str]]] = []
-    cond_stack: List[Optional[Tuple[str, str, str, List[str]]]] = []
+    # (env_name, default, op, rhs, [lines]) for ported conditional blocks
+    cond_blocks: List[Tuple[str, str, str, str, List[str]]] = []
+    cond_stack: List[Optional[Tuple[str, str, str, str, List[str]]]] = []
     unconditional_seds: List[str] = []
     dropped_conditional_edits = False
     pending_question: Optional[str] = None
@@ -1102,6 +1102,20 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
 
     def _env_name(question: str) -> str:
         return "OMNI_DEBCONF_" + re.sub(r"[^A-Za-z0-9]+", "_", question).strip("_").upper()
+
+    def _env_subst(text: str) -> str:
+        """Replace debconf-answer variables with env-var expansions."""
+
+        def _repl(m: "re.Match[str]") -> str:
+            var = m.group(1) or m.group(2)
+            question = debconf_vars.get(var)
+            if question is None and var == "RET":
+                question = pending_question
+            if question is None:
+                return m.group(0)
+            return "${" + _env_name(question) + ":-" + defaults.get(question, "") + "}"
+
+        return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _repl, text)
 
     for raw_line in joined.splitlines():
         line = raw_line.strip()
@@ -1136,24 +1150,29 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
             continue
         # Conditional guards on debconf answers.
         cond_match = re.match(
-            r'^if\s+\[\s*"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"?\s*(!=|=)\s*"?true"?\s*\]\s*;?\s*then\s*$',
+            r'^if\s+\[\s*"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"?\s*(!=|=)\s*"?([^"\]]+?)"?\s*\]\s*;?\s*then\s*$',
             line,
         )
         if cond_match:
-            cond_var, cond_op = cond_match.group(1), cond_match.group(2)
+            cond_var, cond_op, cond_rhs = cond_match.group(1), cond_match.group(2), cond_match.group(3).strip()
             question = debconf_vars.get(cond_var)
             if question is None and cond_var == "RET":
                 question = pending_question
             if question:
-                default = defaults.get(question) or ("true" if cond_op == "!=" else "false")
-                cond_stack.append((_env_name(question), default, cond_op, []))
+                if question in defaults:
+                    default = defaults[question]
+                elif cond_rhs == "true":
+                    default = "true" if cond_op == "!=" else "false"
+                else:
+                    default = ""
+                cond_stack.append((_env_name(question), default, cond_op, cond_rhs, []))
             else:
                 cond_stack.append(None)
             continue
         if line == "fi":
             if cond_stack:
                 finished = cond_stack.pop()
-                if finished is not None and finished[3]:
+                if finished is not None and finished[4]:
                     cond_blocks.append(finished)
             continue
         tokens = [_subst(tok) for tok in tokens]
@@ -1165,6 +1184,23 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
             if m_var and m_var.group(1) in mktemp_vars:
                 templates[m_var.group(1)] = positional[-2]
             continue
+        # echo/printf appends to a mktemp var (config line generation).
+        if tokens[0] in ("echo", "printf") and any(
+            re.search(r"\$\{?" + re.escape(v) + r"\}?(?![A-Za-z0-9_])", tok)
+            for tok in tokens
+            for v in mktemp_vars
+        ) and (">>" in line or re.search(r">\s*\"?\$", line)):
+            gen_line = line
+            for v in mktemp_vars:
+                gen_line = re.sub(r"\$\{" + re.escape(v) + r"\}|\$" + re.escape(v) + r"(?![A-Za-z0-9_])", "$_tmp", gen_line)
+            gen_line = _env_subst(gen_line)
+            if cond_stack and cond_stack[-1] is not None:
+                cond_stack[-1][4].append(gen_line)
+            elif cond_stack:
+                dropped_conditional_edits = True
+            else:
+                unconditional_seds.append(gen_line)
+            continue
         # sed edits on a mktemp var.
         if tokens[0] == "sed" and any(
             re.search(r"\$\{?" + re.escape(v) + r"\}?(?![A-Za-z0-9_])", tok)
@@ -1174,8 +1210,9 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
             sed_line = line
             for v in mktemp_vars:
                 sed_line = re.sub(r"\$\{" + re.escape(v) + r"\}|\$" + re.escape(v) + r"(?![A-Za-z0-9_])", "$_tmp", sed_line)
+            sed_line = _env_subst(sed_line)
             if cond_stack and cond_stack[-1] is not None:
-                cond_stack[-1][3].append(sed_line)
+                cond_stack[-1][4].append(sed_line)
             elif cond_stack:
                 dropped_conditional_edits = True
             else:
@@ -1234,8 +1271,8 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
         ]
         for sed_line in unconditional_seds:
             lines.append(sed_line)
-        for env_name, default, op, sed_lines in cond_blocks:
-            lines.append(f'if [ "${{{env_name}:-{default}}}" {op} true ]; then')
+        for env_name, default, op, rhs, sed_lines in cond_blocks:
+            lines.append(f'if [ "${{{env_name}:-{default}}}" {op} {_shlex.quote(rhs)} ]; then')
             for sed_line in sed_lines:
                 lines.append(f"    {sed_line}")
             lines.append("fi")
@@ -1267,6 +1304,22 @@ def _postgresql_init_script(pkgname: str) -> str:
         "if [ ! -s /var/lib/postgres/data/PG_VERSION ]; then\n"
         "    install -dm700 -o postgres -g postgres /var/lib/postgres/data\n"
         f'    su postgres -s /bin/bash -c "{bindir}/initdb -D /var/lib/postgres/data" >/dev/null 2>&1 || true\n'
+        "fi\n"
+        "# Upgrade an existing cluster when its catalog version differs from this package's server.\n"
+        "if [ -s /var/lib/postgres/data/PG_VERSION ]; then\n"
+        "    _omni_cur=$(cat /var/lib/postgres/data/PG_VERSION)\n"
+        f"    _omni_new=$({bindir}/postgres --version | sed -n 's/.*PostgreSQL \\([0-9][0-9]*\\).*/\\1/p')\n"
+        '    if [ -n "$_omni_new" ] && [ "$_omni_cur" != "$_omni_new" ] && [ -x "/usr/lib/postgresql/$_omni_cur/bin/pg_upgrade" ]; then\n'
+        "        systemctl stop postgresql >/dev/null 2>&1 || true\n"
+        "        _omni_tmp=$(mktemp -d)\n"
+        "        chown postgres:postgres \"$_omni_tmp\" || true\n"
+        f"        su postgres -s /bin/bash -c \"{bindir}/initdb -D '$_omni_tmp'\" >/dev/null 2>&1 || true\n"
+        f"        su postgres -s /bin/bash -c \"{bindir}/pg_upgrade --old-datadir=/var/lib/postgres/data --new-datadir='$_omni_tmp' --old-bindir=/usr/lib/postgresql/$_omni_cur/bin --new-bindir={bindir}\" >/dev/null 2>&1 || true\n"
+        '        if [ -s "$_omni_tmp/PG_VERSION" ]; then\n'
+        '            mv /var/lib/postgres/data "/var/lib/postgres/data.bak-$_omni_cur"\n'
+        '            mv "$_omni_tmp" /var/lib/postgres/data\n'
+        "        fi\n"
+        "    fi\n"
         "fi\n"
     )
 
@@ -1346,12 +1399,21 @@ def _mariadb_init_script(body: str) -> Optional[str]:
     datadir = invocations[0][1]
     lines = [
         "# Generated by OmniPM: initialize MariaDB data directory (Debian mariadb-install-db port)",
+        f"_omni_had_db=0; [ -d {_shlex.quote(datadir + '/mysql')} ] && _omni_had_db=1",
         f"if [ ! -d {_shlex.quote(datadir + '/mysql')} ]; then",
         f"    mkdir -p {_shlex.quote(datadir)}",
     ]
     for cmd_tokens, _dd in invocations:
         lines.append(f"    {_shlex.join(cmd_tokens)}")
     lines.append("fi")
+    lines.extend(
+        [
+            "# Upgrade an existing data directory (Debian mariadb-upgrade equivalent).",
+            'if [ "$_omni_had_db" = 1 ] && command -v mariadb-upgrade >/dev/null 2>&1; then',
+            f"    mariadb-upgrade --user=mysql --datadir={_shlex.quote(datadir)} >/dev/null 2>&1 || true",
+            "fi",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
