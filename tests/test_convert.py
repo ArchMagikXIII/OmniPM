@@ -3074,7 +3074,7 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         bodies = {"post_install": "echo hello\n"}
         scripts, _skipped = _arch_install_to_deb_scripts(bodies, "1.0-1")
         postinst = scripts["postinst"]
-        self.assertTrue(postinst.startswith("#!/bin/sh\nset -e\ncase"))
+        self.assertTrue(postinst.startswith("#!/bin/sh\nset -e\n__omni_postinst_install() {"))
         self.assertNotIn("vercmp()", postinst)
 
     def test_deb_heredoc_lines_not_indented(self):
@@ -3090,7 +3090,7 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         scripts, _skipped = _arch_install_to_deb_scripts(bodies, "1.0-1")
         postinst = scripts["postinst"]
         self.assertIn("    cat <<EOM\nline one\nEOM\n", postinst)
-        self.assertIn("    fi\n", postinst)
+        self.assertIn("  fi\n", postinst)
 
     def test_xbps_heredoc_lines_not_indented(self):
         bodies = {"post_install": "cat <<-'EOM'\n\tbody line\n\tEOM\n"}
@@ -3189,6 +3189,37 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         scripts, skipped = _arch_install_to_deb_scripts(bodies, "1.0-1")
         self.assertEqual(skipped, [])
         self.assertIn("_260_1_changes() {", scripts["postinst"])
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for function-wrap runtime test")
+    def test_translated_bodies_run_inside_functions(self):
+        bodies = {
+            "post_install": (
+                "local message=installed\n"
+                'echo "$message"\n'
+                "return 0\n"
+            )
+        }
+        deb, deb_skipped = _arch_install_to_deb_scripts(bodies, "1.0-1")
+        rpm, rpm_skipped = _arch_install_to_rpm_scriptlets(bodies, "1.0-1")
+        xbps_install, _xbps_remove, xbps_skipped = _arch_install_to_xbps_scripts(bodies, "1.0-1")
+        self.assertEqual((deb_skipped, rpm_skipped, xbps_skipped), ([], [], []))
+        self.assertIn("__omni_postinst_install() {", deb["postinst"])
+        self.assertIn("__omni_post_install() {", rpm[convert_module._RPM_POSTIN])
+        self.assertIn("__omni_post_0() {", xbps_install)
+        commands = [
+            (deb["postinst"], ["install"]),
+            (rpm[convert_module._RPM_POSTIN], ["1"]),
+            (xbps_install, ["post", "pkg", "1.0-1", "no"]),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for index, (script, args) in enumerate(commands):
+                path = Path(td) / f"script-{index}.sh"
+                path.write_text(script, encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", str(path), *args], capture_output=True, text=True
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "installed")
 
     def test_xbps_skips_bash_only_install_body(self):
         bodies = {"post_install": "if [[ -d /run/systemd/system ]]; then\n  echo active\nfi\n"}

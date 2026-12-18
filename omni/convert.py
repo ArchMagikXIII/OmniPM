@@ -4712,6 +4712,19 @@ def _emit_indented_lines(body: str, indent: str) -> List[str]:
     return out
 
 
+def _shell_function(name: str, body: str) -> str:
+    """Wrap a translated Arch function body in a shell function.
+
+    Arch runs pre_*/post_* as functions, so bodies may use local variables
+    and return. Generated maintainer scripts and scriptlets run at top level
+    unless wrapped, where local is invalid.
+    """
+    lines = [f"{name}() {{"]
+    lines.extend(_emit_indented_lines(body, "  "))
+    lines.append("}")
+    return "\n".join(lines)
+
+
 # bash-only shell constructs that dash (Debian /bin/sh) rejects.
 _BASHISM_RE = re.compile(
     r"\[\[|(?<!\$)\(\(|\b(?:function|select|source)\s|\b[A-Za-z_][A-Za-z0-9_]*\s*=\s*\(|\$\{?[A-Za-z_][A-Za-z0-9_]*\[|"
@@ -4776,10 +4789,15 @@ def _arch_install_to_deb_scripts(bodies: Dict[str, str], new_version: str) -> Tu
             lines.append(helpers)
         if re.search(r"\bvercmp\b", all_code):
             lines.append(_DEB_VERCMP_HELPER.rstrip("\n"))
-        lines.append('case "$1" in')
+        case_entries: List[Tuple[str, str]] = []
         for case_value, body in parts:
+            func_name = f"__omni_{script_name}_{case_value}"
+            lines.append(_shell_function(func_name, body))
+            case_entries.append((case_value, func_name))
+        lines.append('case "$1" in')
+        for case_value, func_name in case_entries:
             lines.append(f"  {case_value})")
-            lines.extend(_emit_indented_lines(body, "    "))
+            lines.append(f'    {func_name} "$@"')
             lines.append("    ;;")
         lines.append("esac")
         lines.append("exit 0")
@@ -4829,7 +4847,9 @@ def _arch_install_to_rpm_scriptlets(
         (_RPM_PREUN, "pre_remove"),
         (_RPM_POSTUN, "post_remove"),
     ]
-    combined: Dict[int, List[str]] = {_RPM_PREIN: [], _RPM_POSTIN: [], _RPM_PREUN: [], _RPM_POSTUN: []}
+    combined: Dict[int, List[Tuple[str, str]]] = {
+        _RPM_PREIN: [], _RPM_POSTIN: [], _RPM_PREUN: [], _RPM_POSTUN: []
+    }
     skipped: List[str] = []
     for tag, func_name in order:
         body = bodies.get(func_name)
@@ -4840,14 +4860,21 @@ def _arch_install_to_rpm_scriptlets(
             if func_name not in skipped:
                 skipped.append(func_name)
             continue
-        combined[tag].append(transformed)
+        combined[tag].append((func_name, transformed))
     scriptlets = {}
-    for tag, parts in combined.items():
-        if not parts:
+    for tag, entries in combined.items():
+        if not entries:
             continue
-        text = "\n".join(parts)
+        text = "\n".join(body for _func_name, body in entries)
         helpers = _select_arch_helpers(bodies, text)
-        scriptlets[tag] = (f"{helpers}\n{text}\n" if helpers else f"{text}\n")
+        blocks: List[str] = []
+        calls: List[str] = []
+        for func_name, body in entries:
+            generated_name = f"__omni_{func_name}"
+            blocks.append(_shell_function(generated_name, body))
+            calls.append(f'{generated_name} "$@"')
+        prefix = f"{helpers}\n\n" if helpers else ""
+        scriptlets[tag] = prefix + "\n".join(blocks) + "\n" + "\n".join(calls) + "\n"
     return scriptlets, sorted(skipped)
 
 
@@ -6350,16 +6377,21 @@ def _arch_install_to_xbps_scripts(
         lines = ["#!/bin/sh"]
         if helpers:
             lines.append(helpers)
+        branches: List[Tuple[str, List[str]]] = []
+        for label, parts in (("pre", pre_parts), ("post", post_parts)):
+            if not parts:
+                continue
+            calls: List[str] = []
+            for index, part in enumerate(parts):
+                func_name = f"__omni_{label}_{index}"
+                lines.append(_shell_function(func_name, part))
+                calls.append(f'{func_name} "$@"')
+            branches.append((label, calls))
         lines.append('case "$1" in')
-        if pre_parts:
-            lines.append("pre)")
-            for part in pre_parts:
-                lines.extend(_emit_indented_lines(part, "    "))
-            lines.append("    ;;")
-        if post_parts:
-            lines.append("post)")
-            for part in post_parts:
-                lines.extend(_emit_indented_lines(part, "    "))
+        for label, calls in branches:
+            lines.append(f"  {label})")
+            for call in calls:
+                lines.append(f"    {call}")
             lines.append("    ;;")
         lines.append("esac")
         lines.append("exit 0")
