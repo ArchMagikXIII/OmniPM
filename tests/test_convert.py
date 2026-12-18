@@ -19,6 +19,7 @@ from omni.cli import _is_rpm_input
 from omni.convert import (
     _choose_debian_entry,
     _elf_needed_sonames,
+    _elf_soname,
     _map_dependency_field,
     _map_rpm_dependencies,
     _parse_arch_desc,
@@ -197,6 +198,33 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("openssl x509 -hash", text)
             self.assertIn("find /etc/ssl/certs -type l", text)
             self.assertNotIn("debconf", text)
+
+    def test_alternatives_postinst_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ]; then\n'
+                "    update-alternatives --install /usr/bin/editor editor /usr/bin/nano 50 \\\n"
+                "      --slave /usr/share/man/man1/editor.1.gz editor.1.gz /usr/share/man/man1/nano.1.gz\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            (root / "prerm").write_text(
+                "#!/bin/sh\nset -e\n"
+                'if [ "$1" != "upgrade" ]; then\n'
+                "    update-alternatives --remove editor /usr/bin/nano\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIn("prerm", kept)
+            self.assertEqual(skipped, [])
+            self.assertIsNotNone(text)
+            self.assertIn("ln -sf /usr/bin/nano /usr/bin/editor", text)
+            self.assertIn('readlink /usr/bin/editor', text)
+            self.assertIn("rm -f /usr/bin/editor", text)
 
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")
@@ -632,6 +660,35 @@ class TestConvertArchToRpm(unittest.TestCase):
             tags, _off = parse_rpm_header(Path(result.target_package).read_bytes())
             self.assertIn("libc.so.6()(64bit)", tags[1049])
 
+    @unittest.skipUnless(shutil.which("gcc"), "gcc required for SONAME provides test")
+    def test_arch_to_rpm_soname_provides(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "lib.c"
+            src.write_text("int omni_test_symbol(void){return 42;}\n")
+            lib = root / "libtest.so.1.0"
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-Wl,-soname,libtest.so.1", "-o", str(lib), str(src)],
+                check=True,
+            )
+            arch_pkg = root / "test-pkg-1.0-1-x86_64.pkg.tar.zst"
+            _build_arch_pkg_fixture(
+                arch_pkg,
+                {
+                    "pkgname": "test-pkg",
+                    "pkgver": "1.0-1",
+                    "pkgdesc": "Test Arch package",
+                    "arch": "x86_64",
+                    "depend": ["glibc"],
+                },
+                {"usr/lib/libtest.so.1.0": lib.read_bytes()},
+            )
+            out_dir = root / "out"
+            result = convert_arch_to_rpm_package(str(arch_pkg), out_dir=str(out_dir))
+            self.assertTrue(result.ok, result.error)
+            tags, _off = parse_rpm_header(Path(result.target_package).read_bytes())
+            self.assertIn("libtest.so.1()(64bit)", tags[1047])
+
     def test_arch_to_rpm_conversion(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -858,6 +915,14 @@ class TestConvertXbps(unittest.TestCase):
             binary = Path(td) / "hello-elf"
             subprocess.run(["gcc", "-O2", "-o", str(binary), str(src)], check=True)
             self.assertIn("libc.so.6", _elf_needed_sonames(str(binary)))
+            lib_src = Path(td) / "lib.c"
+            lib_src.write_text("int omni_test_symbol(void){return 42;}\n")
+            lib = Path(td) / "libtest.so.1.0"
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-Wl,-soname,libtest.so.1", "-o", str(lib), str(lib_src)],
+                check=True,
+            )
+            self.assertEqual(_elf_soname(str(lib)), "libtest.so.1")
             text_file = Path(td) / "not-elf.txt"
             text_file.write_text("hello\n")
             self.assertEqual(_elf_needed_sonames(str(text_file)), [])
@@ -870,6 +935,13 @@ class TestConvertXbps(unittest.TestCase):
             src.write_text('#include <stdio.h>\nint main(void){puts("hi");return 0;}\n')
             binary = root / "test-pkg-bin"
             subprocess.run(["gcc", "-O2", "-o", str(binary), str(src)], check=True)
+            lib_src = root / "lib.c"
+            lib_src.write_text("int omni_test_symbol(void){return 42;}\n")
+            lib = root / "libtest.so.1.0"
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-Wl,-soname,libtest.so.1", "-o", str(lib), str(lib_src)],
+                check=True,
+            )
             arch_pkg = root / "test-pkg-1.0-1-x86_64.pkg.tar.zst"
             _build_arch_pkg_fixture(
                 arch_pkg,
@@ -880,7 +952,10 @@ class TestConvertXbps(unittest.TestCase):
                     "arch": "x86_64",
                     "depend": ["glibc"],
                 },
-                {"usr/bin/test-pkg": binary.read_bytes()},
+                {
+                    "usr/bin/test-pkg": binary.read_bytes(),
+                    "usr/lib/libtest.so.1.0": lib.read_bytes(),
+                },
             )
             out_dir = root / "out"
             result = convert_arch_to_xbps_package(str(arch_pkg), out_dir=str(out_dir))
@@ -891,6 +966,7 @@ class TestConvertXbps(unittest.TestCase):
             ).stdout
             props = plistlib.loads(props_raw)
             self.assertIn("libc.so.6", props.get("shlib-requires", []))
+            self.assertIn("libtest.so.1", props.get("shlib-provides", []))
             # Provider package for libc.so.6 is pulled into run_depends.
             self.assertTrue(any(d.startswith("glibc") for d in props.get("run_depends", [])))
 
