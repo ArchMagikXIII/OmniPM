@@ -29,6 +29,7 @@ from omni.convert import (  # noqa: E402
     _arch_install_to_xbps_scripts,
     _download_file,
     _parse_arch_install_script,
+    _strip_debian_purge_boilerplate,
     _translate_maintainer_scripts,
     fetch_arch_package_by_name,
     find_debian_package,
@@ -57,7 +58,7 @@ _TRIVIAL_LINES = {"set -e", "set -eu", "exit 0"}
 
 def _substantive_lines(body: str) -> int:
     count = 0
-    for line in body.splitlines():
+    for line in _strip_debian_purge_boilerplate(body).splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or stripped in _TRIVIAL_LINES:
             continue

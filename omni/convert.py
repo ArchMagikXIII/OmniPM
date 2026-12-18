@@ -390,7 +390,31 @@ def _map_name_list(field_text: str, mappings) -> List[str]:
     return names
 
 
+# Debian-only purge cleanup blocks: sysvinit update-rc.d removal and
+# deb-systemd-helper purge calls (plus purge-time user/group deletion) have no
+# Arch equivalent. Arch packages leave users and cleanup policy to the admin.
+_PURGE_BOILERPLATE_BLOCK_RE = re.compile(
+    r'^[ \t]*if\b[^\n]*"[^"]*purge[^"]*"[^\n]*;\s*then\n'
+    r'(?:[ \t]*(?:'
+    r'if\b[^\n]*deb-systemd-helper[^\n]*then'
+    r'|deb-systemd-helper\b[^\n]*\bpurge\b[^\n]*'
+    r'|(?:deluser|delgroup)\b[^\n]*'
+    r'|update-rc\.d\s+\S+\s+remove\b[^\n]*'
+    r'|#[^\n]*'
+    r'|fi'
+    r')[ \t]*\n)+'
+    r'[ \t]*fi[ \t]*\n',
+    re.M,
+)
+
+
+def _strip_debian_purge_boilerplate(body: str) -> str:
+    """Drop purge-only Debian sysvinit/systemd-helper cleanup blocks."""
+    return _PURGE_BOILERPLATE_BLOCK_RE.sub("", body)
+
+
 def _script_body_is_trivial(body: str) -> bool:
+    body = _strip_debian_purge_boilerplate(body)
     for raw in body.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):

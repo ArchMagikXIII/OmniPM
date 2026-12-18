@@ -1920,6 +1920,39 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertEqual(skipped, [])
             self.assertEqual(trivial, ["postrm"])
 
+    def test_debian_purge_boilerplate_only_postrm_is_trivial(self):
+        body = (
+            "#!/bin/sh\nset -e\n"
+            "if [ \"$1\" = \"purge\" ]; then\n"
+            "\tdelgroup --quiet --system pipewire > /dev/null || true\n"
+            "fi\n"
+            "if [ \"$1\" = \"purge\" ]; then\n"
+            "\tif [ -z \"$DPKG_ROOT\" ] && [ -x \"/usr/bin/deb-systemd-helper\" ] ; then\n"
+            "\t\tdeb-systemd-helper --user purge 'pipewire.service' >/dev/null || true\n"
+            "\tfi\n"
+            "fi\n"
+            "if [ -z \"${DPKG_ROOT:-}\" ] && [ \"$1\" = \"purge\" ] ; then\n"
+            "\tupdate-rc.d pipewire remove >/dev/null\n"
+            "fi\n"
+        )
+        self.assertTrue(convert_module._script_body_is_trivial(body))
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "postrm").write_text(body, encoding="utf-8")
+            text, kept, skipped, trivial = _translate_maintainer_scripts(td)
+            self.assertIsNone(text)
+            self.assertEqual(kept, [])
+            self.assertEqual(skipped, [])
+            self.assertEqual(trivial, ["postrm"])
+
+    def test_purge_block_with_real_cleanup_stays_substantive(self):
+        body = (
+            "#!/bin/sh\nset -e\n"
+            "if [ \"$1\" = \"purge\" ]; then\n"
+            "\trm -f /etc/ssh/moduli\n"
+            "fi\n"
+        )
+        self.assertFalse(convert_module._script_body_is_trivial(body))
+
     def test_tmpfiles_postinst_is_ported(self):
         with tempfile.TemporaryDirectory() as td:
             Path(td, "postinst").write_text(
