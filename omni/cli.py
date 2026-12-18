@@ -1208,6 +1208,10 @@ def _update_steps(info) -> List[tuple[str, List[List[str]]]]:
         steps.append(("Node Package Manager", [_npm_update_cmd()]))
     if shutil.which("tldr"):
         steps.append(("tldr", [["tldr", "--update"]]))
+    if shutil.which("fwupdmgr"):
+        steps.append(
+            ("fwupd", [["fwupdmgr", "refresh", "--force"], ["fwupdmgr", "update"]])
+        )
     models = _ollama_models()
     if models:
         steps.append(("Ollama", [["ollama", "pull", model] for model in models]))
@@ -1485,7 +1489,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         "debian": ["git","cmake","meson","ninja-build","make","gcc","g++","cargo","golang-go","python3-pip","patch","pkg-config","nodejs","npm","libasound2-dev","libmpg123-dev","libflac-dev","libogg-dev","libvorbis-dev","libglib2.0-dev","libgtk-4-dev","libadwaita-1-dev","libudev-dev","libdrm-dev","libgbm-dev","libdbus-1-dev","gettext","desktop-file-utils","appstream"],
         "arch":   ["git","cmake","meson","ninja","make","gcc","rust","go","python-pip","patch","pkgconf","nodejs","npm","alsa-lib","mpg123","flac","libogg","libvorbis","glib2","gtk4","libadwaita","systemd-libs","libdrm","mesa","dbus","gettext","desktop-file-utils","appstream"],
         "fedora": ["git","cmake","meson","ninja-build","make","gcc","gcc-c++","cargo","golang","python3-pip","patch","pkgconf-pkg-config","nodejs","npm","alsa-lib-devel","mpg123-devel","flac-devel","libogg-devel","libvorbis-devel","glib2-devel","gtk4-devel","libadwaita-devel","libudev-devel","libdrm-devel","mesa-libgbm-devel","dbus-devel","gettext-devel","desktop-file-utils","appstream"],
-        "void":   ["git","cmake","meson","ninja","make","gcc","cargo","go","python3-pip","patch","pkg-config","nodejs"],
+        "void":   ["git","cmake","meson","ninja","make","gcc","cargo","go","python3-pip","patch","pkg-config","nodejs","alsa-lib-devel","mpg123-devel","flac","libogg-devel","libvorbis-devel","glib-devel","gtk4-devel","libadwaita-devel","eudev-libudev-devel","libdrm-devel","libgbm-devel","dbus-devel","gettext-devel","desktop-file-utils","AppStream-devel"],
     }.get(info.distro_family, common)
     prefixes = {
         "pacman": ["sudo", "pacman", "-S", "--needed"],

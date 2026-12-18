@@ -1477,13 +1477,16 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
     """
     import shlex as _shlex
 
-    defaults = defaults or {}
+    defaults = dict(defaults or {})
     joined = body.replace("\\\n", " ")
     mktemp_vars: set[str] = set()
     variables: Dict[str, str] = {}
+    # Last plain-literal value assigned to each var; used as the fallback
+    # debconf default when a question has no Default: in the templates file.
+    literal_vars: Dict[str, str] = {}
     templates: Dict[str, str] = {}
     installs: List[Tuple[str, str]] = []
-    # (env_name, default, op, rhs, [lines]) for ported conditional blocks
+    # (guard LHS expression, default, op, rhs, [lines]) for ported conditional blocks
     cond_blocks: List[Tuple[str, str, str, str, List[str]]] = []
     cond_stack: List[Optional[Tuple[str, str, str, str, List[str]]]] = []
     unconditional_seds: List[str] = []
@@ -1501,6 +1504,68 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
     def _env_name(question: str) -> str:
         return "OMNI_DEBCONF_" + re.sub(r"[^A-Za-z0-9]+", "_", question).strip("_").upper()
 
+    dyn_lines: List[str] = []
+    dyn_done: set[str] = set()
+    dyn_assigned: set[str] = set()
+
+    def _static_question(question_template: str) -> str:
+        """Expand a dynamic question template with known component defaults.
+
+        Returns "" when any component question/default is unknown.
+        """
+        static_q = question_template
+        for comp in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", question_template):
+            comp_q = debconf_vars.get(comp)
+            if not comp_q or "$" in comp_q or comp_q not in defaults:
+                return ""
+            static_q = static_q.replace("${" + comp + "}", defaults[comp_q])
+            static_q = static_q.replace("$" + comp, defaults[comp_q])
+        return static_q
+
+    def _note_debconf(var: str, question: str) -> None:
+        """Record a debconf-answer variable, seeding its default if known."""
+        debconf_vars[var] = question
+        lit = literal_vars.get(var)
+        if not lit:
+            return
+        if "$" not in question:
+            defaults.setdefault(question, lit)
+        else:
+            static_q = _static_question(question)
+            if static_q:
+                defaults.setdefault(static_q, lit)
+
+    def _register_dynamic(var: str, question_template: str) -> None:
+        """Register preamble lines for a debconf var with a dynamic question name."""
+        if var in dyn_done:
+            return
+        dyn_done.add(var)
+        # Component variables first (their env assignments must precede use).
+        for comp in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", question_template):
+            comp_q = debconf_vars.get(comp)
+            if comp_q and "$" not in comp_q and comp not in dyn_assigned:
+                dyn_lines.append(
+                    f'{comp}="${{{_env_name(comp_q)}:-{defaults.get(comp_q, "")}}}"'
+                )
+                dyn_assigned.add(comp)
+        # Build runtime env-var name expression, e.g. OMNI_DEBCONF_FOO_ZONES_${AREA^^}
+        expr_parts: List[str] = []
+        for segment in re.split(r"(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)", question_template):
+            if not segment:
+                continue
+            var_match = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", segment)
+            if var_match:
+                expr_parts.append("${" + var_match.group(1) + "^^}")
+            else:
+                cleaned = re.sub(r"[^A-Za-z0-9]+", "_", segment).strip("_").upper()
+                if cleaned:
+                    expr_parts.append(cleaned)
+        q_var = f"_omni_q_{var.lower()}"
+        dyn_lines.append(f'{q_var}="OMNI_DEBCONF_' + "_".join(expr_parts) + '"')
+        static_q = _static_question(question_template)
+        default = (defaults.get(static_q, "") if static_q else "") or literal_vars.get(var, "")
+        dyn_lines.append(f'{var}="${{{"!" + q_var}:-{default}}}"')
+
     def _env_subst(text: str) -> str:
         """Replace debconf-answer variables with env-var expansions."""
 
@@ -1511,6 +1576,9 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
                 question = pending_question
             if question is None:
                 return m.group(0)
+            if "$" in question:
+                _register_dynamic(var, question)
+                return "$" + var
             return "${" + _env_name(question) + ":-" + defaults.get(question, "") + "}"
 
         return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _repl, text)
@@ -1531,9 +1599,11 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
                     variables.pop(var_name, None)
                 else:
                     variables[var_name] = resolved
+                    if "$" not in resolved and "`" not in resolved:
+                        literal_vars[var_name] = resolved
             # VAR="$RET" right after a db_get maps the variable to its question.
             if pending_question and re.search(r"\$\{?RET\}?$", val.strip('"')):
-                debconf_vars[var_name] = pending_question
+                _note_debconf(var_name, pending_question)
                 pending_question = None
             continue
         try:
@@ -1545,6 +1615,12 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
         # Track debconf question for the next $RET assignment / $RET condition.
         if tokens[0] == "db_get" and len(tokens) >= 2:
             pending_question = tokens[1]
+            # Handle compound lines like: db_get q && VAR="$RET"
+            for tok in tokens[2:]:
+                m_ret = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)=\"?\$\{?RET\}?\"?$', tok)
+                if m_ret:
+                    _note_debconf(m_ret.group(1), pending_question)
+                    pending_question = None
             continue
         # Conditional guards on debconf answers.
         cond_match = re.match(
@@ -1557,13 +1633,18 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
             if question is None and cond_var == "RET":
                 question = pending_question
             if question:
-                if question in defaults:
-                    default = defaults[question]
-                elif cond_rhs == "true":
-                    default = "true" if cond_op == "!=" else "false"
+                if "$" in question:
+                    _register_dynamic(cond_var, question)
+                    cond_stack.append(("$" + cond_var, "", cond_op, cond_rhs, []))
                 else:
-                    default = ""
-                cond_stack.append((_env_name(question), default, cond_op, cond_rhs, []))
+                    if question in defaults:
+                        default = defaults[question]
+                    elif cond_rhs == "true":
+                        default = "true" if cond_op == "!=" else "false"
+                    else:
+                        default = ""
+                    expr = "${" + _env_name(question) + ":-" + default + "}"
+                    cond_stack.append((expr, default, cond_op, cond_rhs, []))
             else:
                 cond_stack.append(None)
             continue
@@ -1664,13 +1745,18 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
         template, dst = installs[0]
         lines = [
             "# Generated by OmniPM: debconf config template installed (env-overridable debconf answers)",
-            "_tmp=$(mktemp)",
-            f"cp {_shlex.quote(template)} \"$_tmp\"",
         ]
+        lines.extend(dyn_lines)
+        lines.extend(
+            [
+                "_tmp=$(mktemp)",
+                f"cp {_shlex.quote(template)} \"$_tmp\"",
+            ]
+        )
         for sed_line in unconditional_seds:
             lines.append(sed_line)
-        for env_name, default, op, rhs, sed_lines in cond_blocks:
-            lines.append(f'if [ "${{{env_name}:-{default}}}" {op} {_shlex.quote(rhs)} ]; then')
+        for expr, _default, op, rhs, sed_lines in cond_blocks:
+            lines.append(f'if [ "{expr}" {op} {_shlex.quote(rhs)} ]; then')
             for sed_line in sed_lines:
                 lines.append(f"    {sed_line}")
             lines.append("fi")

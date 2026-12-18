@@ -1117,6 +1117,92 @@ class TestConvertDebToArch(unittest.TestCase):
                     self.assertTrue(os.readlink(pem_link).endswith("ssl-cert-snakeoil.pem"))
                     self.assertTrue((private / "dovecot.key").is_symlink())
 
+    def test_debconf_template_dynamic_question(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                ". /usr/share/debconf/confmodule\n"
+                'db_get foo/area && AREA="$RET"\n'
+                'db_get "foo/zones/$AREA" && ZONE="$RET"\n'
+                'new_config="$(mktemp)"\n'
+                'cp -a /usr/share/foo/foo.conf "$new_config"\n'
+                'if [ "$ZONE" = "UTC" ]; then\n'
+                "    sed -i 's/^Mode .*/Mode special/' \"$new_config\"\n"
+                "fi\n"
+                'sed -i "s/^Zone .*/Zone $ZONE/" "$new_config"\n'
+                'ucf --three-way "$new_config" /etc/foo/foo.conf\n',
+                encoding="utf-8",
+            )
+            (root / "templates").write_text(
+                "Template: foo/area\nType: string\nDefault: Etc\nDescription: area?\n\n"
+                "Template: foo/zones/Etc\nType: string\nDefault: UTC\nDescription: zone?\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn('AREA="${OMNI_DEBCONF_FOO_AREA:-Etc}"', text)
+            self.assertIn('_omni_q_zone="OMNI_DEBCONF_FOO_ZONES_${AREA^^}"', text)
+            self.assertIn('ZONE="${!_omni_q_zone:-UTC}"', text)
+            self.assertIn('if [ "$ZONE" = UTC ]; then', text)
+            self.assertIn('sed -i "s/^Zone .*/Zone $ZONE/"', text)
+            self.assertNotIn("FOO_ZONES_AREA", text)
+            self.assertNotIn("$AREA", text.split("ZONE=")[-1])
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for dynamic template runtime test")
+    def test_debconf_template_dynamic_runtime(self):
+        body = (
+            "#!/bin/sh\nset -e\n"
+            ". /usr/share/debconf/confmodule\n"
+            'db_get foo/area && AREA="$RET"\n'
+            'db_get "foo/zones/$AREA" && ZONE="$RET"\n'
+            'new_config="$(mktemp)"\n'
+            'cp -a /usr/share/foo/foo.conf "$new_config"\n'
+            'if [ "$ZONE" = "UTC" ]; then\n'
+            "    sed -i 's/^Mode .*/Mode special/' \"$new_config\"\n"
+            "fi\n"
+            'sed -i "s/^Zone .*/Zone $ZONE/" "$new_config"\n'
+            'ucf --three-way "$new_config" /etc/foo/foo.conf\n'
+        )
+        script = convert_module._debconf_config_script(
+            body, defaults={"foo/area": "Etc", "foo/zones/Etc": "UTC"}
+        )
+        self.assertIsNotNone(script)
+        cases = [
+            ({}, "Zone UTC", "Mode special"),
+            (
+                {
+                    "OMNI_DEBCONF_FOO_AREA": "Europe",
+                    "OMNI_DEBCONF_FOO_ZONES_EUROPE": "Berlin",
+                },
+                "Zone Berlin",
+                "Mode default",
+            ),
+        ]
+        for extra_env, expected_zone, expected_mode in cases:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                template = root / "template.conf"
+                template.write_text("Zone default\nMode default\n", encoding="utf-8")
+                (root / "etc" / "foo").mkdir(parents=True)
+                dst = root / "etc" / "foo" / "foo.conf"
+                rewritten = script.replace(
+                    "/usr/share/foo/foo.conf", str(template)
+                ).replace("/etc/foo/foo.conf", str(dst))
+                env = dict(os.environ)
+                for key in list(env):
+                    if key.startswith("OMNI_DEBCONF_FOO"):
+                        env.pop(key)
+                env.update(extra_env)
+                result = subprocess.run(
+                    ["bash", "-c", rewritten], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                content = dst.read_text()
+                self.assertIn(expected_zone, content)
+                self.assertIn(expected_mode, content)
+
     def test_generated_config_porting(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

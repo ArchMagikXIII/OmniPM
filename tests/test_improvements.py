@@ -14,6 +14,7 @@ from omni.cli import (
     _ollama_models,
     _update_steps,
     build_parser,
+    cmd_setup,
     cmd_update,
     install_argv,
     install_command,
@@ -169,6 +170,62 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             steps = _update_steps(info)
         self.assertEqual([name for name, _cmds in steps], ["Flatpak User Packages"])
         self.assertEqual(steps[0][1], [["flatpak", "update", "--user"]])
+
+    def test_update_steps_fwupd(self):
+        info = SystemInfo(
+            distro_family="unknown",
+            package_managers=[],
+            primary_manager=None,
+        )
+
+        def fake_which(tool):
+            return tool == "fwupdmgr"
+
+        with mock.patch("omni.cli.shutil.which", side_effect=fake_which):
+            steps = _update_steps(info)
+        self.assertEqual([name for name, _cmds in steps], ["fwupd"])
+        self.assertEqual(
+            steps[0][1],
+            [["fwupdmgr", "refresh", "--force"], ["fwupdmgr", "update"]],
+        )
+
+    def test_setup_void_packages_verified_names(self):
+        info = types.SimpleNamespace(
+            distro_family="void", primary_manager="xbps-install"
+        )
+        captured = {}
+
+        def fake_run(cmd, **_kwargs):
+            captured["cmd"] = cmd
+            return types.SimpleNamespace(returncode=0)
+
+        with mock.patch("omni.cli.detect_system", return_value=info), mock.patch(
+            "omni.cli.subprocess.run", side_effect=fake_run
+        ):
+            rc = cmd_setup(types.SimpleNamespace(yes=True))
+        self.assertEqual(rc, 0)
+        pkgs = captured["cmd"]
+        for expected in (
+            "alsa-lib-devel",
+            "mpg123-devel",
+            "flac",
+            "libogg-devel",
+            "libvorbis-devel",
+            "glib-devel",
+            "gtk4-devel",
+            "libadwaita-devel",
+            "eudev-libudev-devel",
+            "libdrm-devel",
+            "libgbm-devel",
+            "dbus-devel",
+            "gettext-devel",
+            "desktop-file-utils",
+            "AppStream-devel",
+        ):
+            self.assertIn(expected, pkgs)
+        # Not present in Void's repo index under these names.
+        self.assertNotIn("libudev-devel", pkgs)
+        self.assertNotIn("flac-devel", pkgs)
 
     def test_ollama_models_parsing(self):
         fake = types.SimpleNamespace(
