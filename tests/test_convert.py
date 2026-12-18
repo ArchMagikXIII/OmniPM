@@ -18,6 +18,7 @@ from omni.cli import _is_deb_input, _upgrade_converted_installs, build_parser
 from omni.cli import _is_rpm_input
 from omni.convert import (
     _choose_debian_entry,
+    _elf_host_soname_warnings,
     _elf_needed_sonames,
     _elf_soname,
     _generated_config_script,
@@ -1456,6 +1457,52 @@ class TestConvertXbps(unittest.TestCase):
             text_file = Path(td) / "not-elf.txt"
             text_file.write_text("hello\n")
             self.assertEqual(_elf_needed_sonames(str(text_file)), [])
+
+    @unittest.skipUnless(shutil.which("gcc"), "gcc required for host soname warning test")
+    def test_elf_host_soname_warnings(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib_src = root / "lib.c"
+            lib_src.write_text("int omni_test_answer(void){return 42;}\n")
+            lib = root / "libomnimissing.so"
+            subprocess.run(
+                [
+                    "gcc",
+                    "-shared",
+                    "-fPIC",
+                    "-Wl,-soname,libomnimissing.so.1",
+                    "-o",
+                    str(lib),
+                    str(lib_src),
+                ],
+                check=True,
+            )
+            main_src = root / "main.c"
+            main_src.write_text(
+                "extern int omni_test_answer(void);\n"
+                "int main(void){return omni_test_answer()==42?0:1;}\n"
+            )
+            app = root / "app"
+            subprocess.run(
+                ["gcc", "-O2", "-o", str(app), str(main_src), "-L", str(root), "-lomnimissing"],
+                check=True,
+            )
+            # Payload without the library: warning names the missing soname
+            # (libc.so.6 is present on the host, so it is not warned about).
+            pkgroot = root / "pkgroot"
+            bindir = pkgroot / "usr" / "bin"
+            bindir.mkdir(parents=True)
+            shutil.copy2(app, bindir / "app")
+            warnings = _elf_host_soname_warnings(str(pkgroot))
+            self.assertEqual(len(warnings), 1, warnings)
+            self.assertIn("libomnimissing.so.1", warnings[0])
+            self.assertIn("/usr/bin/app", warnings[0])
+            self.assertNotIn("libc.so.6", warnings[0])
+            # Payload shipping the library itself: no warning.
+            libdir = pkgroot / "usr" / "lib"
+            libdir.mkdir(parents=True)
+            shutil.copy2(lib, libdir / "libomnimissing.so.1")
+            self.assertEqual(_elf_host_soname_warnings(str(pkgroot)), [])
 
     @unittest.skipUnless(shutil.which("gcc"), "gcc required for compiled xbps test")
     def test_arch_to_xbps_shlib_requires_from_elf(self):

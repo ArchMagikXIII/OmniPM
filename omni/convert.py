@@ -3001,6 +3001,8 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
         res.ok = True
         res.target_package = pkgfile
         res.install_path = pkgfile
+        for _soname_warning in _elf_host_soname_warnings(pkgroot):
+            res.notes.append(_soname_warning)
         res.notes.append(f"Converted {pkgname} ({deb_arch}) -> {arch} pacman package")
         if not kept_scripts and not skipped_scripts:
             res.notes.append("No maintainer scripts required translation.")
@@ -3520,6 +3522,8 @@ def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] 
         res.ok = True
         res.target_package = pkgfile
         res.install_path = pkgfile
+        for _soname_warning in _elf_host_soname_warnings(pkgroot):
+            res.notes.append(_soname_warning)
         res.notes.append(f"Converted {pkgname} ({rpm_arch_raw}) -> {arch} pacman package")
         if not kept_scripts and not skipped_scripts:
             res.notes.append("No RPM scriptlets required translation.")
@@ -5105,6 +5109,8 @@ def _convert_local_xbps_to_arch(xbps_path: str, out_dir: str, source_label: Opti
         res.ok = True
         res.target_package = pkgfile
         res.install_path = pkgfile
+        for _soname_warning in _elf_host_soname_warnings(extract):
+            res.notes.append(_soname_warning)
         res.notes.append(f"Converted {pkgname} ({arch_raw}) -> {arch} pacman package")
         return res
 
@@ -5304,6 +5310,52 @@ def _elf_dynamic(path: str) -> Tuple[List[str], Optional[str]]:
             return out, soname
     except Exception:
         return [], None
+
+
+_HOST_LIB_DIRS = ("/usr/lib", "/lib", "/usr/lib64", "/lib64", "/usr/lib32", "/usr/local/lib")
+
+
+def _elf_host_soname_warnings(pkgroot: str) -> List[str]:
+    """Warn about payload DT_NEEDED sonames missing from this host's lib dirs.
+
+    A converted package can install cleanly yet fail to run when a foreign
+    binary needs a soname this host doesn't ship (e.g. Fedora's narrow
+    ``libncurses.so.6``). Sonames provided by the payload itself are excluded.
+    """
+    needed: Dict[str, List[str]] = {}
+    provided: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(pkgroot):
+        dirnames.sort()
+        for fname in sorted(filenames):
+            path = os.path.join(dirpath, fname)
+            try:
+                if os.path.islink(path) or not os.path.isfile(path):
+                    continue
+                if os.path.getsize(path) > 64 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
+            sonames, own = _elf_dynamic(path)
+            if own:
+                provided.add(own)
+            if not sonames:
+                continue
+            rel = "/" + os.path.relpath(path, pkgroot)
+            for soname in sonames:
+                users = needed.setdefault(soname, [])
+                if rel not in users:
+                    users.append(rel)
+    warnings: List[str] = []
+    for soname in sorted(needed):
+        if soname in provided:
+            continue
+        if any(os.path.lexists(os.path.join(d, soname)) for d in _HOST_LIB_DIRS):
+            continue
+        examples = ", ".join(needed[soname][:3])
+        warnings.append(
+            f"Warning: {soname} not found on this host; binaries needing it may not run: {examples}"
+        )
+    return warnings
 
 
 def _elf_needed_sonames(path: str) -> List[str]:
