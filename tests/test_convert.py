@@ -266,6 +266,57 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIsNotNone(text)
             self.assertIn("ldconfig", text)
 
+    def test_user_group_postinst_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "if ! getent passwd fetchmail >/dev/null; then\n"
+                "\tadduser --system --ingroup nogroup --home /var/lib/fetchmail \\\n"
+                "\t--shell /bin/false --disabled-password fetchmail\n"
+                "fi\n"
+                "LOGINSH=$(getent passwd fetchmail | cut -d ':' -f 7)\n"
+                'if [ "x$LOGINSH" != "x/bin/false" ]; then\n'
+                "\tchsh -s /bin/false fetchmail\n"
+                "fi\n"
+                "if ! [ -d /var/lib/fetchmail ]; then\n"
+                "    mkdir -p /var/lib/fetchmail\n"
+                "fi\n"
+                "chmod 700 /var/lib/fetchmail\n"
+                "chown -h -R fetchmail:nogroup /var/lib/fetchmail\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn(
+                "useradd -r -d /var/lib/fetchmail -s /bin/false -g nogroup fetchmail", text
+            )
+            self.assertIn("usermod -p '!' fetchmail", text)
+            self.assertIn("chown -h -R fetchmail:nogroup /var/lib/fetchmail", text)
+
+    def test_user_group_preinst_and_combined_systemd(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "preinst").write_text(
+                "#!/bin/sh\nset -e\naddgroup --system crontab\n", encoding="utf-8"
+            )
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "adduser --quiet --system --group --home /var/lib/snmp "
+                "--disabled-password --disabled-login --shell /bin/false --force-badname Debian-snmp\n"
+                "deb-systemd-invoke try-restart 'snmpd.service' >/dev/null || true\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("preinst", kept)
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("groupadd -r crontab", text)
+            self.assertIn("useradd -r -d /var/lib/snmp -s /bin/false", text)
+            self.assertIn("usermod -L Debian-snmp", text)
+            self.assertIn("systemctl try-restart snmpd.service", text)
+
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")
         alts = _parse_dep_alternatives("libc6 (>= 2.31) | glibc2")

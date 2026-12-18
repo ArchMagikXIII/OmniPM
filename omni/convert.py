@@ -556,6 +556,374 @@ def _systemd_stop_script(body: str) -> Optional[str]:
     return "\n".join(lines) + "\n"
 
 
+def _parse_group_cmd(tokens: List[str]) -> Optional[List[str]]:
+    """Translate a Debian addgroup/groupadd line to guarded Arch groupadd."""
+    args = tokens[1:]
+    system = False
+    gid: Optional[str] = None
+    positionals: List[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--system", "-r", "-S"):
+            system = True
+        elif arg in ("--gid", "-g"):
+            i += 1
+            if i >= len(args):
+                return None
+            gid = args[i]
+        elif arg == "--force":
+            pass
+        elif arg.startswith("-"):
+            return None
+        else:
+            positionals.append(arg)
+        i += 1
+    if len(positionals) != 1:
+        return None
+    name = positionals[0]
+    cmd = ["groupadd"] + (["-r"] if system else []) + (["--gid", gid] if gid else []) + [name]
+    return [f"getent group {name} >/dev/null || {' '.join(cmd)}"]
+
+
+def _parse_adduser_cmd(tokens: List[str]) -> Optional[List[str]]:
+    """Translate a Debian adduser line to guarded Arch useradd/groupadd lines."""
+    if len(tokens) < 2:
+        return None
+    system = False
+    create_group = False
+    ingroup: Optional[str] = None
+    gid: Optional[str] = None
+    home: Optional[str] = None
+    shell: Optional[str] = None
+    uid: Optional[str] = None
+    gecos: Optional[str] = None
+    no_create_home = False
+    disabled_password = False
+    disabled_login = False
+    force_badname = False
+    positionals: List[str] = []
+    args = tokens[1:]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        key, eq, inline_val = arg.partition("=")
+        val = inline_val if eq else None
+
+        def _next_value() -> Optional[str]:
+            nonlocal i
+            if val is not None:
+                return val
+            i += 1
+            return args[i] if i < len(args) else None
+
+        if key in ("--system",):
+            system = True
+        elif key in ("--group",):
+            create_group = True
+        elif key in ("--no-create-home",):
+            no_create_home = True
+        elif key in ("--disabled-password",):
+            disabled_password = True
+        elif key in ("--disabled-login",):
+            disabled_login = True
+        elif key in ("--force-badname",):
+            force_badname = True
+        elif key in ("--quiet", "-q"):
+            pass
+        elif key in ("--home", "--home-dir"):
+            home = _next_value()
+            if home is None:
+                return None
+        elif key in ("--shell",):
+            shell = _next_value()
+            if shell is None:
+                return None
+        elif key in ("--uid",):
+            uid = _next_value()
+            if uid is None:
+                return None
+        elif key in ("--gid",):
+            gid = _next_value()
+            if gid is None:
+                return None
+        elif key in ("--ingroup",):
+            ingroup = _next_value()
+            if ingroup is None:
+                return None
+        elif key in ("--gecos", "--comment"):
+            gecos = _next_value()
+            if gecos is None:
+                return None
+        elif key in ("--password",):
+            if _next_value() is None:
+                return None
+        elif arg.startswith("-"):
+            return None
+        else:
+            positionals.append(arg)
+        i += 1
+
+    if len(positionals) == 2 and not system:
+        # adduser <existing-user> <group>: add user to group.
+        return [f"usermod -aG {positionals[1]} {positionals[0]}"]
+    if len(positionals) != 1 or not system:
+        return None
+    username = positionals[0]
+    lines: List[str] = []
+    group_name: Optional[str] = None
+    if create_group:
+        group_name = username
+    elif ingroup:
+        group_name = ingroup
+    if group_name:
+        gcmd = "groupadd -r"
+        if create_group and gid:
+            gcmd += f" --gid {gid}"
+        lines.append(f"getent group {group_name} >/dev/null || {gcmd} {group_name}")
+    ucmd = ["useradd", "-r"]
+    if no_create_home or home in ("/nonexistent", "/none"):
+        ucmd.append("-M")
+    if home:
+        ucmd += ["-d", home]
+    if shell:
+        ucmd += ["-s", shell]
+    if uid:
+        ucmd += ["-u", uid]
+    if gecos:
+        ucmd += ["-c", gecos]
+    if force_badname:
+        ucmd.append("--force-badname")
+    primary_group = group_name or gid
+    if primary_group:
+        ucmd += ["-g", primary_group]
+    ucmd.append(username)
+    lines.append(f"getent passwd {username} >/dev/null || {' '.join(ucmd)}")
+    if disabled_password:
+        lines.append(f"usermod -p '!' {username}")
+    if disabled_login:
+        lines.append(f"usermod -L {username}")
+    return lines
+
+
+def _parse_useradd_cmd(tokens: List[str]) -> Optional[List[str]]:
+    """Translate a Debian useradd line to guarded Arch useradd lines."""
+    system = False
+    no_create_home = False
+    home: Optional[str] = None
+    shell: Optional[str] = None
+    uid: Optional[str] = None
+    gid: Optional[str] = None
+    groups: Optional[str] = None
+    gecos: Optional[str] = None
+    password: Optional[str] = None
+    user_group = False
+    disabled_password = False
+    disabled_login = False
+    force_badname = False
+    positionals: List[str] = []
+    args = tokens[1:]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        key, eq, inline_val = arg.partition("=")
+        val = inline_val if eq else None
+
+        def _next_value() -> Optional[str]:
+            nonlocal i
+            if val is not None:
+                return val
+            i += 1
+            return args[i] if i < len(args) else None
+
+        if key in ("--system", "-r"):
+            system = True
+        elif key in ("--create-home", "-m"):
+            pass
+        elif key in ("--no-create-home", "-M"):
+            no_create_home = True
+        elif key in ("--disabled-password",):
+            disabled_password = True
+        elif key in ("--disabled-login",):
+            disabled_login = True
+        elif key in ("--force-badname",):
+            force_badname = True
+        elif key in ("--user-group", "-U"):
+            user_group = True
+        elif key in ("--home-dir", "-d"):
+            home = _next_value()
+            if home is None:
+                return None
+        elif key in ("--shell", "-s"):
+            shell = _next_value()
+            if shell is None:
+                return None
+        elif key in ("--uid", "-u"):
+            uid = _next_value()
+            if uid is None:
+                return None
+        elif key in ("--gid", "-g"):
+            gid = _next_value()
+            if gid is None:
+                return None
+        elif key in ("--groups", "-G"):
+            groups = _next_value()
+            if groups is None:
+                return None
+        elif key in ("--comment", "-c"):
+            gecos = _next_value()
+            if gecos is None:
+                return None
+        elif key in ("--password", "-p"):
+            password = _next_value()
+            if password is None:
+                return None
+        elif arg.startswith("-") and arg != "-":
+            return None
+        else:
+            positionals.append(arg)
+        i += 1
+    if len(positionals) != 1:
+        return None
+    username = positionals[0]
+    lines: List[str] = []
+    if user_group:
+        lines.append(f"getent group {username} >/dev/null || groupadd {username}")
+    ucmd = ["useradd"]
+    if system:
+        ucmd.append("-r")
+    if no_create_home:
+        ucmd.append("-M")
+    if home:
+        ucmd += ["-d", home]
+    if shell:
+        ucmd += ["-s", shell]
+    if uid:
+        ucmd += ["-u", uid]
+    if gid:
+        ucmd += ["-g", gid]
+    elif user_group:
+        ucmd += ["-g", username]
+    if groups:
+        ucmd += ["-G", groups]
+    if gecos:
+        ucmd += ["-c", gecos]
+    if password:
+        ucmd += ["-p", password]
+    if force_badname:
+        ucmd.append("--force-badname")
+    ucmd.append(username)
+    lines.append(f"getent passwd {username} >/dev/null || {' '.join(ucmd)}")
+    if disabled_password:
+        lines.append(f"usermod -p '!' {username}")
+    if disabled_login:
+        lines.append(f"usermod -L {username}")
+    return lines
+
+
+def _user_group_script(body: str, *, allow_systemd_lines: bool = False) -> Optional[str]:
+    """Port user/group creation lines from a Debian script to Arch equivalents.
+
+    Recognized passthrough commands (mkdir/chmod/chown/chsh/install) are kept
+    verbatim with simple shell variables substituted. Any other substantive
+    command aborts the port (returns None) so the caller can fall back.
+    """
+    import shlex as _shlex
+
+    joined = body.replace("\\\n", " ")
+    variables: Dict[str, str] = {}
+    out_lines: List[str] = []
+    saw_user_cmd = False
+
+    def _substitute(token: str) -> str:
+        def _repl(m: "re.Match[str]") -> str:
+            return variables.get(m.group(1) or m.group(2), m.group(0))
+
+        return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _repl, token)
+
+    for raw_line in joined.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line in ("set -e", "set -eu"):
+            continue
+        assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", line)
+        if assign and not line.startswith(("if", "for", "while")):
+            val = assign.group(2).strip().strip('"').strip("'")
+            if "$(" not in val:
+                # Resolve references to previously assigned variables now
+                # (e.g. SNMP_GROUP="$SNMP_USER").
+                val = _substitute(val)
+                if re.search(r"\$[A-Za-z_]", val):
+                    variables.pop(assign.group(1), None)
+                else:
+                    variables[assign.group(1)] = val
+            else:
+                variables.pop(assign.group(1), None)
+            continue
+        if "debconf" in line and ("confmodule" in line or line.startswith(".") or line.startswith("db_")):
+            continue
+        if line.startswith("db_"):
+            continue
+        # Guards/case labels whose inner commands we emit unconditionally
+        # (getent guards are regenerated around useradd/groupadd lines).
+        if (
+            re.match(r"^if\s+!?\s*getent\s+(passwd|group)\s+\S+", line)
+            or re.match(r"^if\s+!\s*\[\s+-d\s+", line)
+            or re.match(r'^if\s+\[\s*"?x?\$[A-Za-z_][A-Za-z0-9_]*"?\s*(?:!=|=)', line)
+            or line in ("fi", "esac")
+            or line.startswith("case ")
+            or re.match(r"^\w+\)$", line)
+        ):
+            continue
+        if allow_systemd_lines and (
+            "systemd" in line
+            or "systemctl" in line
+            or line.startswith("_dh_action=")
+            or (line.startswith("if ") and "$1" in line)
+        ):
+            continue
+        try:
+            tokens = _shlex.split(line)
+        except ValueError:
+            return None
+        if not tokens:
+            continue
+        tokens = [_substitute(tok) for tok in tokens]
+        if any(re.search(r"\$[A-Za-z_]", tok) for tok in tokens):
+            if allow_systemd_lines and saw_user_cmd:
+                break
+            return None
+        cmd = tokens[0]
+        if cmd in ("addgroup", "groupadd"):
+            parsed = _parse_group_cmd(tokens)
+            if parsed is None:
+                return None
+            saw_user_cmd = True
+            out_lines.extend(parsed)
+        elif cmd == "adduser":
+            parsed = _parse_adduser_cmd(tokens)
+            if parsed is None:
+                return None
+            saw_user_cmd = True
+            out_lines.extend(parsed)
+        elif cmd == "useradd":
+            parsed = _parse_useradd_cmd(tokens)
+            if parsed is None:
+                return None
+            saw_user_cmd = True
+            out_lines.extend(parsed)
+        elif cmd in ("mkdir", "chmod", "chown", "chsh", "install"):
+            out_lines.append(_shlex.join(tokens))
+        elif allow_systemd_lines and saw_user_cmd:
+            # Partial port: keep user/group lines collected so far and stop
+            # at the first unrecognized command (combined with systemd script).
+            break
+        else:
+            return None
+    if not saw_user_cmd or not out_lines:
+        return None
+    return "\n".join(out_lines) + "\n"
+
+
 def _translate_maintainer_scripts(control_dir: str) -> Tuple[Optional[str], List[str], List[str], List[str]]:
     """Return (.INSTALL text or None, kept, skipped, trivial) script names."""
     kept: Dict[str, str] = {}
@@ -594,9 +962,21 @@ def _translate_maintainer_scripts(control_dir: str) -> Tuple[Optional[str], List
                 extra_post_remove = alt_remove
                 continue
         if name == "postinst":
+            ug_script = _user_group_script(body, allow_systemd_lines=True)
             systemd_script = _systemd_actions_script(body)
+            if ug_script is not None and systemd_script is not None:
+                kept[name] = ug_script + systemd_script
+                continue
+            if ug_script is not None and "systemd" not in body and "systemctl" not in body:
+                kept[name] = ug_script
+                continue
             if systemd_script is not None:
                 kept[name] = systemd_script
+                continue
+        if name == "preinst":
+            ug_script = _user_group_script(body)
+            if ug_script is not None:
+                kept[name] = ug_script
                 continue
         if name in ("prerm", "postrm"):
             stop_script = _systemd_stop_script(body)
