@@ -1126,6 +1126,39 @@ def _ollama_models() -> List[str]:
     return models
 
 
+def _npm_update_cmd() -> List[str]:
+    """npm global-update argv, using sudo when the global prefix isn't writable.
+
+    A system prefix (e.g. /usr) is root-owned, so plain ``npm update -g``
+    fails with EACCES there; an explicit ``--prefix`` keeps sudo targeting
+    the probed prefix instead of /root's npm config. A user-owned prefix
+    (e.g. ~/.npm-global) is updated as the current user.
+    """
+    plain = ["npm", "update", "-g"]
+    try:
+        p = subprocess.run(
+            ["npm", "config", "get", "prefix"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        prefix = (p.stdout or "").strip()
+    except Exception:
+        return plain
+    if p.returncode != 0 or not prefix:
+        return plain
+    if os.access(prefix, os.W_OK):
+        return plain
+    home = os.path.expanduser("~")
+    try:
+        under_home = os.path.commonpath([prefix, home]) == home
+    except ValueError:
+        under_home = False
+    if under_home or not shutil.which("sudo"):
+        return plain
+    return ["sudo", "npm", "update", "-g", "--prefix", prefix]
+
+
 def _update_steps(info) -> List[tuple[str, List[List[str]]]]:
     """Whole-system update steps as (label, [argv, ...]) in topgrade order.
 
@@ -1172,7 +1205,7 @@ def _update_steps(info) -> List[tuple[str, List[List[str]]]]:
     if shutil.which("pipx"):
         steps.append(("pipx", [["pipx", "upgrade-all"]]))
     if shutil.which("npm"):
-        steps.append(("Node Package Manager", [["npm", "update", "-g"]]))
+        steps.append(("Node Package Manager", [_npm_update_cmd()]))
     if shutil.which("tldr"):
         steps.append(("tldr", [["tldr", "--update"]]))
     models = _ollama_models()

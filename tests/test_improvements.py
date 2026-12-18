@@ -10,6 +10,7 @@ import omni.mappings as mappings_module
 from omni import backend
 from omni.cli import (
     _normalize_argv,
+    _npm_update_cmd,
     _ollama_models,
     _update_steps,
     build_parser,
@@ -182,6 +183,29 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             "omni.cli.subprocess.run", return_value=fake
         ):
             self.assertEqual(_ollama_models(), ["llama3:latest", "qwen2.5:7b"])
+
+    def test_npm_update_cmd_prefix_writability(self):
+        plain = ["npm", "update", "-g"]
+        # System prefix, not writable -> sudo with explicit prefix.
+        fake_sys = types.SimpleNamespace(returncode=0, stdout="/usr\n")
+        with mock.patch("omni.cli.subprocess.run", return_value=fake_sys), mock.patch(
+            "omni.cli.os.access", return_value=False
+        ), mock.patch("omni.cli.shutil.which", return_value=True):
+            self.assertEqual(
+                _npm_update_cmd(), ["sudo", "npm", "update", "-g", "--prefix", "/usr"]
+            )
+        # User-owned prefix -> plain npm.
+        fake_user = types.SimpleNamespace(
+            returncode=0, stdout="/home/archmagikxiii/.npm-global\n"
+        )
+        with mock.patch("omni.cli.subprocess.run", return_value=fake_user), mock.patch(
+            "omni.cli.os.access", return_value=True
+        ):
+            self.assertEqual(_npm_update_cmd(), plain)
+        # Probe failure -> plain npm fallback.
+        fake_fail = types.SimpleNamespace(returncode=1, stdout="")
+        with mock.patch("omni.cli.subprocess.run", return_value=fake_fail):
+            self.assertEqual(_npm_update_cmd(), plain)
 
     def test_cmd_update_summary(self):
         fake_steps = [
