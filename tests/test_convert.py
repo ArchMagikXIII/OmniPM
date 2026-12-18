@@ -3098,6 +3098,57 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         self.assertEqual(skipped, [])
         self.assertIn("cat <<-'EOM'\n\tbody line\n\tEOM\n", install)
 
+    def test_install_helpers_are_kept_in_all_formats(self):
+        install = (
+            "#!/bin/sh\n"
+            "update_etc_shells() {\n"
+            "  echo '/usr/bin/git-shell'\n"
+            "}\n"
+            "post_install() {\n"
+            "  update_etc_shells\n"
+            "}\n"
+            "post_remove() {\n"
+            "  update_etc_shells\n"
+            "}\n"
+        )
+        bodies = convert_module._parse_arch_install_script(install)
+        self.assertIn("update_etc_shells() {", bodies[convert_module._ARCH_INSTALL_HELPERS_KEY])
+        self.assertEqual(bodies["post_install"], "  update_etc_shells")
+
+        deb, skipped = _arch_install_to_deb_scripts(bodies, "2.0-1")
+        self.assertEqual(skipped, [])
+        for script in deb.values():
+            self.assertIn("update_etc_shells() {", script)
+            self.assertLess(script.index("update_etc_shells() {"), script.index('case "$1" in'))
+
+        rpm, rpm_skipped = _arch_install_to_rpm_scriptlets(bodies, "2.0-1")
+        self.assertEqual(rpm_skipped, [])
+        for scriptlet in rpm.values():
+            self.assertIn("update_etc_shells() {", scriptlet)
+
+        inst, rem, xbps_skipped = _arch_install_to_xbps_scripts(bodies, "2.0-1")
+        self.assertEqual(xbps_skipped, [])
+        for script in (inst, rem):
+            self.assertIsNotNone(script)
+            self.assertIn("update_etc_shells() {", script)
+            self.assertLess(script.index("update_etc_shells() {"), script.index('case "$1" in'))
+
+    def test_install_helper_bashism_selects_bash_shebang(self):
+        install = (
+            "#!/bin/bash\n"
+            "sd_booted() {\n"
+            "  [[ -d run/systemd/system ]]\n"
+            "}\n"
+            "post_install() {\n"
+            "  sd_booted\n"
+            "}\n"
+        )
+        bodies = convert_module._parse_arch_install_script(install)
+        scripts, skipped = _arch_install_to_deb_scripts(bodies, "1.0-1")
+        self.assertEqual(skipped, [])
+        self.assertTrue(scripts["postinst"].startswith("#!/bin/bash\n"))
+        self.assertTrue(scripts["postinst"].startswith("#!/bin/bash\nset -e\nsd_booted() {"))
+
     def test_rpm_install_keeps_eq1_test_valid(self):
         bodies = {
             "post_install": (

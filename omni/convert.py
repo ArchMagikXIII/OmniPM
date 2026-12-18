@@ -4476,24 +4476,43 @@ _ARCH_INSTALL_FUNCTIONS = {
 }
 
 
+# Key under which helper function definitions (anything in .INSTALL that is
+# not a pre_*/post_* function) are stored by _parse_arch_install_script.
+_ARCH_INSTALL_HELPERS_KEY = "__arch_helpers__"
+
+
 def _parse_arch_install_script(text: str) -> Dict[str, str]:
-    """Parse shell functions from an Arch .INSTALL script by name."""
+    """Parse shell functions from an Arch .INSTALL script by name.
+
+    Helper functions defined outside the pre_*/post_* set are kept together
+    under ``_ARCH_INSTALL_HELPERS_KEY`` so generated scripts do not call
+    undefined functions.
+    """
     bodies: Dict[str, str] = {}
+    helpers: List[str] = []
     current: Optional[str] = None
+    is_helper = False
     buf: List[str] = []
     for line in text.splitlines():
         if current is None:
             m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{", line)
-            if m and m.group(1) in _ARCH_INSTALL_FUNCTIONS:
+            if m:
                 current = m.group(1)
-                buf = []
+                is_helper = current not in _ARCH_INSTALL_FUNCTIONS
+                buf = [line] if is_helper else []
             continue
         if line.strip() == "}":
-            bodies[current] = "\n".join(buf).strip("\n")
+            if is_helper:
+                buf.append(line)
+                helpers.append("\n".join(buf))
+            else:
+                bodies[current] = "\n".join(buf).strip("\n")
             current = None
             buf = []
             continue
         buf.append(line)
+    if helpers:
+        bodies[_ARCH_INSTALL_HELPERS_KEY] = "\n\n".join(helpers)
     return bodies
 
 
@@ -4502,6 +4521,8 @@ def _usable_install_bodies(bodies: Dict[str, str]) -> Tuple[Dict[str, str], List
     usable: Dict[str, str] = {}
     skipped: List[str] = []
     for name, body in bodies.items():
+        if name == _ARCH_INSTALL_HELPERS_KEY:
+            continue
         if not body.strip() or _script_body_is_trivial(body):
             continue
         if "$1" in body or "$2" in body:
@@ -4684,6 +4705,7 @@ def _arch_install_to_deb_scripts(bodies: Dict[str, str], new_version: str) -> Tu
     scripts: Dict[str, str] = {}
     kept_funcs: set[str] = set()
     candidate_funcs: set[str] = set()
+    helpers = bodies.get(_ARCH_INSTALL_HELPERS_KEY, "").strip("\n")
     for script_name, cases in contexts.items():
         parts: List[Tuple[str, str]] = []
         for case_value, func_name, is_upgrade, keep2 in cases:
@@ -4705,8 +4727,11 @@ def _arch_install_to_deb_scripts(bodies: Dict[str, str], new_version: str) -> Tu
         if not parts:
             continue
         combined = "\n".join(body for _case, body in parts)
-        lines = ["#!/bin/bash" if _BASHISM_RE.search(combined) else "#!/bin/sh", "set -e"]
-        if re.search(r"\bvercmp\b", combined):
+        all_code = f"{helpers}\n{combined}" if helpers else combined
+        lines = ["#!/bin/bash" if _BASHISM_RE.search(all_code) else "#!/bin/sh", "set -e"]
+        if helpers:
+            lines.append(helpers)
+        if re.search(r"\bvercmp\b", all_code):
             lines.append(_DEB_VERCMP_HELPER.rstrip("\n"))
         lines.append('case "$1" in')
         for case_value, body in parts:
@@ -4773,7 +4798,13 @@ def _arch_install_to_rpm_scriptlets(
                 skipped.append(func_name)
             continue
         combined[tag].append(transformed)
-    scriptlets = {tag: "\n".join(parts) + "\n" for tag, parts in combined.items() if parts}
+    helpers = bodies.get(_ARCH_INSTALL_HELPERS_KEY, "").strip("\n")
+    scriptlets = {}
+    for tag, parts in combined.items():
+        if not parts:
+            continue
+        text = "\n".join(parts)
+        scriptlets[tag] = (f"{helpers}\n{text}\n" if helpers else f"{text}\n")
     return scriptlets, sorted(skipped)
 
 
@@ -6257,12 +6288,17 @@ def _arch_install_to_xbps_scripts(
         indented = "\n".join(_emit_indented_lines(transformed, "    "))
         return f'if [ "$4" {guard} ]; then\n{indented}\nfi'
 
+    helpers = bodies.get(_ARCH_INSTALL_HELPERS_KEY, "").strip("\n")
+
     def _script(pre_parts: List[str], post_parts: List[str]) -> Optional[str]:
         pre_parts = [p for p in pre_parts if p]
         post_parts = [p for p in post_parts if p]
         if not pre_parts and not post_parts:
             return None
-        lines = ["#!/bin/sh", 'case "$1" in']
+        lines = ["#!/bin/sh"]
+        if helpers:
+            lines.append(helpers)
+        lines.append('case "$1" in')
         if pre_parts:
             lines.append("pre)")
             for part in pre_parts:
