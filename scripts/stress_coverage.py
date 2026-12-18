@@ -13,9 +13,11 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -124,6 +126,27 @@ ARCH_PACKAGES = [
 ]
 
 
+def _syntax_check(script: str, shell: str = "bash"):
+    """Check a generated script with ``<shell> -n``.
+
+    Returns (checked, error). ``checked`` is False when the shell is missing
+    on this host; ``error`` is None when the script parses cleanly.
+    """
+    shell_path = shutil.which(shell)
+    if not shell_path:
+        return False, None
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as fh:
+        fh.write(script)
+        path = fh.name
+    try:
+        proc = subprocess.run([shell_path, "-n", path], capture_output=True, text=True)
+        if proc.returncode != 0:
+            return True, (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        return True, None
+    finally:
+        os.unlink(path)
+
+
 def _reverse_record(name: str, cache_dir: str) -> dict:
     found = fetch_arch_package_by_name(name, cache_dir)
     if not found:
@@ -138,7 +161,27 @@ def _reverse_record(name: str, cache_dir: str) -> dict:
     bodies = _parse_arch_install_script(install_text)
     deb_scripts, deb_skipped = _arch_install_to_deb_scripts(bodies, "1.0")
     rpm_scriptlets, rpm_skipped = _arch_install_to_rpm_scriptlets(bodies, "1.0")
-    _inst, _rem, xbps_skipped = _arch_install_to_xbps_scripts(bodies, "1.0")
+    inst_script, rem_script, xbps_skipped = _arch_install_to_xbps_scripts(bodies, "1.0")
+    syntax_checked = 0
+    syntax_failures: dict = {}
+    for script_name, script_text in deb_scripts.items():
+        shell = "sh" if script_text.startswith("#!/bin/sh") else "bash"
+        checked, err = _syntax_check(script_text, shell)
+        syntax_checked += int(checked)
+        if err:
+            syntax_failures[f"deb:{script_name}"] = err
+    for scriptlet_name, script_text in rpm_scriptlets.items():
+        checked, err = _syntax_check(script_text, "bash")
+        syntax_checked += int(checked)
+        if err:
+            syntax_failures[f"rpm:{scriptlet_name}"] = err
+    for script_name, script_text in (("install", inst_script), ("remove", rem_script)):
+        if not script_text:
+            continue
+        checked, err = _syntax_check(script_text, "sh")
+        syntax_checked += int(checked)
+        if err:
+            syntax_failures[f"xbps:{script_name}"] = err
     lines_by_func = {
         func: _substantive_lines(bodies.get(func, ""))
         for func in set(deb_skipped) | set(rpm_skipped) | set(xbps_skipped)
@@ -153,6 +196,8 @@ def _reverse_record(name: str, cache_dir: str) -> dict:
         "xbps_skipped": xbps_skipped,
         "skipped": {f: n for f, n in lines_by_func.items() if n},
         "skipped_lines": sum(lines_by_func.values()),
+        "syntax_checked": syntax_checked,
+        "syntax_failures": syntax_failures,
         "pkg": os.path.basename(pkg_path),
     }
 
@@ -166,19 +211,28 @@ def _package_record(name: str, cache_dir: str) -> dict:
     ctl_dir = os.path.join(cache_dir, "ctl", name)
     if not os.path.exists(os.path.join(ctl_dir, ".done")):
         _extract_control(deb_path, ctl_dir)
-    _text, kept, skipped, trivial = _translate_maintainer_scripts(ctl_dir, pkgname=name)
+    text, kept, skipped, trivial = _translate_maintainer_scripts(ctl_dir, pkgname=name)
     skipped_detail = {}
     for script in skipped:
         path = os.path.join(ctl_dir, script)
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8", errors="ignore") as fh:
                 skipped_detail[script] = _substantive_lines(fh.read())
+    syntax_checked = 0
+    syntax_failures: dict = {}
+    if text:
+        checked, err = _syntax_check(text, "bash")
+        syntax_checked += int(checked)
+        if err:
+            syntax_failures["install"] = err
     return {
         "package": name,
         "kept": kept,
         "skipped": skipped_detail,
         "trivial": trivial,
         "skipped_lines": sum(skipped_detail.values()),
+        "syntax_checked": syntax_checked,
+        "syntax_failures": syntax_failures,
         "deb": os.path.basename(deb_path),
     }
 
@@ -256,6 +310,18 @@ def main(argv=None) -> int:
         total_skipped = sum(len(r["skipped"]) for r in ok_records)
         print(f"Scripts kept: {total_kept}, skipped: {total_skipped} ({total_skipped_lines} substantive lines)")
         skipped_key = "skipped"
+    total_syntax_checked = sum(r.get("syntax_checked", 0) for r in ok_records)
+    failed_syntax = [
+        (r["package"], name, err)
+        for r in ok_records
+        for name, err in r.get("syntax_failures", {}).items()
+    ]
+    print(
+        f"Syntax checks: {total_syntax_checked - len(failed_syntax)}/{total_syntax_checked} "
+        f"script(s) OK"
+    )
+    for pkg_name, script_name, err in failed_syntax:
+        print(f"  {pkg_name} [{script_name}]: {err.splitlines()[0] if err else 'syntax error'}")
     print()
     print("Worst offenders (by skipped substantive lines):")
     for record in sorted(ok_records, key=lambda r: -r["skipped_lines"])[:15]:

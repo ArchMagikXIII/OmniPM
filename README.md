@@ -262,7 +262,7 @@ tests/                # Unit tests
 - Debian infrastructure dependencies with no Arch equivalent (`debconf*`, `ucf`, …) are omitted with an explicit unmapped-dependency note. Script-heavy packages may still need manual ports (e.g. `ca-certificates` now gets a generated trust-bundle script for its `update-ca-certificates` postinst/postrm calls, proven to rebuild the bundle with 148 certs; Debian `update-alternatives` install/remove calls are ported to direct symlink creation/cleanup; PostgreSQL cluster creation (`configure_version`) and MariaDB data-directory initialization (`mariadb-install-db`) are ported to generated Arch init scripts).
 - Source builds are best-effort and depend on the upstream build system and dependencies being discoverable.
 
-Development: run `python3 scripts/stress_coverage.py [packages…]` to measure maintainer-script translation coverage across popular Debian packages, or `python3 scripts/stress_coverage.py --reverse` to measure Arch `.INSTALL` translation to Debian/RPM/xbps (cached downloads under `/tmp/omni-coverage`).
+Development: run `python3 scripts/stress_coverage.py [packages…]` to measure maintainer-script translation coverage across popular Debian packages, or `python3 scripts/stress_coverage.py --reverse` to measure Arch `.INSTALL` translation to Debian/RPM/xbps (cached downloads under `/tmp/omni-coverage`). Both modes also syntax-check each generated script with `bash -n`/`sh -n` and report failures.
 
 ## License
 
