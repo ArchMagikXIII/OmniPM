@@ -603,6 +603,270 @@ class TestConvertDebToArch(unittest.TestCase):
                         (root / "locale.conf").read_text().strip(), expected_conf
                     )
 
+    def test_apache2_defaults_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "enable_default_mpm() { a2enmod -m -q mpm_event; }\n"
+                "enable_default_modules() {\n"
+                "    for module in authz_host auth_basic alias dir \\\n"
+                "        env mime reqtimeout ; do\n"
+                "        a2enmod -m -q $module\n"
+                "    done\n}\n"
+                "enable_default_conf() {\n"
+                "    for conf in charset security serve-cgi-bin ; do\n"
+                "        a2enconf -m -q $conf\n"
+                "    done\n}\n"
+                "install_default_site() { a2ensite -q 000-default; }\n"
+                "cp /usr/share/apache2/default-site/index.html /var/www/html/index.html\n"
+                "touch /var/log/apache2/error.log\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("a2enmod -m -q mpm_event", text)
+            self.assertIn("for _omni_mod in authz_host auth_basic alias dir env mime reqtimeout; do", text)
+            self.assertIn("for _omni_conf in charset security serve-cgi-bin; do", text)
+            self.assertIn("a2ensite -q 000-default", text)
+            self.assertIn("/var/www/html/index.html", text)
+            self.assertNotIn("-m; do", text)
+            self.assertNotIn("$_omni_mod.load\" ] && [ ! -L \"/etc/apache2/mods-enabled/-m", text)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for apache2 defaults runtime test")
+    def test_apache2_defaults_runtime(self):
+        body = (
+            "a2enmod -m -q mpm_event\n"
+            "for module in authz_host alias reqtimeout ; do a2enmod -m -q $module; done\n"
+            "for conf in charset security ; do a2enconf -m -q $conf; done\n"
+            "a2ensite -q 000-default\n"
+            "cp /usr/share/apache2/default-site/index.html /var/www/html/index.html\n"
+            "touch /var/log/apache2/error.log /var/log/apache2/access.log /var/log/apache2/other_vhosts_access.log\n"
+        )
+        script = convert_module._apache2_defaults_script(body)
+        self.assertIsNotNone(script)
+        stub = (
+            "#!/bin/sh\n"
+            'last=""\n'
+            'for a in "$@"; do last=$a; done\n'
+            'case "$(basename "$0")" in\n'
+            '  a2enmod) mkdir -p "$OMNI_TEST_ROOT/etc/apache2/mods-enabled"; : > "$OMNI_TEST_ROOT/etc/apache2/mods-enabled/$last.load" ;;\n'
+            '  a2enconf) mkdir -p "$OMNI_TEST_ROOT/etc/apache2/conf-enabled"; : > "$OMNI_TEST_ROOT/etc/apache2/conf-enabled/$last.conf" ;;\n'
+            '  a2ensite) mkdir -p "$OMNI_TEST_ROOT/etc/apache2/sites-enabled"; : > "$OMNI_TEST_ROOT/etc/apache2/sites-enabled/$last.conf" ;;\n'
+            "esac\n"
+        )
+        for preexisting_mpm in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bindir = root / "bin"
+                bindir.mkdir()
+                for tool in ("a2enmod", "a2enconf", "a2ensite"):
+                    tool_path = bindir / tool
+                    tool_path.write_text(stub, encoding="utf-8")
+                    tool_path.chmod(0o755)
+                (root / "usr" / "share" / "apache2" / "default-site").mkdir(parents=True)
+                (root / "usr" / "share" / "apache2" / "default-site" / "index.html").write_text(
+                    "apache2 default\n", encoding="utf-8"
+                )
+                (root / "var" / "www" / "html").mkdir(parents=True)
+                enabled = root / "etc" / "apache2" / "mods-enabled"
+                enabled.mkdir(parents=True)
+                if preexisting_mpm:
+                    (enabled / "mpm_prefork.load").touch()
+                rewritten = (
+                    script.replace("/usr/sbin/a2enmod", f"{td}/bin/a2enmod")
+                    .replace("/usr/sbin/a2enconf", f"{td}/bin/a2enconf")
+                    .replace("/usr/sbin/a2ensite", f"{td}/bin/a2ensite")
+                    .replace("/etc/apache2", f"{td}/etc/apache2")
+                    .replace("/usr/share/apache2", f"{td}/usr/share/apache2")
+                    .replace("/var/www", f"{td}/var/www")
+                    .replace("/var/log/apache2", f"{td}/var/log/apache2")
+                )
+                env = dict(os.environ)
+                env["OMNI_TEST_ROOT"] = td
+                result = subprocess.run(
+                    ["bash", "-c", rewritten], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((enabled / "authz_host.load").exists())
+                self.assertTrue((enabled / "reqtimeout.load").exists())
+                if preexisting_mpm:
+                    self.assertFalse((enabled / "mpm_event.load").exists())
+                else:
+                    self.assertTrue((enabled / "mpm_event.load").exists())
+                self.assertTrue(
+                    (root / "etc" / "apache2" / "conf-enabled" / "security.conf").exists()
+                )
+                self.assertTrue(
+                    (root / "etc" / "apache2" / "sites-enabled" / "000-default.conf").exists()
+                )
+                self.assertEqual(
+                    (root / "var" / "www" / "html" / "index.html").read_text().strip(),
+                    "apache2 default",
+                )
+                log_path = root / "var" / "log" / "apache2" / "error.log"
+                self.assertTrue(log_path.exists())
+                self.assertEqual(os.stat(log_path).st_mode & 0o777, 0o640)
+
+    def test_postfix_postinst_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "set_postconf() { postconf -e \"$@\"; }\n"
+                'db_get postfix/main_mailer_type && mailer="$RET"\n'
+                'cp /usr/share/postfix/main.cf.debian main.cf\n'
+                "set_postconf \"myhostname=$myhostname\"\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("configure Postfix (Debian postfix postinst equivalent)", text)
+            self.assertIn("main.cf.debian", text)
+            self.assertIn("OMNI_DEBCONF_POSTFIX_MAIN_MAILER_TYPE", text)
+            self.assertIn("newaliases", text)
+            self.assertIn("useradd", text)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash required for postfix runtime test")
+    def test_postfix_script_runtime(self):
+        script = convert_module._POSTFIX_SCRIPT
+        postconf_stub = (
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "path = os.environ['OMNI_TEST_MAINCF']\n"
+            "if len(sys.argv) >= 3 and sys.argv[1] == '-e':\n"
+            "    kv = sys.argv[2]\n"
+            "    key = kv.split('=', 1)[0]\n"
+            "    lines = []\n"
+            "    if os.path.exists(path):\n"
+            "        lines = [l for l in open(path).read().splitlines()\n"
+            "                 if not (l.startswith(key + ' ') or l.startswith(key + '=') or l.startswith(key + chr(9)))]\n"
+            "    lines.append(kv.replace('=', ' = ', 1))\n"
+            "    open(path, 'w').write('\\n'.join(lines) + '\\n')\n"
+        )
+        cases = [
+            ({}, "Internet Site", True),
+            (
+                {
+                    "OMNI_DEBCONF_POSTFIX_MAIN_MAILER_TYPE": "Local only",
+                    "OMNI_DEBCONF_POSTFIX_RELAYHOST": "[smtp.example.com]",
+                    "OMNI_DEBCONF_POSTFIX_DESTINATIONS": "testhost.example.com, localhost",
+                    "OMNI_DEBCONF_POSTFIX_ROOT_ADDRESS": "admin@example.com",
+                },
+                "Local only",
+                True,
+            ),
+            ({"OMNI_DEBCONF_POSTFIX_MAIN_MAILER_TYPE": "No configuration"}, "No configuration", False),
+        ]
+        for extra_env, mailer, expect_maincf in cases:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                share = root / "share" / "postfix"
+                share.mkdir(parents=True)
+                (share / "main.cf.debian").write_text(
+                    "myorigin = $myhostname\n"
+                    "inet_protocols = all\n"
+                    "mydestination = $myhostname, localhost\n"
+                    "alias_maps = $alias_database, nis:mail.aliases\n"
+                    "alias_database = hash:/etc/aliases\n"
+                    "relayhost =\n",
+                    encoding="utf-8",
+                )
+                (share / "master.cf.dist").write_text(
+                    "smtp inet n - y - - smtpd\n", encoding="utf-8"
+                )
+                (share / "main.cf.tls").write_text(
+                    "smtp_tls_security_level = may\n", encoding="utf-8"
+                )
+                (root / "ssl" / "private").mkdir(parents=True)
+                (root / "ssl" / "private" / "ssl-cert-snakeoil.key").touch()
+                (root / "etc").mkdir(parents=True, exist_ok=True)
+                (root / "etc" / "hostname").write_text("testhost.example.com\n", encoding="utf-8")
+                (root / "etc" / "resolv.conf").write_text("search example.org\n", encoding="utf-8")
+                (root / "var" / "lib" / "postfix").mkdir(parents=True)
+                (root / "var" / "spool" / "postfix").mkdir(parents=True)
+                bindir = root / "bin"
+                bindir.mkdir()
+                (bindir / "postconf").write_text(postconf_stub, encoding="utf-8")
+                (bindir / "postconf").chmod(0o755)
+                for tool in ("postdrop", "postqueue", "newaliases"):
+                    tool_path = bindir / tool
+                    tool_path.write_text(
+                        '#!/bin/sh\ntouch "$OMNI_TEST_MARKER"\n', encoding="utf-8"
+                    )
+                    tool_path.chmod(0o755)
+                getent_stub = bindir / "getent"
+                getent_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                getent_stub.chmod(0o755)
+                marker = root / "newaliases.called"
+                rewritten = (
+                    script.replace("/usr/sbin/postconf", f"{td}/bin/postconf")
+                    .replace("/usr/sbin/postdrop", f"{td}/bin/postdrop")
+                    .replace("/usr/sbin/postqueue", f"{td}/bin/postqueue")
+                    .replace("/usr/bin/newaliases", f"{td}/bin/newaliases")
+                    .replace("/usr/share/postfix", f"{td}/share/postfix")
+                    .replace("/etc/postfix", f"{td}/etc/postfix")
+                    .replace("/etc/ssl/private", f"{td}/ssl/private")
+                    .replace("/etc/aliases", f"{td}/etc/aliases")
+                    .replace("/etc/mailname", f"{td}/etc/mailname")
+                    .replace("/etc/hostname", f"{td}/etc/hostname")
+                    .replace("/etc/resolv.conf", f"{td}/etc/resolv.conf")
+                    .replace("/var/lib/postfix", f"{td}/var/lib/postfix")
+                    .replace("/var/spool/postfix", f"{td}/var/spool/postfix")
+                )
+                env = dict(os.environ)
+                env["PATH"] = f"{bindir}:{env['PATH']}"
+                env["OMNI_TEST_MAINCF"] = f"{td}/etc/postfix/main.cf"
+                env["OMNI_TEST_MARKER"] = str(marker)
+                for key in list(env):
+                    if key.startswith("OMNI_DEBCONF_POSTFIX"):
+                        env.pop(key)
+                env.update(extra_env)
+                result = subprocess.run(
+                    ["bash", "-c", rewritten], env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                maincf = root / "etc" / "postfix" / "main.cf"
+                mastercf = root / "etc" / "postfix" / "master.cf"
+                self.assertTrue(mastercf.exists(), "master.cf should be created")
+                dynamicmaps = root / "etc" / "postfix" / "dynamicmaps.cf"
+                self.assertTrue(dynamicmaps.read_text().startswith("# dict-type"))
+                if not expect_maincf:
+                    self.assertFalse(maincf.exists())
+                    continue
+                self.assertTrue(maincf.exists())
+                content = maincf.read_text()
+                self.assertIn("smtp_tls_security_level", content)
+                self.assertIn("smtpd_relay_restrictions = permit_mynetworks", content)
+                self.assertRegex(content, r"(?m)^alias_maps = hash:\S*/etc/aliases$")
+                self.assertNotIn("nis:mail.aliases", content)
+                self.assertTrue(
+                    any(
+                        line.startswith("myhostname")
+                        and "." in line.split("=", 1)[1]
+                        for line in content.splitlines()
+                    ),
+                    content,
+                )
+                if mailer == "Local only":
+                    self.assertIn("inet_interfaces = loopback-only", content)
+                    self.assertIn("relayhost = [smtp.example.com]", content)
+                    self.assertIn(
+                        "mydestination = testhost.example.com, localhost", content
+                    )
+                    aliases = (root / "etc" / "aliases").read_text()
+                    self.assertIn("root:", aliases)
+                    self.assertIn("admin@example.com", aliases)
+                else:
+                    self.assertIn("inet_interfaces = all", content)
+                aliases = (root / "etc" / "aliases").read_text()
+                self.assertIn("postmaster:", aliases)
+                self.assertTrue(marker.exists(), "newaliases should have run")
+
     def test_generated_config_porting(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
