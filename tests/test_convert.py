@@ -341,6 +341,30 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("test -e /etc/foo.conf || cp /usr/share/foo/foo.conf /etc/foo.conf", text)
             self.assertIn("rm -f /etc/foo.conf", text)
 
+    def test_debconf_config_template_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                ". /usr/share/debconf/confmodule\n"
+                "db_get foo/bar\n"
+                'new_config="$(mktemp)"\n'
+                'cp -a /usr/share/foo/foo.conf "$new_config"\n'
+                'if [ "$RET" != true ]; then\n'
+                "    sed -i 's/^X refused/X yes/' \"$new_config\"\n"
+                "fi\n"
+                "ucf --three-way \"$new_config\" /etc/foo/foo.conf\n"
+                "ucfr foo /etc/foo.conf\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn(
+                "test -e /etc/foo/foo.conf || cp /usr/share/foo/foo.conf /etc/foo/foo.conf", text
+            )
+            self.assertIn("conditional edits dropped", text)
+
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")
         alts = _parse_dep_alternatives("libc6 (>= 2.31) | glibc2")
