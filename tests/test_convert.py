@@ -18,6 +18,7 @@ from omni.cli import _is_deb_input, _upgrade_converted_installs, build_parser
 from omni.cli import _is_rpm_input
 from omni.convert import (
     _arch_install_to_deb_scripts,
+    _arch_install_to_rpm_scriptlets,
     _arch_install_to_xbps_scripts,
     _choose_debian_entry,
     _elf_host_soname_warnings,
@@ -1903,6 +1904,22 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("post_install()", text)
             self.assertIn("echo installed", text)
 
+    def test_debconf_purge_only_postrm_is_trivial(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "postrm").write_text(
+                "#!/bin/sh\nset -e\n"
+                'if [ "$1" = purge ] && [ -e /usr/share/debconf/confmodule ]; then\n'
+                "\t. /usr/share/debconf/confmodule\n"
+                "\tdb_purge\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, trivial = _translate_maintainer_scripts(td)
+            self.assertIsNone(text)
+            self.assertEqual(kept, [])
+            self.assertEqual(skipped, [])
+            self.assertEqual(trivial, ["postrm"])
+
     def test_is_deb_input(self):
         self.assertTrue(_is_deb_input("https://example.com/x.deb?dl=1"))
         self.assertTrue(_is_deb_input("/tmp/x.deb"))
@@ -3001,6 +3018,22 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         install, _remove, skipped = _arch_install_to_xbps_scripts(bodies, "1.0-1")
         self.assertEqual(skipped, [])
         self.assertIn("cat <<-'EOM'\n\tbody line\n\tEOM\n", install)
+
+    def test_rpm_install_keeps_eq1_test_valid(self):
+        bodies = {
+            "post_install": (
+                'if [ "$1" -eq 1 ]; then\n'
+                "  echo fresh $1\n"
+                "fi\n"
+            ),
+            "post_upgrade": 'if [ "$1" -eq 2 ]; then\n  echo up $1\nfi\n',
+        }
+        scriptlets, skipped = _arch_install_to_rpm_scriptlets(bodies, "2.0-1")
+        self.assertEqual(skipped, [])
+        postin = scriptlets[convert_module._RPM_POSTIN]
+        self.assertIn('if [ "$1" -eq 1 ]; then', postin)
+        self.assertNotIn("if ; then", postin)
+        self.assertIn("echo fresh 2.0-1", postin)
 
 
 if __name__ == "__main__":

@@ -69,6 +69,12 @@ def _substantive_lines(body: str) -> int:
             continue
         if re.match(r'^chmod\s+[+-]x\s+"?/etc/init\.d/', stripped):
             continue
+        if stripped.startswith("if ") and "debconf/confmodule" in stripped:
+            continue
+        if re.match(r"^\.\s+/usr/share/debconf/confmodule\b", stripped):
+            continue
+        if stripped in ("db_purge", "fi"):
+            continue
         count += 1
     return count
 
@@ -133,17 +139,20 @@ def _reverse_record(name: str, cache_dir: str) -> dict:
     deb_scripts, deb_skipped = _arch_install_to_deb_scripts(bodies, "1.0")
     rpm_scriptlets, rpm_skipped = _arch_install_to_rpm_scriptlets(bodies, "1.0")
     _inst, _rem, xbps_skipped = _arch_install_to_xbps_scripts(bodies, "1.0")
-    skipped_detail = {
-        func: _substantive_lines(bodies.get(func, "")) for func in deb_skipped
+    lines_by_func = {
+        func: _substantive_lines(bodies.get(func, ""))
+        for func in set(deb_skipped) | set(rpm_skipped) | set(xbps_skipped)
     }
     return {
         "package": name,
         "functions": sorted(bodies),
         "deb_kept": sorted(deb_scripts),
-        "deb_skipped": skipped_detail,
+        "deb_skipped": {f: lines_by_func[f] for f in deb_skipped},
+        "rpm_kept": sorted(rpm_scriptlets),
         "rpm_skipped": rpm_skipped,
         "xbps_skipped": xbps_skipped,
-        "skipped_lines": sum(skipped_detail.values()),
+        "skipped": {f: n for f, n in lines_by_func.items() if n},
+        "skipped_lines": sum(lines_by_func.values()),
         "pkg": os.path.basename(pkg_path),
     }
 
@@ -230,12 +239,18 @@ def main(argv=None) -> int:
     if args.reverse:
         total_funcs = sum(len(r["functions"]) for r in ok_records)
         total_kept = sum(len(r["deb_kept"]) for r in ok_records)
-        total_skipped = sum(len(r["deb_skipped"]) for r in ok_records)
+        total_skipped = sum(len(r["skipped"]) for r in ok_records)
+        total_rpm_skipped = sum(len(r["rpm_skipped"]) for r in ok_records)
+        total_xbps_skipped = sum(len(r["xbps_skipped"]) for r in ok_records)
         print(
-            f"Debian scripts kept: {total_kept}, functions skipped: {total_skipped} "
+            f"Debian scripts kept: {total_kept}, functions skipped in any target: {total_skipped} "
             f"(of {total_funcs} .INSTALL functions, {total_skipped_lines} substantive lines)"
         )
-        skipped_key = "deb_skipped"
+        print(
+            f"RPM scriptlets skipped: {total_rpm_skipped}, "
+            f"xbps scripts skipped: {total_xbps_skipped}"
+        )
+        skipped_key = "skipped"
     else:
         total_kept = sum(len(r["kept"]) for r in ok_records)
         total_skipped = sum(len(r["skipped"]) for r in ok_records)

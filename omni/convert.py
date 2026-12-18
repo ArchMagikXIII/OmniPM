@@ -415,6 +415,13 @@ def _script_body_is_trivial(body: str) -> bool:
             continue
         if re.match(r'^chmod\s+[+-]x\s+"?/etc/init\.d/', line):
             continue
+        # debconf purge-only boilerplate: Arch has no debconf database.
+        if line.startswith("if ") and "debconf/confmodule" in line:
+            continue
+        if re.match(r"^\.\s+/usr/share/debconf/confmodule\b", line):
+            continue
+        if line == "db_purge":
+            continue
         if line == "fi":
             continue
         return False
@@ -4637,11 +4644,19 @@ def _rpm_transform_body(body: str, func_name: str, new_version: str) -> Optional
         if _DOLLAR1_EXP_RE.search(text) or _DOLLAR2_EXP_RE.search(text):
             return None
     else:  # pre_install / post_install: $1 -eq 1 tests stay valid in RPM (fresh install == 1)
-        stripped = _TEST_EQ1_RE.sub("", text)
-        stripped = _TEST_EQ2_RE.sub("false", stripped)
+        protected: List[str] = []
+
+        def _protect(m: re.Match) -> str:
+            protected.append(m.group(0))
+            return f"__OMNI_EQ1_{len(protected) - 1}__"
+
+        stripped = _TEST_EQ2_RE.sub("false", text)
+        stripped = _TEST_EQ1_RE.sub(_protect, stripped)
         stripped = _subst_dollar1_expansions(stripped, new_version)
         if stripped is None or _DOLLAR2_EXP_RE.search(stripped):
             return None
+        for i, expr in enumerate(protected):
+            stripped = stripped.replace(f"__OMNI_EQ1_{i}__", expr)
         return stripped
     return text
 
