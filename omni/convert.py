@@ -785,6 +785,15 @@ fi
 if [ -n "${OMNI_DEBCONF_EXIM4_MAILNAME:-}" ]; then
     printf '%s\\n' "$OMNI_DEBCONF_EXIM4_MAILNAME" > /etc/mailname || true
 fi
+if [ ! -e /etc/mailname ]; then
+    _omni_exim_mailname=$(hostname --fqdn 2>/dev/null || echo "")
+    if [ -z "$_omni_exim_mailname" ] && [ -r /etc/hostname ]; then
+        _omni_exim_mailname=$(cat /etc/hostname)
+    fi
+    case "$_omni_exim_mailname" in
+        *.*) printf '%s\\n' "$_omni_exim_mailname" > /etc/mailname || true ;;
+    esac
+fi
 if [ ! -e /etc/aliases ]; then
     printf '%s\\n' '# /etc/aliases' 'mailer-daemon: postmaster' 'postmaster: root' 'nobody: root' 'hostmaster: root' 'usenet: root' 'news: root' 'webmaster: root' 'www: root' 'ftp: root' 'abuse: root' 'noc: root' 'security: root' > /etc/aliases || true
 fi
@@ -1375,41 +1384,30 @@ def _ucf_port_script(body: str, *, remove: bool = False) -> Optional[str]:
     """Port ucf config-file installs/purges from a Debian script (partial).
 
     Extracts ``ucf`` invocations with literal (or simply-assigned variable)
-    paths: installs become install-if-absent copies (Arch has no ucf
-    registry), purges become ``rm -f``. ``ucfr`` registration lines are
-    dropped. Invocations with unresolved variables are skipped.
+    paths, including simple ``for VAR in WORDS|$LIST; do ucf ... $VAR ...;
+    done`` loops (install mode only; purge loops depend on loop-body
+    conditions and are skipped): installs become install-if-absent copies
+    (Arch has no ucf registry), purges become ``rm -f``. ``ucfr``
+    registration lines and other loop-body commands are dropped.
+    Invocations with unresolved variables are skipped.
     """
     import shlex as _shlex
 
     variables: Dict[str, str] = {}
     out_lines: List[str] = []
-    for raw_line in body.replace("\\\n", " ").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", line)
-        if assign and not line.startswith(("if", "for", "while")) and _is_single_token(line):
-            val = assign.group(2).strip().strip('"').strip("'")
-            if "$(" not in val and not re.search(r"\$[A-Za-z_]", val):
-                variables[assign.group(1)] = val
-            continue
-        if not (line.startswith("ucf ") or line.startswith("ucf\t") or line.startswith("ucfr ")):
-            continue
-        try:
-            tokens = _shlex.split(line)
-        except ValueError:
-            continue
+    loop_var: Optional[str] = None
+    loop_items: List[str] = []
 
-        def _subst(tok: str) -> str:
-            return re.sub(
-                r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
-                lambda m: variables.get(m.group(1) or m.group(2), m.group(0)),
-                tok,
-            )
+    def _subst_with(tok: str, mapping: Dict[str, str]) -> str:
+        return re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+            lambda m: mapping.get(m.group(1) or m.group(2), m.group(0)),
+            tok,
+        )
 
-        tokens = [_subst(tok) for tok in tokens]
-        if tokens[0] == "ucfr":
-            continue
+    def _emit(tokens: List[str]) -> None:
+        if not tokens or tokens[0] != "ucf":
+            return
         positional: List[str] = []
         purge = False
         bad = False
@@ -1448,15 +1446,60 @@ def _ucf_port_script(body: str, *, remove: bool = False) -> Optional[str]:
                 positional.append(arg)
             i += 1
         if bad:
-            continue
+            return
         if any(re.search(r"\$[A-Za-z_{]", tok) for tok in positional):
-            continue
+            return
         if remove:
             if purge and positional:
                 out_lines.append(f"rm -f {_shlex.quote(positional[-1])}")
         elif not purge and len(positional) >= 2:
             src, dst = positional[-2], positional[-1]
             out_lines.append(f"test -e {_shlex.quote(dst)} || cp {_shlex.quote(src)} {_shlex.quote(dst)}")
+
+    for raw_line in body.replace("\\\n", " ").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", line)
+        if assign and not line.startswith(("if", "for", "while")) and _is_single_token(line):
+            val = assign.group(2).strip().strip('"').strip("'")
+            if "$(" not in val and not re.search(r"\$[A-Za-z_]", val):
+                variables[assign.group(1)] = val
+            continue
+        for_match = re.match(r"^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", line)
+        if for_match and loop_var is None:
+            rest = re.split(r";\s*do\b|;\s*$|\s+do\b", for_match.group(2), maxsplit=1)[0]
+            items: List[str] = []
+            for tok in rest.split():
+                m_var = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", tok)
+                if m_var and m_var.group(1) in variables:
+                    items.extend(variables[m_var.group(1)].split())
+                else:
+                    items.append(_subst_with(tok, variables))
+            loop_var = for_match.group(1)
+            loop_items = items
+            continue
+        if loop_var is not None and (
+            line == "done" or line.startswith("done ") or line.startswith("done;")
+        ):
+            loop_var = None
+            loop_items = []
+            continue
+        if not (line.startswith("ucf ") or line.startswith("ucf\t")):
+            continue
+        try:
+            tokens = _shlex.split(line)
+        except ValueError:
+            continue
+        if loop_var is not None:
+            if remove:
+                continue
+            for item in loop_items:
+                mapping = dict(variables)
+                mapping[loop_var] = item
+                _emit([_subst_with(tok, mapping) for tok in tokens])
+        else:
+            _emit([_subst_with(tok, variables) for tok in tokens])
     if not out_lines:
         return None
     if remove:

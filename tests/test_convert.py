@@ -1011,7 +1011,7 @@ class TestConvertDebToArch(unittest.TestCase):
     def test_exim4_script_runtime(self):
         script = convert_module._EXIM4_SCRIPT
         cases = [
-            ({}, "local", "mail_spool", True, None),
+            ({}, "local", "mail_spool", True, None, None),
             (
                 {
                     "OMNI_DEBCONF_EXIM4_DC_EXIMCONFIG_CONFIGTYPE": "internet site; mail is sent and received directly using SMTP",
@@ -1023,6 +1023,7 @@ class TestConvertDebToArch(unittest.TestCase):
                 "mail_spool",
                 True,
                 "root: admin@example.com,ops@example.com",
+                "mail.example.com",
             ),
             (
                 {"OMNI_DEBCONF_EXIM4_DC_EXIMCONFIG_CONFIGTYPE": "no configuration at this time"},
@@ -1030,15 +1031,36 @@ class TestConvertDebToArch(unittest.TestCase):
                 "mail_spool",
                 False,
                 None,
+                None,
+            ),
+            (
+                {"OMNI_TEST_HOSTNAME_FQDN": "mail.example.com"},
+                "local",
+                "mail_spool",
+                True,
+                None,
+                "mail.example.com",
             ),
         ]
-        for extra_env, expected_type, expected_delivery, expect_update, root_alias in cases:
+        for (
+            extra_env,
+            expected_type,
+            expected_delivery,
+            expect_update,
+            root_alias,
+            expected_mailname,
+        ) in cases:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 bindir = root / "bin"
                 bindir.mkdir()
                 (bindir / "getent").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 (bindir / "getent").chmod(0o755)
+                (bindir / "hostname").write_text(
+                    '#!/bin/sh\nprintf \'%s\\n\' "${OMNI_TEST_HOSTNAME_FQDN:-}"\n',
+                    encoding="utf-8",
+                )
+                (bindir / "hostname").chmod(0o755)
                 marker = root / "update.called"
                 (bindir / "update-exim4.conf").write_text(
                     '#!/bin/sh\ntouch "$OMNI_TEST_MARKER"\n'
@@ -1052,6 +1074,7 @@ class TestConvertDebToArch(unittest.TestCase):
                     .replace("/etc/default", f"{td}/etc/default")
                     .replace("/etc/aliases", f"{td}/etc/aliases")
                     .replace("/etc/mailname", f"{td}/etc/mailname")
+                    .replace("/etc/hostname", f"{td}/etc/hostname")
                     .replace("/var/spool/exim4", f"{td}/var/spool/exim4")
                 )
                 env = dict(os.environ)
@@ -1073,6 +1096,13 @@ class TestConvertDebToArch(unittest.TestCase):
                 aliases = (root / "etc" / "aliases").read_text()
                 self.assertIn("mailer-daemon: postmaster", aliases)
                 self.assertIn("postmaster: root", aliases)
+                if expected_mailname is not None:
+                    self.assertEqual(
+                        (root / "etc" / "mailname").read_text().strip(),
+                        expected_mailname,
+                    )
+                else:
+                    self.assertFalse((root / "etc" / "mailname").exists())
                 if root_alias is not None:
                     self.assertIn(root_alias, aliases)
                     self.assertEqual(
@@ -1202,6 +1232,48 @@ class TestConvertDebToArch(unittest.TestCase):
                 content = dst.read_text()
                 self.assertIn(expected_zone, content)
                 self.assertIn(expected_mode, content)
+
+    def test_ucf_loop_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'CONFFILES="dovecot.conf conf.d/10-mail.conf"\n'
+                "for conffile in $CONFFILES ; do\n"
+                '   ucf --three-way "/usr/share/dovecot/$conffile" "/etc/dovecot/$conffile"\n'
+                '   ucfr dovecot-core "/etc/dovecot/$conffile"\n'
+                '   if [ "$conffile" != "dovecot.conf" ]; then\n'
+                '   chmod 0640 "/etc/dovecot/$conffile"\n'
+                "   fi\n"
+                "done\n"
+                "for f in extra1.conf extra2.conf; do\n"
+                '   ucf --three-way "/usr/share/foo/$f" "/etc/foo/$f"\n'
+                "done\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn(
+                "test -e /etc/dovecot/dovecot.conf || cp /usr/share/dovecot/dovecot.conf /etc/dovecot/dovecot.conf",
+                text,
+            )
+            self.assertIn(
+                "test -e /etc/dovecot/conf.d/10-mail.conf || cp /usr/share/dovecot/conf.d/10-mail.conf /etc/dovecot/conf.d/10-mail.conf",
+                text,
+            )
+            self.assertIn(
+                "test -e /etc/foo/extra1.conf || cp /usr/share/foo/extra1.conf /etc/foo/extra1.conf",
+                text,
+            )
+            self.assertIn(
+                "test -e /etc/foo/extra2.conf || cp /usr/share/foo/extra2.conf /etc/foo/extra2.conf",
+                text,
+            )
+            # Other loop-body commands are dropped, not ported.
+            self.assertNotIn("chmod 0640", text)
+            self.assertNotIn("ucfr", text)
 
     def test_generated_config_porting(self):
         with tempfile.TemporaryDirectory() as td:
