@@ -226,6 +226,46 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn('readlink /usr/bin/editor', text)
             self.assertIn("rm -f /usr/bin/editor", text)
 
+    def test_systemd_postinst_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'if [ "$1" = configure ] || [ "$1" = abort-upgrade ]; then\n'
+                "    deb-systemd-helper unmask 'foo.service' >/dev/null || true\n"
+                "    deb-systemd-helper enable 'foo.service' >/dev/null || true\n"
+                "    if deb-systemd-helper --quiet was-enabled 'foo.service'; then\n"
+                "        _dh_action=try-restart\n"
+                "    else\n"
+                "        _dh_action=start\n"
+                "    fi\n"
+                "    deb-systemd-invoke $_dh_action 'foo.service' >/dev/null || true\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            (root / "prerm").write_text(
+                "#!/bin/sh\nset -e\n"
+                "deb-systemd-invoke stop 'foo.service' >/dev/null || true\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIn("prerm", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("systemctl daemon-reload", text)
+            self.assertIn("systemctl enable foo.service", text)
+            self.assertIn("systemctl try-restart foo.service", text)
+            self.assertIn("systemctl stop foo.service", text)
+
+    def test_ldconfig_postinst_passthrough(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text("#!/bin/sh\nset -e\nldconfig\n", encoding="utf-8")
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("ldconfig", text)
+
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")
         alts = _parse_dep_alternatives("libc6 (>= 2.31) | glibc2")
