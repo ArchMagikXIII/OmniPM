@@ -6,6 +6,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -138,6 +139,25 @@ def _run_text(cmd: List[str], cwd: Optional[str] = None) -> Tuple[int, str, str]
 
 def _which(name: str) -> bool:
     return shutil.which(name) is not None
+
+
+def _is_single_token(line: str) -> bool:
+    """True if the line is a pure ``VAR=value`` assignment (one shell word).
+
+    Env-prefixed command lines (``TMPDIR='' bash …``) must not be mistaken
+    for assignments, while ``VAR=$(...)`` command-substitution assignments
+    (which contain spaces inside the substitution) still count.
+    """
+    m = re.match(r"^[A-Za-z_][A-Za-z0-9_]*=(.*)$", line)
+    if not m:
+        return False
+    try:
+        if len(shlex.split(line)) == 1:
+            return True
+    except ValueError:
+        pass
+    val = m.group(1)
+    return val.startswith("$(") and line.rstrip().endswith(")")
 
 
 def _parse_control(text: str) -> Dict[str, str]:
@@ -875,7 +895,7 @@ def _user_group_script(body: str, *, allow_systemd_lines: bool = False) -> Optio
         if not line or line.startswith("#") or line in ("set -e", "set -eu"):
             continue
         assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", line)
-        if assign and not line.startswith(("if", "for", "while")):
+        if assign and not line.startswith(("if", "for", "while")) and _is_single_token(line):
             val = assign.group(2).strip().strip('"').strip("'")
             if "$(" not in val:
                 # Resolve references to previously assigned variables now
@@ -970,7 +990,7 @@ def _ucf_port_script(body: str, *, remove: bool = False) -> Optional[str]:
         if not line or line.startswith("#"):
             continue
         assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", line)
-        if assign and not line.startswith(("if", "for", "while")):
+        if assign and not line.startswith(("if", "for", "while")) and _is_single_token(line):
             val = assign.group(2).strip().strip('"').strip("'")
             if "$(" not in val and not re.search(r"\$[A-Za-z_]", val):
                 variables[assign.group(1)] = val
@@ -1048,23 +1068,30 @@ def _ucf_port_script(body: str, *, remove: bool = False) -> Optional[str]:
     return "\n".join([header] + out_lines) + "\n"
 
 
-def _debconf_config_script(body: str) -> Optional[str]:
+def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None) -> Optional[str]:
     """Port debconf-generated config installs (mktemp template + ucf) to Arch.
 
     Recognizes the common shape: a template is copied to a mktemp file,
     optionally edited by debconf-conditional ``sed`` commands, then installed
-    via ``ucf``. Arch has no debconf, so the port installs the unmodified
-    template (the package defaults) if the destination is absent, and states
-    that debconf-conditional edits were dropped.
+    via ``ucf``. Conditional edits are ported as environment-guarded edits
+    (``OMNI_DEBCONF_<QUESTION>`` with the debconf template default), so the
+    generated script replays the Debian defaults while allowing overrides.
     """
     import shlex as _shlex
 
+    defaults = defaults or {}
     joined = body.replace("\\\n", " ")
     mktemp_vars: set[str] = set()
     variables: Dict[str, str] = {}
     templates: Dict[str, str] = {}
-    out_lines: List[str] = []
+    installs: List[Tuple[str, str]] = []
+    # (env_name, default, op, [sed lines]) for ported conditional blocks
+    cond_blocks: List[Tuple[str, str, str, List[str]]] = []
+    cond_stack: List[Optional[Tuple[str, str, str, List[str]]]] = []
+    unconditional_seds: List[str] = []
     dropped_conditional_edits = False
+    pending_question: Optional[str] = None
+    debconf_vars: Dict[str, str] = {}
 
     def _subst(token: str) -> str:
         return re.sub(
@@ -1073,24 +1100,61 @@ def _debconf_config_script(body: str) -> Optional[str]:
             token,
         )
 
+    def _env_name(question: str) -> str:
+        return "OMNI_DEBCONF_" + re.sub(r"[^A-Za-z0-9]+", "_", question).strip("_").upper()
+
     for raw_line in joined.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", line)
-        if assign and not line.startswith(("if", "for", "while")):
+        if assign and not line.startswith(("if", "for", "while")) and _is_single_token(line):
             var_name = assign.group(1)
             val = assign.group(2).strip()
             if "mktemp" in val:
                 mktemp_vars.add(var_name)
             elif "$(" not in val:
-                variables[var_name] = _subst(val.strip('"').strip("'"))
+                resolved = _subst(val.strip('"').strip("'"))
+                if re.search(r"\$[A-Za-z_]", resolved):
+                    variables.pop(var_name, None)
+                else:
+                    variables[var_name] = resolved
+            # VAR="$RET" right after a db_get maps the variable to its question.
+            if pending_question and re.search(r"\$\{?RET\}?$", val.strip('"')):
+                debconf_vars[var_name] = pending_question
+                pending_question = None
             continue
         try:
             tokens = _shlex.split(line)
         except ValueError:
             continue
         if not tokens:
+            continue
+        # Track debconf question for the next $RET assignment / $RET condition.
+        if tokens[0] == "db_get" and len(tokens) >= 2:
+            pending_question = tokens[1]
+            continue
+        # Conditional guards on debconf answers.
+        cond_match = re.match(
+            r'^if\s+\[\s*"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"?\s*(!=|=)\s*"?true"?\s*\]\s*;?\s*then\s*$',
+            line,
+        )
+        if cond_match:
+            cond_var, cond_op = cond_match.group(1), cond_match.group(2)
+            question = debconf_vars.get(cond_var)
+            if question is None and cond_var == "RET":
+                question = pending_question
+            if question:
+                default = defaults.get(question) or ("true" if cond_op == "!=" else "false")
+                cond_stack.append((_env_name(question), default, cond_op, []))
+            else:
+                cond_stack.append(None)
+            continue
+        if line == "fi":
+            if cond_stack:
+                finished = cond_stack.pop()
+                if finished is not None and finished[3]:
+                    cond_blocks.append(finished)
             continue
         tokens = [_subst(tok) for tok in tokens]
         positional = [t for t in tokens[1:] if not t.startswith("-")]
@@ -1101,14 +1165,23 @@ def _debconf_config_script(body: str) -> Optional[str]:
             if m_var and m_var.group(1) in mktemp_vars:
                 templates[m_var.group(1)] = positional[-2]
             continue
-        # sed edits on a mktemp var are debconf-conditional: dropped (noted).
+        # sed edits on a mktemp var.
         if tokens[0] == "sed" and any(
-            re.search(r"\$\{?" + re.escape(v) + r"\}?(?![A-Za-z0-9_])", tok) for tok in tokens for v in mktemp_vars
+            re.search(r"\$\{?" + re.escape(v) + r"\}?(?![A-Za-z0-9_])", tok)
+            for tok in tokens
+            for v in mktemp_vars
         ):
-            dropped_conditional_edits = True
+            sed_line = line
+            for v in mktemp_vars:
+                sed_line = re.sub(r"\$\{" + re.escape(v) + r"\}|\$" + re.escape(v) + r"(?![A-Za-z0-9_])", "$_tmp", sed_line)
+            if cond_stack and cond_stack[-1] is not None:
+                cond_stack[-1][3].append(sed_line)
+            elif cond_stack:
+                dropped_conditional_edits = True
+            else:
+                unconditional_seds.append(sed_line)
             continue
         if tokens[0] == "ucf":
-            # Strip flags and their values (--sum-file takes a value).
             pos: List[str] = []
             bad = False
             i = 1
@@ -1136,27 +1209,180 @@ def _debconf_config_script(body: str) -> Optional[str]:
                 template = src_tok
             if template is None or re.search(r"\$[A-Za-z_]", dst):
                 continue
-            parent = os.path.dirname(dst)
-            if parent and parent != "/":
-                out_lines.append(f"mkdir -p {_shlex.quote(parent)}")
-            install_line = f"test -e {_shlex.quote(dst)} || cp {_shlex.quote(template)} {_shlex.quote(dst)}"
-            if install_line not in out_lines:
-                out_lines.append(install_line)
-    if not out_lines:
+            if (template, dst) not in installs:
+                installs.append((template, dst))
+    if not installs:
         return None
-    header = "# Generated by OmniPM: debconf config template installed (defaults; conditional edits dropped)"
-    if not dropped_conditional_edits:
+
+    def _direct_lines() -> List[str]:
+        out: List[str] = []
+        for template, dst in installs:
+            parent = os.path.dirname(dst)
+            if parent and parent != "/" and f"mkdir -p {_shlex.quote(parent)}" not in out:
+                out.append(f"mkdir -p {_shlex.quote(parent)}")
+            out.append(f"test -e {_shlex.quote(dst)} || cp {_shlex.quote(template)} {_shlex.quote(dst)}")
+        return out
+
+    # Temp-file flow only when conditional/unconditional edits exist and
+    # there is exactly one install target (the common openssh shape).
+    if (cond_blocks or unconditional_seds) and len(installs) == 1 and not dropped_conditional_edits:
+        template, dst = installs[0]
+        lines = [
+            "# Generated by OmniPM: debconf config template installed (env-overridable debconf answers)",
+            "_tmp=$(mktemp)",
+            f"cp {_shlex.quote(template)} \"$_tmp\"",
+        ]
+        for sed_line in unconditional_seds:
+            lines.append(sed_line)
+        for env_name, default, op, sed_lines in cond_blocks:
+            lines.append(f'if [ "${{{env_name}:-{default}}}" {op} true ]; then')
+            for sed_line in sed_lines:
+                lines.append(f"    {sed_line}")
+            lines.append("fi")
+        parent = os.path.dirname(dst)
+        if parent and parent != "/":
+            lines.append(f"mkdir -p {_shlex.quote(parent)}")
+        lines.append(f"test -e {_shlex.quote(dst)} || cp \"$_tmp\" {_shlex.quote(dst)}")
+        lines.append('rm -f "$_tmp"')
+        return "\n".join(lines) + "\n"
+
+    out_lines = _direct_lines()
+    if dropped_conditional_edits or cond_blocks or unconditional_seds:
+        header = "# Generated by OmniPM: debconf config template installed (defaults; conditional edits dropped)"
+    else:
         header = "# Generated by OmniPM: debconf config template installed (defaults)"
     return "\n".join([header] + out_lines) + "\n"
 
 
-def _translate_maintainer_scripts(control_dir: str) -> Tuple[Optional[str], List[str], List[str], List[str]]:
+def _postgresql_init_script(pkgname: str) -> str:
+    """Generated Arch script replacing Debian postgresql-common cluster creation."""
+    m_major = re.search(r"-(\d+)$", pkgname or "")
+    bindir = f"/usr/lib/postgresql/{m_major.group(1)}/bin" if m_major else "/usr/lib/postgresql/bin"
+    return (
+        "# Generated by OmniPM: initialize PostgreSQL data directory (Debian pg_createcluster equivalent)\n"
+        "if ! getent passwd postgres >/dev/null; then\n"
+        "    groupadd -r postgres\n"
+        "    useradd -r -g postgres -d /var/lib/postgres -s /bin/bash postgres\n"
+        "fi\n"
+        "if [ ! -s /var/lib/postgres/data/PG_VERSION ]; then\n"
+        "    install -dm700 -o postgres -g postgres /var/lib/postgres/data\n"
+        f'    su postgres -s /bin/bash -c "{bindir}/initdb -D /var/lib/postgres/data" >/dev/null 2>&1 || true\n'
+        "fi\n"
+    )
+
+
+def _mariadb_init_script(body: str) -> Optional[str]:
+    """Port mariadb-install-db invocation(s) from a Debian postinst body."""
+    import shlex as _shlex
+
+    joined = body.replace("\\\n", " ")
+    variables: Dict[str, str] = {}
+    invocations: List[Tuple[List[str], str]] = []
+    datadir_default = "/var/lib/mysql"
+    for raw_line in joined.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", line)
+        if assign and not line.startswith(("if", "for", "while")) and _is_single_token(line):
+            val = assign.group(2).strip().strip('"').strip("'")
+            if "$(" not in val and not re.search(r"\$[A-Za-z_]", val):
+                variables[assign.group(1)] = val
+            continue
+        try:
+            tokens = _shlex.split(line)
+        except ValueError:
+            continue
+        if not tokens:
+            continue
+        idx = 0
+        while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx]):
+            idx += 1
+        if idx < len(tokens) and tokens[idx] in ("bash", "sh"):
+            idx += 1
+        if idx >= len(tokens):
+            continue
+        cmd_name = os.path.basename(tokens[idx])
+        if cmd_name not in ("mariadb-install-db", "mysql_install_db"):
+            continue
+        cmd_tokens = tokens[idx:]
+        # Cut any trailing pipe (e.g. | $ERR_LOGGER) and redirection tokens
+        # (e.g. 2>&1), which are shell syntax, not command arguments.
+        if "|" in cmd_tokens:
+            cmd_tokens = cmd_tokens[: cmd_tokens.index("|")]
+        cleaned: List[str] = []
+        skip_next = False
+        for tok in cmd_tokens:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in (">", ">>", "2>", "2>>"):
+                skip_next = True
+                continue
+            if re.match(r"^\d*(?:>>?|<&?\d*)$", tok) or tok in ("2>&1", "1>&2"):
+                continue
+            cleaned.append(tok)
+        cmd_tokens = cleaned
+
+        def _subst(tok: str) -> str:
+            return re.sub(
+                r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                lambda m: variables.get(m.group(1) or m.group(2), m.group(0)),
+                tok,
+            )
+
+        cmd_tokens = [_subst(tok) for tok in cmd_tokens]
+        if any(re.search(r"\$[A-Za-z_]", tok) for tok in cmd_tokens):
+            continue
+        datadir = variables.get("mysql_datadir") or datadir_default
+        for j, tok in enumerate(cmd_tokens):
+            if tok.startswith("--datadir="):
+                datadir = tok.split("=", 1)[1]
+            elif tok == "--datadir" and j + 1 < len(cmd_tokens):
+                datadir = cmd_tokens[j + 1]
+        invocations.append((cmd_tokens, datadir))
+    if not invocations:
+        return None
+    datadir = invocations[0][1]
+    lines = [
+        "# Generated by OmniPM: initialize MariaDB data directory (Debian mariadb-install-db port)",
+        f"if [ ! -d {_shlex.quote(datadir + '/mysql')} ]; then",
+        f"    mkdir -p {_shlex.quote(datadir)}",
+    ]
+    for cmd_tokens, _dd in invocations:
+        lines.append(f"    {_shlex.join(cmd_tokens)}")
+    lines.append("fi")
+    return "\n".join(lines) + "\n"
+
+
+def _translate_maintainer_scripts(
+    control_dir: str, pkgname: str = ""
+) -> Tuple[Optional[str], List[str], List[str], List[str]]:
     """Return (.INSTALL text or None, kept, skipped, trivial) script names."""
     kept: Dict[str, str] = {}
     skipped: List[str] = []
     trivial: List[str] = []
     extra_post_remove: Optional[str] = None
     debconf_markers = ("debconf", "ucf", "update-alternatives", "dpkg-", "deb-systemd", "/usr/share/debconf")
+
+    # Debconf template defaults (question -> default answer), if present.
+    debconf_defaults: Dict[str, str] = {}
+    templates_path = os.path.join(control_dir, "templates")
+    if os.path.exists(templates_path):
+        try:
+            with open(templates_path, "r", encoding="utf-8", errors="ignore") as fh:
+                current_template: Optional[str] = None
+                for tline in fh.read().splitlines():
+                    if tline.startswith("Template:"):
+                        current_template = tline.split(":", 1)[1].strip()
+                    elif tline.startswith("Default:") and current_template:
+                        debconf_defaults.setdefault(
+                            current_template, tline.split(":", 1)[1].strip().split()[0]
+                            if tline.split(":", 1)[1].strip()
+                            else "true"
+                        )
+        except Exception:
+            debconf_defaults = {}
 
     for name in ("preinst", "postinst", "prerm", "postrm"):
         path = os.path.join(control_dir, name)
@@ -1169,6 +1395,9 @@ def _translate_maintainer_scripts(control_dir: str) -> Tuple[Optional[str], List
             continue
         if name in ("postinst", "postrm") and "update-ca-certificates" in body:
             kept[name] = _CA_CERTIFICATES_SCRIPT
+            continue
+        if name == "postinst" and "configure_version" in body and "maintscripts-functions" in body:
+            kept[name] = _postgresql_init_script(pkgname)
             continue
         if name == "postinst":
             alt_script = _alternatives_install_script(body)
@@ -1189,10 +1418,13 @@ def _translate_maintainer_scripts(control_dir: str) -> Tuple[Optional[str], List
                 continue
         if name == "postinst":
             ug_script = _user_group_script(body, allow_systemd_lines=True)
-            debconf_script = _debconf_config_script(body)
+            debconf_script = _debconf_config_script(body, defaults=debconf_defaults)
+            mariadb_script = _mariadb_init_script(body)
             ucf_script = _ucf_port_script(body)
             systemd_script = _systemd_actions_script(body)
-            combined = "".join(p for p in (ug_script, debconf_script, ucf_script, systemd_script) if p)
+            combined = "".join(
+                p for p in (ug_script, mariadb_script, debconf_script, ucf_script, systemd_script) if p
+            )
             if combined:
                 kept[name] = combined
                 continue
@@ -2093,7 +2325,9 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
         if unmapped:
             res.notes.append(f"Unmapped Debian dependencies (omitted): {', '.join(unmapped)}")
 
-        install_text, kept_scripts, skipped_scripts, trivial_scripts = _translate_maintainer_scripts(control_dir)
+        install_text, kept_scripts, skipped_scripts, trivial_scripts = _translate_maintainer_scripts(
+            control_dir, pkgname=pkgname
+        )
         res.scripts = kept_scripts
         if install_text:
             with open(os.path.join(pkgroot, ".INSTALL"), "w", encoding="utf-8") as f:

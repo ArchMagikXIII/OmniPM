@@ -357,13 +357,55 @@ class TestConvertDebToArch(unittest.TestCase):
                 "ucfr foo /etc/foo.conf\n",
                 encoding="utf-8",
             )
+            (root / "templates").write_text(
+                "Template: foo/bar\nType: boolean\nDefault: true\nDescription: test?\n",
+                encoding="utf-8",
+            )
             text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
             self.assertIn("postinst", kept)
             self.assertIsNotNone(text)
-            self.assertIn(
-                "test -e /etc/foo/foo.conf || cp /usr/share/foo/foo.conf /etc/foo/foo.conf", text
+            self.assertIn("OMNI_DEBCONF_FOO_BAR", text)
+            self.assertIn('test -e /etc/foo/foo.conf || cp "$_tmp" /etc/foo/foo.conf', text)
+            self.assertIn("sed -i", text)
+            self.assertNotIn("conditional edits dropped", text)
+
+    def test_postgresql_configure_version_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'VERSION=${DPKG_MAINTSCRIPT_PACKAGE##*-}\n'
+                'if [ "$1" = configure ]; then\n'
+                "    . /usr/share/postgresql-common/maintscripts-functions\n"
+                '    configure_version $VERSION "$2"\n'
+                "fi\n",
+                encoding="utf-8",
             )
-            self.assertIn("conditional edits dropped", text)
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(
+                str(root), pkgname="postgresql-17"
+            )
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("/usr/lib/postgresql/17/bin/initdb", text)
+            self.assertIn("getent passwd postgres", text)
+
+    def test_mariadb_install_db_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/bash\nset -e\n"
+                "mysql_datadir=/var/lib/mysql\n"
+                "TMPDIR='' bash /usr/bin/mariadb-install-db \\\n"
+                "  --user=mysql --datadir=$mysql_datadir --skip-test-db 2>&1 | logger -p daemon.err\n"
+                "deb-systemd-invoke try-restart 'mariadb.service' >/dev/null || true\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("mariadb-install-db", text)
+            self.assertIn("/var/lib/mysql/mysql", text)
+            self.assertIn("systemctl try-restart mariadb.service", text)
 
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")
