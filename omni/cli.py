@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from . import __version__
 from .backend import is_installed, local_package_exists, local_package_info, search_native
@@ -1222,21 +1223,100 @@ def _update_steps(info) -> List[tuple[str, List[List[str]]]]:
     return steps
 
 
-def _self_update_available() -> bool:
-    """True when cmd_self_update has something to update (git checkout or pipx)."""
+def _source_checkout() -> Optional[str]:
+    """Repo path when running from a git checkout (editable/source), else None."""
     here = os.path.dirname(os.path.abspath(__file__))
     repo = os.path.dirname(here)
-    if os.path.exists(os.path.join(repo, ".git")):
+    if os.path.exists(os.path.join(repo, ".git")) and os.path.abspath(__file__).startswith(
+        repo + os.sep
+    ):
+        return repo
+    return None
+
+
+def _pipx_manages_omnipkg() -> bool:
+    if not shutil.which("pipx"):
+        return False
+    try:
+        cp = subprocess.run(
+            ["pipx", "list", "--short"], capture_output=True, text=True, timeout=15
+        )
+        return "omnipkg" in (cp.stdout or "")
+    except Exception:
+        return False
+
+
+def _pip_distribution_exists() -> bool:
+    try:
+        from importlib import metadata
+
+        metadata.distribution("omnipkg")
         return True
-    if shutil.which("pipx"):
-        try:
-            cp = subprocess.run(
-                ["pipx", "list", "--short"], capture_output=True, text=True, timeout=15
-            )
-            return "omnipkg" in (cp.stdout or "")
-        except Exception:
-            return False
-    return False
+    except Exception:
+        return False
+
+
+def _version_key(version: str) -> Tuple[int, ...]:
+    parts: List[int] = []
+    for piece in version.strip().lstrip("v").split("."):
+        m = re.match(r"(\d+)", piece)
+        parts.append(int(m.group(1)) if m else 0)
+    return tuple(parts)
+
+
+def _is_newer_version(latest: str, current: str) -> bool:
+    a, b = _version_key(latest), _version_key(current)
+    width = max(len(a), len(b))
+    a += (0,) * (width - len(a))
+    b += (0,) * (width - len(b))
+    return a > b
+
+
+def _latest_github_release() -> Optional[Tuple[str, str]]:
+    """(version, wheel_url) of the newest GitHub release, or None."""
+    req = urllib.request.Request(
+        "https://api.github.com/repos/ArchMagikXIII/OmniPM/releases/latest",
+        headers={
+            "User-Agent": f"OmniPM/{__version__}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.load(resp)
+    except Exception:
+        return None
+    tag = str(data.get("tag_name") or "").strip()
+    version = tag[1:] if tag.startswith("v") else tag
+    if not version:
+        return None
+    for asset in data.get("assets") or []:
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if name.endswith(".whl") and url:
+            return version, url
+    return None
+
+
+def _download_github_wheel(url: str) -> Optional[str]:
+    """Download a release wheel to a temp file; return its path or None."""
+    import tempfile
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
+        fd, path = tempfile.mkstemp(suffix=".whl", prefix="omnipkg-")
+        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=120) as resp:
+            shutil.copyfileobj(resp, out)
+        return path
+    except Exception:
+        return None
+
+
+def _self_update_available() -> bool:
+    """True when cmd_self_update has something to update (checkout/pipx/pip)."""
+    return bool(
+        _source_checkout() or _pipx_manages_omnipkg() or _pip_distribution_exists()
+    )
 
 
 def _has_converted_installs() -> bool:
@@ -1450,33 +1530,63 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def cmd_self_update(args: argparse.Namespace) -> int:
-    # Best-effort: update source checkout if present, then refresh pipx install if used.
-    here = os.path.dirname(os.path.abspath(__file__))
-    repo = os.path.dirname(here)
-    did = False
-    if os.path.exists(os.path.join(repo, ".git")):
-        print("[omni] Updating source repo...")
+    """Update Omni itself.
+
+    Source checkouts are updated with ``git pull`` (plus an editable pipx
+    refresh when pipx manages the install). Other installs (pipx wheel or
+    pip) are updated from the newest GitHub release wheel.
+    """
+    repo = _source_checkout()
+    if repo is not None:
+        print("[omni] Updating source repo (git pull)...")
         p = subprocess.run(["git", "-C", repo, "pull", "--ff-only"], text=True)
-        did = True
         if p.returncode != 0:
             return p.returncode
-    if shutil.which("pipx"):
-        # refresh if installed
-        cp = subprocess.run(["pipx", "list", "--short"], capture_output=True, text=True)
-        if "omnipkg" in (cp.stdout or ""):
-            print("[omni] Refreshing pipx install...")
-            # try upgrade; if editable/local this may need reinstall, but upgrade is safe attempt
-            p = subprocess.run(["pipx", "upgrade", "omnipkg"], text=True)
-            if p.returncode != 0:
-                # fallback for editable installs
-                if os.path.exists(os.path.join(repo, "pyproject.toml")):
-                    p = subprocess.run(["pipx", "install", "-e", repo, "--force"], text=True)
-            did = True
+        if _pipx_manages_omnipkg():
+            print("[omni] Refreshing pipx editable install...")
+            p = subprocess.run(["pipx", "install", "-e", repo, "--force"], text=True)
             if p.returncode != 0:
                 return p.returncode
-    if not did:
-        print("No git checkout/pipx install detected. Update manually with: git pull")
+        print("Omni updated.")
+        return 0
+
+    pipx_managed = _pipx_manages_omnipkg()
+    if not pipx_managed and not _pip_distribution_exists():
+        print("No git checkout, pipx, or pip install detected.")
+        print(
+            "Update manually: git clone https://github.com/ArchMagikXIII/OmniPM.git"
+            " && pipx install -e OmniPM"
+        )
         return 1
+
+    latest = _latest_github_release()
+    if latest is None:
+        print("Could not check for the latest Omni release on GitHub.")
+        return 1
+    version, wheel_url = latest
+    if not _is_newer_version(version, __version__):
+        print(f"Omni is up to date ({__version__}).")
+        return 0
+    print(f"[omni] Updating to {version} from GitHub release...")
+    wheel_path = _download_github_wheel(wheel_url)
+    if wheel_path is None:
+        print("Failed to download the Omni release wheel from GitHub.")
+        return 1
+    try:
+        if pipx_managed:
+            p = subprocess.run(["pipx", "install", wheel_path, "--force"], text=True)
+        else:
+            p = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--upgrade", wheel_path],
+                text=True,
+            )
+    finally:
+        try:
+            os.remove(wheel_path)
+        except OSError:
+            pass
+    if p.returncode != 0:
+        return p.returncode
     print("Omni updated.")
     return 0
 
@@ -2304,7 +2414,7 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("-y", "--yes", action="store_true", help="Run without prompt")
     st.set_defaults(func=cmd_setup)
 
-    su = sub.add_parser("self-update", help="Update Omni (git pull / pipx refresh)")
+    su = sub.add_parser("self-update", help="Update Omni (git pull / GitHub release)")
     su.set_defaults(func=cmd_self_update)
 
     cv = sub.add_parser("convert", help="Convert a foreign package (.deb or .rpm -> Arch) into a host-native package")

@@ -9,11 +9,14 @@ from unittest import mock
 import omni.mappings as mappings_module
 from omni import backend
 from omni.cli import (
+    _is_newer_version,
+    _latest_github_release,
     _normalize_argv,
     _npm_update_cmd,
     _ollama_models,
     _update_steps,
     build_parser,
+    cmd_self_update,
     cmd_setup,
     cmd_update,
     install_argv,
@@ -206,6 +209,101 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         )
         self.assertEqual(steps[0][1], [["micro", "-plugin", "update"]])
         self.assertEqual(steps[1][1], [["opencode", "plugin", "update"]])
+
+    def test_is_newer_version(self):
+        self.assertTrue(_is_newer_version("0.31.0", "0.30.0"))
+        self.assertTrue(_is_newer_version("1.0", "0.99.9"))
+        self.assertFalse(_is_newer_version("0.30.0", "0.30.0"))
+        self.assertFalse(_is_newer_version("0.9.0", "0.30.0"))
+
+    def test_latest_github_release_parsing(self):
+        payload = (
+            b'{"tag_name": "v9.9.9", "assets": ['
+            b'{"name": "omnipkg-9.9.9.tar.gz", "browser_download_url": "https://example.invalid/src.tar.gz"}, '
+            b'{"name": "omnipkg-9.9.9-py3-none-any.whl", "browser_download_url": "https://example.invalid/omnipkg-9.9.9-py3-none-any.whl"}]}'
+        )
+        with mock.patch(
+            "omni.cli.urllib.request.urlopen", return_value=io.BytesIO(payload)
+        ):
+            result = _latest_github_release()
+        self.assertEqual(
+            result,
+            ("9.9.9", "https://example.invalid/omnipkg-9.9.9-py3-none-any.whl"),
+        )
+
+    def test_self_update_git_checkout(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0)
+
+        buf = io.StringIO()
+        with mock.patch("omni.cli._source_checkout", return_value="/fake/repo"), mock.patch(
+            "omni.cli._pipx_manages_omnipkg", return_value=False
+        ), mock.patch("omni.cli.subprocess.run", side_effect=fake_run), contextlib.redirect_stdout(
+            buf
+        ):
+            rc = cmd_self_update(types.SimpleNamespace())
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0], ["git", "-C", "/fake/repo", "pull", "--ff-only"])
+        self.assertIn("Omni updated.", buf.getvalue())
+
+    def test_self_update_github_wheel_pipx(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0)
+
+        buf = io.StringIO()
+        with mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
+            "omni.cli._pipx_manages_omnipkg", return_value=True
+        ), mock.patch(
+            "omni.cli._latest_github_release",
+            return_value=("99.0.0", "https://example.invalid/omnipkg-99.0.0.whl"),
+        ), mock.patch(
+            "omni.cli._download_github_wheel",
+            return_value="/tmp/omnipkg-fake-test.whl",
+        ), mock.patch(
+            "omni.cli.subprocess.run", side_effect=fake_run
+        ), contextlib.redirect_stdout(
+            buf
+        ):
+            rc = cmd_self_update(types.SimpleNamespace())
+        self.assertEqual(rc, 0)
+        self.assertIn(["pipx", "install", "/tmp/omnipkg-fake-test.whl", "--force"], calls)
+        self.assertIn("Updating to 99.0.0 from GitHub release", buf.getvalue())
+
+    def test_self_update_up_to_date(self):
+        buf = io.StringIO()
+        with mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
+            "omni.cli._pipx_manages_omnipkg", return_value=True
+        ), mock.patch(
+            "omni.cli._latest_github_release",
+            return_value=("0.0.1", "https://example.invalid/old.whl"),
+        ), mock.patch(
+            "omni.cli._download_github_wheel",
+            side_effect=AssertionError("must not download when up to date"),
+        ), contextlib.redirect_stdout(
+            buf
+        ):
+            rc = cmd_self_update(types.SimpleNamespace())
+        self.assertEqual(rc, 0)
+        self.assertIn("up to date", buf.getvalue())
+
+    def test_self_update_not_detected(self):
+        buf = io.StringIO()
+        with mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
+            "omni.cli._pipx_manages_omnipkg", return_value=False
+        ), mock.patch("omni.cli._pip_distribution_exists", return_value=False), contextlib.redirect_stdout(
+            buf
+        ):
+            rc = cmd_self_update(types.SimpleNamespace())
+        self.assertEqual(rc, 1)
+        self.assertIn(
+            "git clone https://github.com/ArchMagikXIII/OmniPM.git", buf.getvalue()
+        )
 
     def test_setup_void_packages_verified_names(self):
         info = types.SimpleNamespace(
