@@ -1412,6 +1412,94 @@ class TestConvertDebToArch(unittest.TestCase):
                 for expected_call in expected_calls:
                     self.assertIn(expected_call, calls)
 
+    def test_bash_like_ln_and_alternatives_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "if [ ! -e /bin/sh ]; then\n"
+                "    ln -s bash /bin/sh\n"
+                "fi\n"
+                "update-alternatives --install \\\n"
+                "    /usr/share/man/man7/builtins.7.gz \\\n"
+                "    builtins.7.gz \\\n"
+                "    /usr/share/man/man7/bash-builtins.7.gz \\\n"
+                "    10 || true\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn('test -e "/bin/sh" || ln -sf "bash" "/bin/sh"', text)
+            self.assertIn(
+                "ln -sf /usr/share/man/man7/bash-builtins.7.gz /usr/share/man/man7/builtins.7.gz",
+                text,
+            )
+
+    def test_flatpak_like_user_creation_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'if [ "$1" = configure ]; then\n'
+                '    if [ -x "$(command -v systemd-tmpfiles)" ]; then\n'
+                "        systemd-tmpfiles --create flatpak.conf || true\n"
+                "    fi\n"
+                "fi\n"
+                'dpkg-maintscript-helper rm_conffile /etc/foo.conf 1.0 flatpak -- "$@"\n'
+                'if [ "$1" = configure ]; then\n'
+                "    adduser \\\n"
+                "        --force-badname \\\n"
+                '        --gecos "Flatpak system-wide installation helper" \\\n'
+                "        --group \\\n"
+                "        --home /nonexistent \\\n"
+                "        --no-create-home \\\n"
+                "        --quiet \\\n"
+                "        --system \\\n"
+                "        _flatpak\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("groupadd -r _flatpak", text)
+            self.assertIn("_flatpak", text)
+            self.assertIn("useradd", text)
+
+    def test_rm_conffile_only_scripts_are_trivial(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'dpkg-maintscript-helper rm_conffile /etc/bash_completion.d/git 1:1.8.0-1\\~ -- "$@"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", trivial)
+            self.assertNotIn("postinst", skipped)
+            self.assertNotIn("postinst", kept)
+
+    def test_preinst_systemd_stop_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "preinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                'if [ "$1" = upgrade ]; then\n'
+                "    deb-systemd-invoke stop 'foo.service' >/dev/null || true\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("preinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("pre_install()", text)
+            self.assertIn("systemctl stop foo.service", text)
+
     def test_generated_config_porting(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
