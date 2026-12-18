@@ -2324,6 +2324,20 @@ class TestConvertArchToDeb(unittest.TestCase):
             self.assertIn("usr/bin/test-pkg", data_listing)
             self.assertIn("usr/share/doc/test-pkg/README", data_listing)
             self.assertNotIn(".PKGINFO", data_listing)
+    def test_arch_soname_dependencies_map_to_provider(self):
+        deps = convert_module._map_arch_dependency_field(
+            [
+                "openssl",
+                "libcrypto.so=4-64",
+                "libssl.so=4-64",
+                "pcre2",
+                "libpcre2-8.so=0-64",
+                "libunmatched.so=1-64",
+            ],
+            {},
+        )
+        self.assertEqual(deps, ["libssl3", "libpcre2-8-0"])
+
     def test_arch_any_converts_to_deb_all(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2347,6 +2361,16 @@ class TestConvertArchToDeb(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required for Arch->RPM test")
 class TestConvertArchToRpm(unittest.TestCase):
+    def test_arch_soname_dependencies_map_to_provider(self):
+        self.assertEqual(
+            convert_module._map_arch_to_rpm_dep("libcrypto.so=4-64", {}),
+            ("openssl", 0, ""),
+        )
+        self.assertEqual(
+            convert_module._map_arch_to_rpm_dep("libunmatched.so=1-64", {}),
+            ("", 0, ""),
+        )
+
     def test_arch_desc_parsing(self):
         desc = "%NAME%\nsl\n\n%VERSION%\n5.05-6\n\n%FILENAME%\nsl-5.05-6-x86_64.pkg.tar.zst\n"
         fields = _parse_arch_desc(desc)
@@ -2773,7 +2797,7 @@ class TestConvertXbps(unittest.TestCase):
                     "url": "https://example.com/test-pkg",
                     "license": "MIT",
                     "arch": "x86_64",
-                    "depend": ["glibc>=2.39", "ncurses"],
+                    "depend": ["glibc>=2.39", "ncurses", "openssl", "libcrypto.so=4-64"],
                 },
                 {
                     "usr/bin/test-pkg": "#!/bin/sh\necho test-pkg\n",
@@ -2801,6 +2825,8 @@ class TestConvertXbps(unittest.TestCase):
             self.assertEqual(props["version"], "1.0_1")
             self.assertIn("glibc>=2.39_1", props["run_depends"])
             self.assertTrue(any(d.startswith("ncurses-libs") for d in props["run_depends"]))
+            self.assertTrue(any(d.startswith("openssl") for d in props["run_depends"]))
+            self.assertFalse(any(".so" in d for d in props["run_depends"]))
             files_raw = subprocess.run(
                 ["bsdtar", "-xOf", str(xbps_path), "./files.plist"], capture_output=True, check=True
             ).stdout

@@ -4898,7 +4898,8 @@ ARCH_TO_DEB_DEP = {
     "dbus": "libdbus-1-3",
     "sqlite": "libsqlite3-0",
     "openssl": "libssl3",
-    "libcrypto": "libcrypto3",
+    "libcrypto": "libssl3",
+    "libssl": "libssl3",
     "zlib": "zlib1g",
     "bzip2": "libbz2-1.0",
     "xz": "liblzma5",
@@ -4918,7 +4919,7 @@ ARCH_TO_DEB_DEP = {
     "perl": "perl",
     "fortune-mod": "fortune-mod",
     "util-linux-libs": "libblkid1",
-    "pcre2": "libpcre2-8",
+    "pcre2": "libpcre2-8-0",
     "pcre": "libpcre3",
     "libselinux": "libselinux1",
     "libargon2": "libargon2-1",
@@ -4934,6 +4935,23 @@ ARCH_TO_DEB_DEP = {
     "brotli": "libbrotli1",
     "libcap": "libcap2",
 }
+
+_ARCH_SONAME_RE = re.compile(r"^(.+?)\.so(?:\.[0-9][0-9.]*)?$", re.IGNORECASE)
+
+
+def _arch_soname_libbase(base: str) -> Optional[str]:
+    """Return the library base of an Arch soname dependency, if it is one.
+
+    Arch .PKGINFO entries such as ``libcrypto.so=4-64`` pin an exact soname
+    (``libcrypto.so.4``) instead of naming a package. The version has no
+    meaning for Debian/RPM/xbps packages, so callers map the winning package
+    instead of keeping the constraint.
+    """
+    match = _ARCH_SONAME_RE.match((base or "").strip())
+    if not match:
+        return None
+    return match.group(1).strip().lower()
+
 
 _ARCH_TO_DEB_ARCH = {
     "x86_64": "amd64",
@@ -4995,7 +5013,7 @@ def _arch_to_deb_arch(arch: str) -> str:
     return _ARCH_TO_DEB_ARCH.get((arch or "x86_64").strip().lower(), "amd64")
 
 
-def _map_arch_to_deb_name(name: str, mappings) -> str:
+def _map_arch_to_deb_name(name: str, mappings) -> Optional[str]:
     n = (name or "").strip()
     if not n:
         return n
@@ -5010,6 +5028,25 @@ def _map_arch_to_deb_name(name: str, mappings) -> str:
         base = n
         op = ""
         ver = ""
+    libbase = _arch_soname_libbase(base)
+    if libbase is not None:
+        arch_pkg = _RPM_SONAME_DEP.get(libbase)
+        deb = ARCH_TO_DEB_DEP.get(arch_pkg) if arch_pkg else None
+        if deb is None and mappings:
+            try:
+                from .mappings import translate_with_mappings
+
+                _canon, candidates, _desc = translate_with_mappings(
+                    mappings, arch_pkg or libbase, "arch", "debian", profile="runtime"
+                )
+                if candidates:
+                    deb = candidates[0]
+            except Exception:
+                pass
+        # Drop soname constraints and unresolved soname entries: the
+        # version pin is Arch-only, and the explicit provider package
+        # dependency (when present) is already mapped separately.
+        return deb
     deb = None
     if base in ARCH_TO_DEB_DEP:
         deb = ARCH_TO_DEB_DEP[base]
@@ -5450,6 +5487,26 @@ def _map_arch_to_rpm_dep(dep: str, mappings) -> Tuple[str, int, str]:
     else:
         base, op, ver = n, "", ""
     flags = {">=": 12, "<=": 10, "=": 8, ">": 4, "<": 2}.get(op, 0)
+    libbase = _arch_soname_libbase(base)
+    if libbase is not None:
+        arch_pkg = _RPM_SONAME_DEP.get(libbase)
+        rpm_name = ARCH_TO_RPM_DEP.get(arch_pkg) if arch_pkg else None
+        if rpm_name is None and mappings:
+            try:
+                from .mappings import translate_with_mappings
+
+                _canon, candidates, _desc = translate_with_mappings(
+                    mappings, arch_pkg or libbase, "arch", "fedora", profile="runtime"
+                )
+                non_devel = [c for c in candidates if not c.endswith(("-devel", "-dev"))]
+                rpm_name = (non_devel or candidates or [None])[0]
+            except Exception:
+                pass
+        if rpm_name is None:
+            rpm_name = arch_pkg
+        if not rpm_name:
+            return "", 0, ""
+        return rpm_name, 0, ""
     rpm_name = None
     if base in ARCH_TO_RPM_DEP:
         rpm_name = ARCH_TO_RPM_DEP[base]
@@ -5649,7 +5706,7 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
         depends_out: List[str] = []
         for dep in list(pkginfo.get("depend", [])):
             rpm_name, flags, ver = _map_arch_to_rpm_dep(str(dep), mappings)
-            if not rpm_name:
+            if not rpm_name or rpm_name in req_names:
                 continue
             req_names.append(rpm_name)
             req_flags.append(flags)
@@ -6723,6 +6780,22 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
                 base, op, ver = m.group(1).strip(), m.group(2), m.group(3).strip()
             else:
                 base, op, ver = dep_str, "", ""
+            libbase = _arch_soname_libbase(base)
+            if libbase is not None:
+                arch_pkg = _RPM_SONAME_DEP.get(libbase)
+                void_name = (
+                    _mapped_name(arch_pkg, mappings, "arch", "void", ARCH_TO_VOID_DEP)
+                    if arch_pkg
+                    else None
+                )
+                if not void_name:
+                    continue
+                if any(re.split(r"[<>=]", rd, maxsplit=1)[0] == void_name for rd in run_depends):
+                    continue
+                formatted = f"{void_name}>=0_1"
+                run_depends.append(formatted)
+                depends_out.append(formatted)
+                continue
             void_name = _mapped_name(base, mappings, "arch", "void", ARCH_TO_VOID_DEP)
             if not void_name:
                 continue
