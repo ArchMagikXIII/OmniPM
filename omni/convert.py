@@ -794,6 +794,15 @@ if [ ! -e /etc/mailname ]; then
         *.*) printf '%s\\n' "$_omni_exim_mailname" > /etc/mailname || true ;;
     esac
 fi
+if [ "$_omni_exim_type" = "smarthost" ]; then
+    _omni_exim_smarthost=$(sed -n "s/^dc_smarthost='\\([^']*\\)'/\\1/p" "$_omni_exim_cc" | head -n 1)
+    if [ -z "$_omni_exim_smarthost" ] && [ -r /etc/mailname ]; then
+        _omni_exim_mailname=$(head -n 1 /etc/mailname)
+        if [ -n "$_omni_exim_mailname" ]; then
+            _omni_exim_set dc_smarthost "mail.$_omni_exim_mailname"
+        fi
+    fi
+fi
 if [ ! -e /etc/aliases ]; then
     printf '%s\\n' '# /etc/aliases' 'mailer-daemon: postmaster' 'postmaster: root' 'nobody: root' 'hostmaster: root' 'usenet: root' 'news: root' 'webmaster: root' 'www: root' 'ftp: root' 'abuse: root' 'noc: root' 'security: root' > /etc/aliases || true
 fi

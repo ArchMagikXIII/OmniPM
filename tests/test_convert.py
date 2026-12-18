@@ -1011,7 +1011,7 @@ class TestConvertDebToArch(unittest.TestCase):
     def test_exim4_script_runtime(self):
         script = convert_module._EXIM4_SCRIPT
         cases = [
-            ({}, "local", "mail_spool", True, None, None),
+            ({}, "local", "mail_spool", True, None, None, None),
             (
                 {
                     "OMNI_DEBCONF_EXIM4_DC_EXIMCONFIG_CONFIGTYPE": "internet site; mail is sent and received directly using SMTP",
@@ -1024,12 +1024,14 @@ class TestConvertDebToArch(unittest.TestCase):
                 True,
                 "root: admin@example.com,ops@example.com",
                 "mail.example.com",
+                "smtp.example.com",
             ),
             (
                 {"OMNI_DEBCONF_EXIM4_DC_EXIMCONFIG_CONFIGTYPE": "no configuration at this time"},
                 "none",
                 "mail_spool",
                 False,
+                None,
                 None,
                 None,
             ),
@@ -1040,6 +1042,19 @@ class TestConvertDebToArch(unittest.TestCase):
                 True,
                 None,
                 "mail.example.com",
+                None,
+            ),
+            (
+                {
+                    "OMNI_DEBCONF_EXIM4_DC_EXIMCONFIG_CONFIGTYPE": "smarthost",
+                    "OMNI_TEST_HOSTNAME_FQDN": "mail.example.com",
+                },
+                "smarthost",
+                "mail_spool",
+                True,
+                None,
+                "mail.example.com",
+                "mail.mail.example.com",
             ),
         ]
         for (
@@ -1049,6 +1064,7 @@ class TestConvertDebToArch(unittest.TestCase):
             expect_update,
             root_alias,
             expected_mailname,
+            expected_smarthost,
         ) in cases:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -1103,6 +1119,8 @@ class TestConvertDebToArch(unittest.TestCase):
                     )
                 else:
                     self.assertFalse((root / "etc" / "mailname").exists())
+                if expected_smarthost is not None:
+                    self.assertIn(f"dc_smarthost='{expected_smarthost}'", ue4cc)
                 if root_alias is not None:
                     self.assertIn(root_alias, aliases)
                     self.assertEqual(

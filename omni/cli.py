@@ -1212,6 +1212,10 @@ def _update_steps(info) -> List[tuple[str, List[List[str]]]]:
         steps.append(
             ("fwupd", [["fwupdmgr", "refresh", "--force"], ["fwupdmgr", "update"]])
         )
+    if shutil.which("micro"):
+        steps.append(("micro", [["micro", "-plugin", "update"]]))
+    if shutil.which("opencode"):
+        steps.append(("OpenCode", [["opencode", "plugin", "update"]]))
     models = _ollama_models()
     if models:
         steps.append(("Ollama", [["ollama", "pull", model] for model in models]))

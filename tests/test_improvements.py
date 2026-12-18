@@ -189,6 +189,24 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             [["fwupdmgr", "refresh", "--force"], ["fwupdmgr", "update"]],
         )
 
+    def test_update_steps_editor_plugins(self):
+        info = SystemInfo(
+            distro_family="unknown",
+            package_managers=[],
+            primary_manager=None,
+        )
+
+        def fake_which(tool):
+            return tool in ("micro", "opencode")
+
+        with mock.patch("omni.cli.shutil.which", side_effect=fake_which):
+            steps = _update_steps(info)
+        self.assertEqual(
+            [name for name, _cmds in steps], ["micro", "OpenCode"]
+        )
+        self.assertEqual(steps[0][1], [["micro", "-plugin", "update"]])
+        self.assertEqual(steps[1][1], [["opencode", "plugin", "update"]])
+
     def test_setup_void_packages_verified_names(self):
         info = types.SimpleNamespace(
             distro_family="void", primary_manager="xbps-install"

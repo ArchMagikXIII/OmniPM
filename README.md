@@ -172,7 +172,7 @@ Notes:
 ### Update, setup, remove, and convert
 
 ```bash
-omni update                    # whole-system update (topgrade-style): self, system packages, .pacnew config merge, Flatpak user/system, Snap, pipx, npm globals, tldr, fwupd firmware, Ollama models, converted packages; ends with a per-step summary
+omni update                    # whole-system update (topgrade-style): self, system packages, .pacnew config merge, Flatpak user/system, Snap, pipx, npm globals, tldr, fwupd firmware, micro/OpenCode plugins, Ollama models, converted packages; ends with a per-step summary
 omni setup                     # install common build tools for source builds
 omni remove                    # list tracked installs (source builds + converted packages)
 omni remove -U recent          # remove the last tracked install
