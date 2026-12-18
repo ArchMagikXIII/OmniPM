@@ -417,6 +417,33 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertIn("_omni_had_db", text)
             self.assertIn("systemctl try-restart mariadb.service", text)
 
+    def test_generated_config_porting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "db_get foo/mode\n"
+                'mode="$RET"\n'
+                "cat > /etc/foo/generated.conf <<EOF\n"
+                "Mode=$mode\n"
+                "Static=yes\n"
+                "EOF\n"
+                'echo "Extra=yes" >> /etc/foo/generated.conf\n',
+                encoding="utf-8",
+            )
+            (root / "templates").write_text(
+                "Template: foo/mode\nType: string\nDefault: custom\nDescription: mode?\n",
+                encoding="utf-8",
+            )
+            text, kept, skipped, _trivial = _translate_maintainer_scripts(str(root))
+            self.assertIn("postinst", kept)
+            self.assertIsNotNone(text)
+            self.assertIn("cat > /etc/foo/generated.conf <<'OMNI_EOF'", text)
+            self.assertIn("Mode=${OMNI_DEBCONF_FOO_MODE:-custom}", text)
+            self.assertIn("Static=yes", text)
+            self.assertIn('echo "Extra=yes" > /etc/foo/generated.conf', text)
+            self.assertNotIn("$mode", text)
+
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")
         alts = _parse_dep_alternatives("libc6 (>= 2.31) | glibc2")
