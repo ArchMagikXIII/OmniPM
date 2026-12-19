@@ -2544,6 +2544,45 @@ class TestConvertArchToDeb(unittest.TestCase):
             ],
         )
 
+    def test_arch_alsa_usb_nss_soup_sonames_map_to_debian_provider(self):
+        deps = convert_module._map_arch_dependency_field(
+            [
+                "libasound.so=2-64",
+                "libatopology.so=2-64",
+                "libusb-1.0.so=0-64",
+                "libgudev-1.0.so=0-64",
+                "libnss3.so",
+                "libnspr4.so",
+                "libsoup-3.0.so=0-64",
+            ],
+            {},
+        )
+        self.assertEqual(
+            deps,
+            [
+                "libasound2",
+                "libatopology2",
+                "libusb-1.0-0",
+                "libgudev-1.0-0",
+                "libnss3",
+                "libnspr4",
+                "libsoup-3.0-0",
+            ],
+        )
+        for soname, provider in {
+            "libnss3.so": "libnss3",
+            "libnssutil3.so": "libnss3",
+            "libsmime3.so": "libnss3",
+            "libssl3.so": "libnss3",
+            "libnspr4.so": "libnspr4",
+            "libplc4.so": "libnspr4",
+            "libplds4.so": "libnspr4",
+        }.items():
+            with self.subTest(soname=soname):
+                self.assertEqual(
+                    convert_module._map_arch_to_deb_name(soname, {}), provider
+                )
+
     def test_arch_soname_dependencies_map_to_provider(self):
         deps = convert_module._map_arch_dependency_field(
             [
@@ -2623,6 +2662,12 @@ class TestConvertArchToRpm(unittest.TestCase):
             "libwebp": "libwebp",
             "libtiff": "libtiff",
             "libgif": "giflib",
+            "alsa-lib": "alsa-lib",
+            "libusb": "libusb1",
+            "libgudev": "libgudev",
+            "nss": "nss",
+            "nspr": "nspr",
+            "libsoup3": "libsoup3",
         }
         for arch_name, rpm_name in expected.items():
             with self.subTest(arch_name=arch_name):
@@ -2662,6 +2707,13 @@ class TestConvertArchToRpm(unittest.TestCase):
             "libvulkan.so=1-64": "vulkan-loader",
             "libjson-c.so=5-64": "json-c",
             "libpam.so=0-64": "pam",
+            "libasound.so=2-64": "alsa-lib",
+            "libatopology.so=2-64": "alsa-lib",
+            "libusb-1.0.so=0-64": "libusb1",
+            "libgudev-1.0.so=0-64": "libgudev",
+            "libnss3.so": "nss",
+            "libnspr4.so": "nspr",
+            "libsoup-3.0.so=0-64": "libsoup3",
         }
         for soname, rpm_name in deps.items():
             with self.subTest(soname=soname):
@@ -3258,6 +3310,12 @@ class TestConvertXbps(unittest.TestCase):
             "vulkan-icd-loader": "vulkan-loader",
             "json-c": "json-c",
             "pam": "pam",
+            "alsa-lib": "alsa-lib",
+            "libusb": "libusb",
+            "libgudev": "libgudev",
+            "nss": "nss",
+            "nspr": "nspr",
+            "libsoup3": "libsoup3",
         }
         for arch_name, void_name in expected.items():
             with self.subTest(arch_name=arch_name):
@@ -3303,6 +3361,18 @@ class TestConvertXbps(unittest.TestCase):
             "libvulkan": "vulkan-loader",
             "libjson-c": "json-c",
             "libpam": "pam",
+            "libasound": "alsa-lib",
+            "libatopology": "alsa-lib",
+            "libusb-1.0": "libusb",
+            "libgudev-1.0": "libgudev",
+            "libnss3": "nss",
+            "libnssutil3": "nss",
+            "libsmime3": "nss",
+            "libssl3": "nss",
+            "libnspr4": "nspr",
+            "libplc4": "nspr",
+            "libplds4": "nspr",
+            "libsoup-3.0": "libsoup3",
         }
         for soname, void_name in expected.items():
             with self.subTest(soname=soname):
@@ -3347,6 +3417,12 @@ class TestConvertXbps(unittest.TestCase):
             "vulkan-loader": "vulkan-icd-loader",
             "json-c": "json-c",
             "pam": "pam",
+            "alsa-lib": "alsa-lib",
+            "libusb": "libusb",
+            "libgudev": "libgudev",
+            "nss": "nss",
+            "nspr": "nspr",
+            "libsoup3": "libsoup3",
         }
         for void_name, arch_name in expected.items():
             with self.subTest(void_name=void_name):
@@ -3390,6 +3466,18 @@ class TestConvertXbps(unittest.TestCase):
             "libvulkan.so.1": "vulkan-icd-loader",
             "libjson-c.so.5": "json-c",
             "libpam.so.0": "pam",
+            "libasound.so.2": "alsa-lib",
+            "libatopology.so.2": "alsa-lib",
+            "libusb-1.0.so.0": "libusb",
+            "libgudev-1.0.so.0": "libgudev",
+            "libnss3.so": "nss",
+            "libnssutil3.so": "nss",
+            "libsmime3.so": "nss",
+            "libssl3.so": "nss",
+            "libnspr4.so": "nspr",
+            "libplc4.so": "nspr",
+            "libplds4.so": "nspr",
+            "libsoup-3.0.so.0": "libsoup3",
         }
         for soname, arch_name in expected.items():
             with self.subTest(soname=soname):

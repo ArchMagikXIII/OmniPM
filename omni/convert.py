@@ -4156,6 +4156,18 @@ _RPM_SONAME_DEP = {
     "libpam": "pam",
     "libpam_misc": "pam",
     "libpamc": "pam",
+    "libasound": "alsa-lib",
+    "libatopology": "alsa-lib",
+    "libusb-1.0": "libusb",
+    "libgudev-1.0": "libgudev",
+    "libnss3": "nss",
+    "libnssutil3": "nss",
+    "libsmime3": "nss",
+    "libssl3": "nss",
+    "libnspr4": "nspr",
+    "libplc4": "nspr",
+    "libplds4": "nspr",
+    "libsoup-3.0": "libsoup3",
 }
 
 
@@ -5121,12 +5133,19 @@ ARCH_TO_DEB_DEP = {
     "vulkan-icd-loader": "libvulkan1",
     "json-c": "libjson-c5",
     "pam": "libpam0g",
+    "alsa-lib": "libasound2",
+    "libusb": "libusb-1.0-0",
+    "libgudev": "libgudev-1.0-0",
+    "nss": "libnss3",
+    "nspr": "libnspr4",
+    "libsoup3": "libsoup-3.0-0",
 }
 
 # Debian splits some Arch sonames into separate packages. This map overrides
 # the ARCH_TO_DEB_DEP lookup for those sonames.
 _ARCH_SONAME_TO_DEB_OVERRIDE = {
     "libgstgl-1.0": "libgstreamer-gl1.0-0",
+    "libatopology": "libatopology2",
 }
 
 _ARCH_SONAME_RE = re.compile(r"^(.+?)\.so(?:\.[0-9][0-9.]*)?$", re.IGNORECASE)
@@ -5663,6 +5682,12 @@ ARCH_TO_RPM_DEP = {
     "vulkan-icd-loader": "vulkan-loader",
     "json-c": "json-c",
     "pam": "pam",
+    "alsa-lib": "alsa-lib",
+    "libusb": "libusb1",
+    "libgudev": "libgudev",
+    "nss": "nss",
+    "nspr": "nspr",
+    "libsoup3": "libsoup3",
 }
 
 _ARCH_TO_RPM_ARCH = {
@@ -6306,6 +6331,12 @@ VOID_TO_ARCH_DEP = {
     "vulkan-loader": "vulkan-icd-loader",
     "json-c": "json-c",
     "pam": "pam",
+    "alsa-lib": "alsa-lib",
+    "libusb": "libusb",
+    "libgudev": "libgudev",
+    "nss": "nss",
+    "nspr": "nspr",
+    "libsoup3": "libsoup3",
 }
 
 ARCH_TO_VOID_DEP = {
@@ -6385,6 +6416,12 @@ ARCH_TO_VOID_DEP = {
     "vulkan-icd-loader": "vulkan-loader",
     "json-c": "json-c",
     "pam": "pam",
+    "alsa-lib": "alsa-lib",
+    "libusb": "libusb",
+    "libgudev": "libgudev",
+    "nss": "nss",
+    "nspr": "nspr",
+    "libsoup3": "libsoup3",
 }
 
 
@@ -6474,6 +6511,18 @@ SONAME_TO_VOID_DEP = {
     "libpam": "pam",
     "libpam_misc": "pam",
     "libpamc": "pam",
+    "libasound": "alsa-lib",
+    "libatopology": "alsa-lib",
+    "libusb-1.0": "libusb",
+    "libgudev-1.0": "libgudev",
+    "libnss3": "nss",
+    "libnssutil3": "nss",
+    "libsmime3": "nss",
+    "libssl3": "nss",
+    "libnspr4": "nspr",
+    "libplc4": "nspr",
+    "libplds4": "nspr",
+    "libsoup-3.0": "libsoup3",
 }
 
 
@@ -6538,6 +6587,18 @@ VOID_SONAME_TO_ARCH_DEP = {
     "libpam": "pam",
     "libpam_misc": "pam",
     "libpamc": "pam",
+    "libasound": "alsa-lib",
+    "libatopology": "alsa-lib",
+    "libusb-1.0": "libusb",
+    "libgudev-1.0": "libgudev",
+    "libnss3": "nss",
+    "libnssutil3": "nss",
+    "libsmime3": "nss",
+    "libssl3": "nss",
+    "libnspr4": "nspr",
+    "libplc4": "nspr",
+    "libplds4": "nspr",
+    "libsoup-3.0": "libsoup3",
 }
 
 
