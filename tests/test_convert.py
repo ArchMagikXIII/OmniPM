@@ -2528,6 +2528,59 @@ class TestConvertArchToRpm(unittest.TestCase):
             ("glibc", 12, "1:2.39-1"),
         )
 
+    def test_arch_to_rpm_desktop_libraries_map_to_fedora(self):
+        expected = {
+            "cairo": "cairo",
+            "pango": "pango",
+            "harfbuzz": "harfbuzz",
+            "gdk-pixbuf2": "gdk-pixbuf2",
+            "librsvg": "librsvg2",
+            "libnotify": "libnotify",
+            "libsecret": "libsecret",
+            "libx11": "libX11",
+            "libxext": "libXext",
+            "libxrandr": "libXrandr",
+            "libxi": "libXi",
+            "libxcursor": "libXcursor",
+            "libxinerama": "libXinerama",
+            "libxfixes": "libXfixes",
+            "libxrender": "libXrender",
+            "libxkbcommon": "libxkbcommon",
+            "libepoxy": "libepoxy",
+            "wayland": "libwayland-client",
+            "libogg": "libogg",
+            "libvorbis": "libvorbis",
+            "opus": "opus",
+            "libwebp": "libwebp",
+            "libtiff": "libtiff",
+            "libgif": "giflib",
+        }
+        for arch_name, rpm_name in expected.items():
+            with self.subTest(arch_name=arch_name):
+                self.assertEqual(
+                    convert_module._map_arch_to_rpm_dep(arch_name, {}),
+                    (rpm_name, 0, ""),
+                )
+
+    def test_arch_to_rpm_desktop_sonames_map_to_fedora(self):
+        deps = {
+            "libcairo.so=2-64": "cairo",
+            "libpango-1.0.so=0-64": "pango",
+            "libX11.so=6-64": "libX11",
+            "libwayland-client.so=0-64": "libwayland-client",
+            "libgif.so=7-64": "giflib",
+        }
+        for soname, rpm_name in deps.items():
+            with self.subTest(soname=soname):
+                self.assertEqual(
+                    convert_module._map_arch_to_rpm_dep(soname, {}),
+                    (rpm_name, 0, ""),
+                )
+        self.assertEqual(
+            convert_module._map_arch_to_rpm_dep("libx11>=1.8", {}),
+            ("libX11", 12, "1.8"),
+        )
+
     def test_arch_desc_parsing(self):
         desc = "%NAME%\nsl\n\n%VERSION%\n5.05-6\n\n%FILENAME%\nsl-5.05-6-x86_64.pkg.tar.zst\n"
         fields = _parse_arch_desc(desc)
