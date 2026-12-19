@@ -218,7 +218,16 @@ def _split_arch_epoch(raw_version: str) -> tuple[str, str]:
 
 
 def _sanitize_constraint_version(version: str) -> str:
-    return _sanitize_version(version)
+    """Sanitize a dependency version constraint, keeping epochs and revisions."""
+    epoch, v = _split_arch_epoch(version)
+    v = re.sub(r"[^A-Za-z0-9._+~-]", ".", v).strip(".")
+    if not v:
+        v = "1"
+    if not v[0].isdigit() and v[0] not in "+~":
+        v = "0." + v
+    if epoch and int(epoch) != 0:
+        v = f"{int(epoch)}:{v}"
+    return v
 
 
 def _sanitize_deb_version(version: str) -> str:
@@ -3521,8 +3530,39 @@ def _parse_arch_desc(text: str) -> Dict[str, str]:
     return fields
 
 
+_ARCH_REPOS = ("extra", "core")
+_CACHYOS_REPOS = {
+    "cachyos": "x86_64",
+    "cachyos-v3": "x86_64_v3",
+    "cachyos-core-v3": "x86_64_v3",
+    "cachyos-extra-v3": "x86_64_v3",
+    "cachyos-v4": "x86_64_v4",
+    "cachyos-core-v4": "x86_64_v4",
+    "cachyos-extra-v4": "x86_64_v4",
+}
+
+
+def _arch_repo_base_url(repo: str, arch: str) -> Optional[str]:
+    """Return the package base URL for an official Arch or CachyOS repo."""
+    cachyos_arch = _CACHYOS_REPOS.get(repo)
+    if cachyos_arch:
+        if (arch or "").strip().lower() != "x86_64":
+            return None
+        return f"https://mirror.cachyos.org/repo/{cachyos_arch}/{repo}"
+    return f"https://geo.mirror.pkgbuild.com/{repo}/os/{arch}"
+
+
+def _arch_repo_db_url(repo: str, arch: str) -> Optional[str]:
+    base = _arch_repo_base_url(repo, arch)
+    if base is None:
+        return None
+    suffix = ".db.tar.zst" if repo in _CACHYOS_REPOS else ".db.tar.gz"
+    return f"{base}/{repo}{suffix}"
+
+
 def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, str]:
     """Load (and cache for 24h) an Arch repo index: {pkgname: filename}."""
+    import io
     import tarfile
 
     cache_dir = os.path.expanduser("~/.cache/omnipkg/arch-index")
@@ -3533,16 +3573,35 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, str]:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
 
-    db_name = f"{repo}.db.tar.gz"
-    db_path = os.path.join(cache_dir, f"{repo}-{arch}.db.tar.gz")
-    url = f"https://geo.mirror.pkgbuild.com/{repo}/os/{arch}/{db_name}"
-    req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
+    db_url = _arch_repo_db_url(repo, arch)
+    if db_url is None:
+        return {}
+    is_zstd = repo in _CACHYOS_REPOS
+    db_name = f"{repo}.db.tar.zst" if is_zstd else f"{repo}.db.tar.gz"
+    db_path = os.path.join(cache_dir, f"{repo}-{arch}.{'db.tar.zst' if is_zstd else 'db.tar.gz'}")
+    req = urllib.request.Request(db_url, headers={"User-Agent": f"OmniPM/{__version__}"})
     with urllib.request.urlopen(req, timeout=120) as resp, open(db_path + ".tmp", "wb") as f:
         shutil.copyfileobj(resp, f)
     os.replace(db_path + ".tmp", db_path)
 
     index: Dict[str, str] = {}
-    with tarfile.open(db_path, "r:gz") as tf:
+    if is_zstd:
+        try:
+            from compression import zstd
+
+            with zstd.open(db_path, "rb") as raw:
+                raw_bytes = raw.read()
+        except ImportError:
+            proc = subprocess.run(["zstd", "-dc", db_path], capture_output=True)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to decompress {db_name}: {proc.stderr.decode('utf-8', 'ignore').strip()[-300:]}"
+                )
+            raw_bytes = proc.stdout
+        tf_context = tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:")
+    else:
+        tf_context = tarfile.open(db_path, "r:gz")
+    with tf_context as tf:
         for member in tf.getmembers():
             if not member.name.endswith("/desc"):
                 continue
@@ -3564,19 +3623,25 @@ def fetch_arch_package_by_name(
     out_dir: str,
     host_arch: Optional[str] = None,
 ) -> Optional[Tuple[str, str, str]]:
-    """Download an Arch package by name from the official repos."""
+    """Download an Arch package by name from Arch and CachyOS repos."""
     import platform
 
     arch = (host_arch or platform.machine() or "x86_64").strip().lower()
     os.makedirs(out_dir, exist_ok=True)
-    for repo in ("extra", "core"):
+    repos = list(_ARCH_REPOS)
+    if arch == "x86_64":
+        repos.extend(_CACHYOS_REPOS)
+    for repo in repos:
         try:
             index = _load_arch_repo_index(repo, arch)
         except Exception:
             continue
         filename = index.get((name or "").strip().lower())
         if filename:
-            url = f"https://geo.mirror.pkgbuild.com/{repo}/os/{arch}/{filename}"
+            base = _arch_repo_base_url(repo, arch)
+            if not base:
+                continue
+            url = f"{base}/{filename}"
             return _download_file(url, out_dir), url, (name or "").strip().lower()
     return None
 
@@ -3809,8 +3874,9 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
         raw_version = control.get("Version", "").strip()
         deb_arch = control.get("Architecture", "all").strip()
         arch = _map_arch(deb_arch)
-        version = _sanitize_version(raw_version)
-        pkgver = f"{version}-1"
+        epoch, version_rest = _split_arch_epoch(raw_version)
+        version = _sanitize_version(version_rest)
+        pkgver = f"{epoch}:{version}-1" if epoch and int(epoch) != 0 else f"{version}-1"
         desc = _single_line((control.get("Description", pkgname).splitlines() or [pkgname])[0]) or pkgname
         url = _single_line(control.get("Homepage", ""))
         maintainer = _single_line(control.get("Maintainer", ""))
@@ -4183,7 +4249,7 @@ def _map_rpm_dependencies(
             flag = flags_list[i] if i < len(flags_list) else 0
             op = sense_map.get(flag & 0xF, "")
             if op:
-                dep = f"{arch_name}{op}{_sanitize_version(versions[i])}"
+                dep = f"{arch_name}{op}{_sanitize_constraint_version(versions[i])}"
         if dep not in depends:
             depends.append(dep)
     return depends, skipped
@@ -4344,7 +4410,9 @@ def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] 
     pkgver_core = _sanitize_version(version)
     if release:
         pkgver_core = f"{pkgver_core}.{_sanitize_version(release)}"
-    pkgver = f"{pkgver_core}-1"
+    epoch_list = _rpm_int_list(tags, 1003)
+    epoch = epoch_list[0] if epoch_list else 0
+    pkgver = f"{epoch}:{pkgver_core}-1" if epoch else f"{pkgver_core}-1"
     res.pkgname = pkgname
     res.pkgver = pkgver
     res.arch = arch
@@ -5574,7 +5642,7 @@ def _map_arch_to_rpm_dep(dep: str, mappings) -> Tuple[str, int, str]:
             rpm_name = base
     else:
         rpm_name = base
-    return rpm_name, flags if ver else 0, _sanitize_version(ver) if ver else ""
+    return rpm_name, flags if ver else 0, _sanitize_constraint_version(ver) if ver else ""
 
 
 def convert_arch_to_rpm_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:

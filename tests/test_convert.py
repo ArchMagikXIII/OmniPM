@@ -133,7 +133,7 @@ def _rpm_header_bytes(entries):
     return intro + b"".join(index) + bytes(store)
 
 
-def _make_rpm(path: Path, payload_cpio: bytes) -> bytes:
+def _make_rpm(path: Path, payload_cpio: bytes, epoch: int = 0) -> bytes:
     def s(v: str) -> bytes:
         return v.encode() + b"\x00"
 
@@ -158,25 +158,26 @@ def _make_rpm(path: Path, payload_cpio: bytes) -> bytes:
         "rtld(GNU_HASH)",
         "hello-dep",
     ]
-    main = _rpm_header_bytes(
-        [
-            (1000, 6, 1, s("hello-rpm")),
-            (1001, 6, 1, s("1.0")),
-            (1002, 6, 1, s("1.fc42")),
-            (1004, 9, 1, s("Test RPM package")),
-            (1009, 4, 1, struct.pack(">I", 1234)),
-            (1014, 6, 1, s("MIT")),
-            (1020, 6, 1, s("https://example.com/hello-rpm")),
-            (1022, 6, 1, s("x86_64")),
-            (1024, 6, 1, s("echo installed\n")),
-            (1047, 8, 1, arr(["hello-rpm"])),
-            (1048, 4, len(requires), struct.pack(">5I", 16384, 16384, 16777226, 16384, 8)),
-            (1049, 8, len(requires), arr(requires)),
-            (1050, 8, len(requires), arr(["", "", "4.0-1", "", "2.0"])),
-            (1112, 4, 1, struct.pack(">I", 8)),
-            (1113, 8, 1, arr(["1.0-1.fc42"])),
-        ]
-    )
+    main_entries = [
+        (1000, 6, 1, s("hello-rpm")),
+        (1001, 6, 1, s("1.0")),
+        (1002, 6, 1, s("1.fc42")),
+        (1004, 9, 1, s("Test RPM package")),
+        (1009, 4, 1, struct.pack(">I", 1234)),
+        (1014, 6, 1, s("MIT")),
+        (1020, 6, 1, s("https://example.com/hello-rpm")),
+        (1022, 6, 1, s("x86_64")),
+        (1024, 6, 1, s("echo installed\n")),
+        (1047, 8, 1, arr(["hello-rpm"])),
+        (1048, 4, len(requires), struct.pack(">5I", 16384, 16384, 16777226, 16384, 8)),
+        (1049, 8, len(requires), arr(requires)),
+        (1050, 8, len(requires), arr(["", "", "4.0-1", "", "2.0"])),
+        (1112, 4, 1, struct.pack(">I", 8)),
+        (1113, 8, 1, arr(["1.0-1.fc42"])),
+    ]
+    if epoch:
+        main_entries.append((1003, 4, 1, struct.pack(">I", epoch)))
+    main = _rpm_header_bytes(main_entries)
     data = lead + sig + main + payload_cpio
     path.write_bytes(data)
     return data
@@ -1877,6 +1878,9 @@ class TestConvertDebToArch(unittest.TestCase):
 
     def test_dependency_parsing_and_version_sanitize(self):
         self.assertEqual(_sanitize_version("1:2.01-5+nmu1"), "2.01.5+nmu1")
+        self.assertEqual(convert_module._sanitize_constraint_version("1:2.3-4"), "1:2.3-4")
+        epoch_deps, _epoch_unmapped = _map_dependency_field("libc6 (>= 1:2.31-1)", load_mappings())
+        self.assertEqual(epoch_deps, ["glibc>=1:2.31-1"])
         alts = _parse_dep_alternatives("libc6 (>= 2.31) | glibc2")
         self.assertEqual(alts[0], ("libc6", ">=", "2.31"))
         deps, _unmapped = _map_dependency_field("libc6 (>= 2.31)", load_mappings())
@@ -2013,7 +2017,7 @@ class TestConvertDebToArch(unittest.TestCase):
             result = convert_deb_to_arch_package(str(deb), out_dir=str(out_dir))
             self.assertTrue(result.ok, result.error)
             self.assertEqual(result.pkgname, "test-hello")
-            self.assertEqual(result.pkgver, "1.2.3-1")
+            self.assertEqual(result.pkgver, "1:1.2.3-1")
             self.assertIn("fortune-mod", result.depends)
             self.assertTrue(any(d.startswith("glibc>=") for d in result.depends))
             self.assertTrue(any(d.startswith("sqlite:") for d in result.optdepends))
@@ -2142,6 +2146,36 @@ class TestConvertRpmToArch(unittest.TestCase):
         self.assertEqual(deps, ["glibc", "openssl", "hello-dep=2.0"])
         self.assertIn("/bin/sh", skipped)
         self.assertNotIn("rtld(GNU_HASH)", skipped)
+        epoch_deps, _skipped = _map_rpm_dependencies(
+            ["hello-dep"], [8], ["1:2.0-1"], load_mappings()
+        )
+        self.assertEqual(epoch_deps, ["hello-dep=1:2.0-1"])
+
+    def test_synthetic_rpm_preserves_epoch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            (stage / "usr/bin").mkdir(parents=True)
+            binary = stage / "usr/bin/hello-rpm"
+            binary.write_text("#!/bin/sh\necho hello-rpm\n")
+            binary.chmod(0o755)
+            payload_path = root / "payload.cpio"
+            subprocess.run(
+                ["bsdtar", "--format=newc", "-cf", str(payload_path), "-C", str(stage), "."],
+                check=True,
+            )
+            rpm_path = root / "hello-rpm-1.0-1.fc42.x86_64.rpm"
+            _make_rpm(rpm_path, payload_path.read_bytes(), epoch=1)
+            result = convert_rpm_to_arch_package(str(rpm_path), out_dir=str(root / "out"))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.pkgver, "1:1.0.1.fc42-1")
+            pkginfo = subprocess.run(
+                ["bsdtar", "-xOf", result.target_package, ".PKGINFO"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn("pkgver = 1:1.0.1.fc42-1", pkginfo)
 
     def test_synthetic_rpm_converts_to_valid_arch_package(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2430,6 +2464,12 @@ class TestConvertArchToRpm(unittest.TestCase):
             ("", 0, ""),
         )
 
+    def test_arch_to_rpm_dependency_preserves_epoch(self):
+        self.assertEqual(
+            convert_module._map_arch_to_rpm_dep("glibc>=1:2.39-1", {}),
+            ("glibc", 12, "1:2.39-1"),
+        )
+
     def test_arch_desc_parsing(self):
         desc = "%NAME%\nsl\n\n%VERSION%\n5.05-6\n\n%FILENAME%\nsl-5.05-6-x86_64.pkg.tar.zst\n"
         fields = _parse_arch_desc(desc)
@@ -2451,6 +2491,46 @@ class TestConvertArchToRpm(unittest.TestCase):
             path, url, used = fetched
             self.assertEqual(used, "sl")
             self.assertIn("extra/os/x86_64/sl-5.05-6-x86_64.pkg.tar.zst", url)
+            dl.assert_called_once()
+
+    def test_cachyos_arch_repo_urls(self):
+        self.assertEqual(
+            convert_module._arch_repo_db_url("cachyos-extra-v3", "x86_64"),
+            "https://mirror.cachyos.org/repo/x86_64_v3/cachyos-extra-v3/cachyos-extra-v3.db.tar.zst",
+        )
+        self.assertEqual(
+            convert_module._arch_repo_db_url("cachyos-extra-v4", "x86_64"),
+            "https://mirror.cachyos.org/repo/x86_64_v4/cachyos-extra-v4/cachyos-extra-v4.db.tar.zst",
+        )
+        self.assertEqual(
+            convert_module._arch_repo_db_url("extra", "x86_64"),
+            "https://geo.mirror.pkgbuild.com/extra/os/x86_64/extra.db.tar.gz",
+        )
+        self.assertIsNone(convert_module._arch_repo_db_url("cachyos", "aarch64"))
+
+    def test_fetch_arch_package_from_cachyos_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            calls = []
+
+            def fake_index(repo, arch):
+                calls.append((repo, arch))
+                if repo == "cachyos":
+                    return {"cachyos-tool": "cachyos-tool-1.0-1-x86_64.pkg.tar.zst"}
+                return {}
+
+            with (
+                mock.patch.object(convert_module, "_load_arch_repo_index", side_effect=fake_index),
+                mock.patch.object(convert_module, "_download_file", return_value="/tmp/cachyos-tool.pkg.tar.zst") as dl,
+            ):
+                fetched = fetch_arch_package_by_name("cachyos-tool", out_dir=td, host_arch="x86_64")
+            self.assertIsNotNone(fetched)
+            _path, url, used = fetched
+            self.assertEqual(used, "cachyos-tool")
+            self.assertEqual(
+                url,
+                "https://mirror.cachyos.org/repo/x86_64/cachyos/cachyos-tool-1.0-1-x86_64.pkg.tar.zst",
+            )
+            self.assertEqual(calls[:3], [("extra", "x86_64"), ("core", "x86_64"), ("cachyos", "x86_64")])
             dl.assert_called_once()
 
     def test_cli_arch_and_target_flags(self):
