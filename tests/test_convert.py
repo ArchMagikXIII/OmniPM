@@ -2339,6 +2339,33 @@ class TestConvertArchToDeb(unittest.TestCase):
             ["sh", "perl-carp (= 1.54)"],
         )
 
+    def test_arch_to_deb_preserves_epoch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arch_pkg = root / "test-pkg.pkg.tar.zst"
+            self._make_arch_pkg(
+                arch_pkg,
+                {
+                    "pkgname": "test-pkg",
+                    "pkgver": "1:1.0-2",
+                    "pkgdesc": "Test Arch package with epoch",
+                    "arch": "x86_64",
+                },
+                {"usr/bin/test-pkg": "#!/bin/sh\necho hi\n"},
+            )
+            result = convert_arch_to_deb_package(str(arch_pkg), out_dir=str(root / "out"))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.pkgver, "1:1.0-2")
+            self.assertEqual(Path(result.target_package).name, "test-pkg_1%3a1.0-2_amd64.deb")
+            control_raw = subprocess.run(
+                ["ar", "p", result.target_package, "control.tar.xz"],
+                capture_output=True,
+                check=True,
+            ).stdout
+            with tarfile.open(fileobj=io.BytesIO(control_raw), mode="r:xz") as tf:
+                control_text = tf.extractfile("control").read().decode()
+            self.assertIn("Version: 1:1.0-2", control_text)
+
     def test_arch_libgcc_maps_to_debian_runtime(self):
         self.assertEqual(
             convert_module._map_arch_dependency_field(["libgcc"], {}),
@@ -2477,6 +2504,28 @@ class TestConvertArchToRpm(unittest.TestCase):
             self.assertTrue(result.ok, result.error)
             tags, _off = parse_rpm_header(Path(result.target_package).read_bytes())
             self.assertIn("libtest.so.1()(64bit)", tags[1047])
+
+    def test_arch_to_rpm_preserves_epoch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arch_pkg = root / "test-pkg.pkg.tar.zst"
+            _build_arch_pkg_fixture(
+                arch_pkg,
+                {
+                    "pkgname": "test-pkg",
+                    "pkgver": "1:1.0-2",
+                    "pkgdesc": "Test Arch package with epoch",
+                    "arch": "x86_64",
+                },
+                {"usr/bin/test-pkg": "#!/bin/sh\necho hi\n"},
+            )
+            result = convert_arch_to_rpm_package(str(arch_pkg), out_dir=str(root / "out"))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.pkgver, "1:1.0-2")
+            tags, _off = parse_rpm_header(Path(result.target_package).read_bytes())
+            self.assertEqual(tags[1001], "1.0")
+            self.assertEqual(tags[1002], "2")
+            self.assertEqual(tags.get(1003), [1])
 
     def test_arch_to_rpm_conversion(self):
         with tempfile.TemporaryDirectory() as td:

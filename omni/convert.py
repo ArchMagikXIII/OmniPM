@@ -207,6 +207,16 @@ def _sanitize_version(version: str) -> str:
     return v
 
 
+def _split_arch_epoch(raw_version: str) -> tuple[str, str]:
+    """Split Arch's ``epoch:version-release`` form when an epoch is present."""
+    value = (raw_version or "").strip()
+    if ":" in value:
+        epoch, rest = value.split(":", 1)
+        if epoch.isdigit():
+            return epoch, rest
+    return "", value
+
+
 def _sanitize_constraint_version(version: str) -> str:
     return _sanitize_version(version)
 
@@ -5190,7 +5200,10 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
             res.error = "Arch package missing pkgver."
             return res
 
-        version = _sanitize_deb_version(raw_version)
+        epoch, version_rest = _split_arch_epoch(raw_version)
+        version = _sanitize_deb_version(version_rest)
+        if epoch and int(epoch) != 0:
+            version = f"{int(epoch)}:{version}"
         res.pkgname = pkgname
         res.pkgver = version
         res.arch = arch
@@ -5366,7 +5379,7 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
             return res
 
         # Build .deb (ar archive: debian-binary, control.tar.xz, data.tar.xz)
-        deb_name = f"{pkgname}_{version}_{arch}.deb"
+        deb_name = f"{pkgname}_{version.replace(':', '%3a')}_{arch}.deb"
         deb_path = os.path.join(out_dir, deb_name)
         debian_binary = b"2.0\n"
 
@@ -5619,8 +5632,9 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
         url = (pkginfo.get("url") or "").strip()
         licenses = pkginfo.get("licenses") or ([pkginfo.get("license")] if pkginfo.get("license") else [])
         license_text = " AND ".join(str(x).strip() for x in licenses if str(x).strip()) or "unknown"
+        raw_epoch, raw_version_rest = _split_arch_epoch(raw_version)
         try:
-            epoch = int(str(pkginfo.get("epoch") or "0"))
+            epoch = int(str(pkginfo.get("epoch") or raw_epoch or "0"))
         except Exception:
             epoch = 0
 
@@ -5631,14 +5645,14 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
             res.error = "Arch package missing pkgver."
             return res
 
-        if "-" in raw_version:
-            version_part, release_part = raw_version.rsplit("-", 1)
+        if "-" in raw_version_rest:
+            version_part, release_part = raw_version_rest.rsplit("-", 1)
         else:
-            version_part, release_part = raw_version, "1"
+            version_part, release_part = raw_version_rest, "1"
         version = _sanitize_version(version_part)
         release = _sanitize_version(release_part)
         res.pkgname = pkgname
-        res.pkgver = f"{version}-{release}"
+        res.pkgver = f"{epoch}:{version}-{release}" if epoch else f"{version}-{release}"
         res.arch = rpm_arch
         if arch_raw not in _ARCH_TO_RPM_ARCH:
             res.notes.append(f"Unknown Arch architecture {arch_raw!r}; assuming x86_64.")
