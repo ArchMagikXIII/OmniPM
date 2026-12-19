@@ -6209,6 +6209,30 @@ VOID_TO_ARCH_DEP = {
     "liblz4": "lz4",
     "libzstd": "zstd",
     "libcap": "libcap",
+    "cairo": "cairo",
+    "pango": "pango",
+    "harfbuzz": "harfbuzz",
+    "gdk-pixbuf": "gdk-pixbuf2",
+    "librsvg": "librsvg",
+    "libnotify": "libnotify",
+    "libsecret": "libsecret",
+    "libx11": "libx11",
+    "libxext": "libxext",
+    "libxrandr": "libxrandr",
+    "libxi": "libxi",
+    "libxcursor": "libxcursor",
+    "libxinerama": "libxinerama",
+    "libxfixes": "libxfixes",
+    "libxrender": "libxrender",
+    "libxkbcommon": "libxkbcommon",
+    "libepoxy": "libepoxy",
+    "wayland": "wayland",
+    "libogg": "libogg",
+    "libvorbis": "libvorbis",
+    "opus": "opus",
+    "libwebp": "libwebp",
+    "tiff": "libtiff",
+    "giflib": "libgif",
 }
 
 ARCH_TO_VOID_DEP = {
@@ -6339,6 +6363,39 @@ SONAME_TO_VOID_DEP = {
 }
 
 
+VOID_SONAME_TO_ARCH_DEP = {
+    "libcairo": "cairo",
+    "libpango-1.0": "pango",
+    "libpangoft2-1.0": "pango",
+    "libpangocairo-1.0": "pango",
+    "libharfbuzz": "harfbuzz",
+    "libgdk_pixbuf-2.0": "gdk-pixbuf2",
+    "librsvg-2": "librsvg",
+    "libnotify": "libnotify",
+    "libsecret-1": "libsecret",
+    "libx11": "libx11",
+    "libxext": "libxext",
+    "libxrandr": "libxrandr",
+    "libxi": "libxi",
+    "libxcursor": "libxcursor",
+    "libxinerama": "libxinerama",
+    "libxfixes": "libxfixes",
+    "libxrender": "libxrender",
+    "libxkbcommon": "libxkbcommon",
+    "libepoxy": "libepoxy",
+    "libwayland-client": "wayland",
+    "libwayland-server": "wayland",
+    "libwayland-cursor": "wayland",
+    "libwayland-egl": "wayland",
+    "libogg": "libogg",
+    "libvorbis": "libvorbis",
+    "libopus": "opus",
+    "libwebp": "libwebp",
+    "libtiff": "libtiff",
+    "libgif": "libgif",
+}
+
+
 def _mapped_name(name: str, mappings, from_family: str, to_family: str, explicit: Dict[str, str]) -> str:
     n = (name or "").strip().lower()
     if not n:
@@ -6384,6 +6441,8 @@ def _xbps_shlib_to_arch(raw: str, mappings) -> Optional[str]:
     m = re.match(r"^(.+?)\.so(?:\.\d+(?:\.\d+)*)?$", name.split("(", 1)[0].strip())
     if m:
         libbase = m.group(1).strip().lower()
+        if libbase in VOID_SONAME_TO_ARCH_DEP:
+            return VOID_SONAME_TO_ARCH_DEP[libbase]
         if libbase in _RPM_SONAME_DEP:
             return _RPM_SONAME_DEP[libbase]
         return _mapped_name(libbase, mappings, "void", "arch", VOID_TO_ARCH_DEP)

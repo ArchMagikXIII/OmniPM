@@ -3186,6 +3186,60 @@ class TestConvertXbps(unittest.TestCase):
                     void_name,
                 )
 
+    def test_void_to_arch_desktop_libraries_map_to_arch(self):
+        expected = {
+            "cairo": "cairo",
+            "pango": "pango",
+            "harfbuzz": "harfbuzz",
+            "gdk-pixbuf": "gdk-pixbuf2",
+            "librsvg": "librsvg",
+            "libnotify": "libnotify",
+            "libsecret": "libsecret",
+            "libX11": "libx11",
+            "libXext": "libxext",
+            "libXrandr": "libxrandr",
+            "libXi": "libxi",
+            "libXcursor": "libxcursor",
+            "libXinerama": "libxinerama",
+            "libXfixes": "libxfixes",
+            "libXrender": "libxrender",
+            "libxkbcommon": "libxkbcommon",
+            "libepoxy": "libepoxy",
+            "wayland": "wayland",
+            "libogg": "libogg",
+            "libvorbis": "libvorbis",
+            "opus": "opus",
+            "libwebp": "libwebp",
+            "tiff": "libtiff",
+            "giflib": "libgif",
+        }
+        for void_name, arch_name in expected.items():
+            with self.subTest(void_name=void_name):
+                self.assertEqual(
+                    convert_module._mapped_name(
+                        void_name, {}, "void", "arch", convert_module.VOID_TO_ARCH_DEP
+                    ),
+                    arch_name,
+                )
+
+    def test_void_sonames_map_to_arch_packages(self):
+        expected = {
+            "libcairo.so.2": "cairo",
+            "libpango-1.0.so.0": "pango",
+            "libgdk_pixbuf-2.0.so.0": "gdk-pixbuf2",
+            "libX11.so.6": "libx11",
+            "libwayland-client.so.0": "wayland",
+            "libwayland-server.so.0": "wayland",
+            "libtiff.so.6": "libtiff",
+            "libgif.so.7": "libgif",
+        }
+        for soname, arch_name in expected.items():
+            with self.subTest(soname=soname):
+                self.assertEqual(
+                    convert_module._xbps_shlib_to_arch(soname, {}),
+                    arch_name,
+                )
+
 
 class TestConvertedRemoval(unittest.TestCase):
     def test_remove_converted_uses_pacman(self):
