@@ -2479,6 +2479,30 @@ class TestConvertArchToDeb(unittest.TestCase):
             ],
         )
 
+    def test_arch_new_desktop_sonames_map_to_debian_provider(self):
+        deps = convert_module._map_arch_dependency_field(
+            [
+                "libglib-2.0.so=0-64",
+                "libgobject-2.0.so=0-64",
+                "libcairo-gobject.so=2-64",
+                "libgdk-3.so=0-64",
+                "libgtk-3.so=0-64",
+                "libgtk-4.so=1-64",
+                "libadwaita-1.so=0-64",
+            ],
+            {},
+        )
+        self.assertEqual(
+            deps,
+            [
+                "libglib2.0-0",
+                "libcairo2",
+                "libgtk-3-0",
+                "libgtk-4-1",
+                "libadwaita-1-0",
+            ],
+        )
+
     def test_arch_soname_dependencies_map_to_provider(self):
         deps = convert_module._map_arch_dependency_field(
             [
@@ -2569,9 +2593,17 @@ class TestConvertArchToRpm(unittest.TestCase):
     def test_arch_to_rpm_desktop_sonames_map_to_fedora(self):
         deps = {
             "libcairo.so=2-64": "cairo",
+            "libglib-2.0.so=0-64": "glib2",
+            "libgobject-2.0.so=0-64": "glib2",
+            "libcairo-gobject.so=2-64": "cairo",
             "libpango-1.0.so=0-64": "pango",
             "libpangoft2-1.0.so=0-64": "pango",
             "libpangocairo-1.0.so=0-64": "pango",
+            "libgdk_pixbuf-2.0.so=0-64": "gdk-pixbuf2",
+            "libgdk-3.so=0-64": "gtk3",
+            "libgtk-3.so=0-64": "gtk3",
+            "libgtk-4.so=1-64": "gtk4",
+            "libadwaita-1.so=0-64": "libadwaita",
             "libX11.so=6-64": "libX11",
             "libwayland-client.so=0-64": "libwayland-client",
             "libwayland-cursor.so=0-64": "libwayland-client",
@@ -3176,11 +3208,18 @@ class TestConvertXbps(unittest.TestCase):
     def test_arch_to_xbps_desktop_sonames_map_to_void(self):
         expected = {
             "libcairo": "cairo",
+            "libglib-2.0": "glib",
+            "libgobject-2.0": "glib",
+            "libcairo-gobject": "cairo",
             "libpango-1.0": "pango",
             "libpangoft2-1.0": "pango",
             "libpangocairo-1.0": "pango",
             "libharfbuzz": "harfbuzz",
             "libgdk_pixbuf-2.0": "gdk-pixbuf",
+            "libgdk-3": "gtk3",
+            "libgtk-3": "gtk3",
+            "libgtk-4": "gtk4",
+            "libadwaita-1": "libadwaita",
             "librsvg-2": "librsvg",
             "libX11": "libX11",
             "libwayland-client": "wayland",
@@ -3236,10 +3275,17 @@ class TestConvertXbps(unittest.TestCase):
     def test_void_sonames_map_to_arch_packages(self):
         expected = {
             "libcairo.so.2": "cairo",
+            "libglib-2.0.so.0": "glib2",
+            "libgobject-2.0.so.0": "glib2",
+            "libcairo-gobject.so.2": "cairo",
             "libpango-1.0.so.0": "pango",
             "libpangoft2-1.0.so.0": "pango",
             "libpangocairo-1.0.so.0": "pango",
             "libgdk_pixbuf-2.0.so.0": "gdk-pixbuf2",
+            "libgdk-3.so.0": "gtk3",
+            "libgtk-3.so.0": "gtk3",
+            "libgtk-4.so.1": "gtk4",
+            "libadwaita-1.so.0": "libadwaita",
             "libX11.so.6": "libx11",
             "libwayland-client.so.0": "wayland",
             "libwayland-server.so.0": "wayland",
