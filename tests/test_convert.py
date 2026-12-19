@@ -2456,9 +2456,13 @@ class TestConvertArchToDeb(unittest.TestCase):
             [
                 "libcairo.so=2-64",
                 "libpango-1.0.so=0-64",
+                "libpangoft2-1.0.so=0-64",
+                "libpangocairo-1.0.so=0-64",
                 "libharfbuzz.so=0-64",
                 "libX11.so=6-64",
                 "libwayland-client.so=0-64",
+                "libwayland-cursor.so=0-64",
+                "libwayland-egl.so=1-64",
                 "libopus.so=0-64",
             ],
             {},
@@ -2566,8 +2570,12 @@ class TestConvertArchToRpm(unittest.TestCase):
         deps = {
             "libcairo.so=2-64": "cairo",
             "libpango-1.0.so=0-64": "pango",
+            "libpangoft2-1.0.so=0-64": "pango",
+            "libpangocairo-1.0.so=0-64": "pango",
             "libX11.so=6-64": "libX11",
             "libwayland-client.so=0-64": "libwayland-client",
+            "libwayland-cursor.so=0-64": "libwayland-client",
+            "libwayland-egl.so=1-64": "libwayland-client",
             "libgif.so=7-64": "giflib",
         }
         for soname, rpm_name in deps.items():
@@ -3170,12 +3178,15 @@ class TestConvertXbps(unittest.TestCase):
             "libcairo": "cairo",
             "libpango-1.0": "pango",
             "libpangoft2-1.0": "pango",
+            "libpangocairo-1.0": "pango",
             "libharfbuzz": "harfbuzz",
             "libgdk_pixbuf-2.0": "gdk-pixbuf",
             "librsvg-2": "librsvg",
             "libX11": "libX11",
             "libwayland-client": "wayland",
             "libwayland-server": "wayland",
+            "libwayland-cursor": "wayland",
+            "libwayland-egl": "wayland",
             "libtiff": "tiff",
             "libgif": "giflib",
         }
@@ -3226,10 +3237,14 @@ class TestConvertXbps(unittest.TestCase):
         expected = {
             "libcairo.so.2": "cairo",
             "libpango-1.0.so.0": "pango",
+            "libpangoft2-1.0.so.0": "pango",
+            "libpangocairo-1.0.so.0": "pango",
             "libgdk_pixbuf-2.0.so.0": "gdk-pixbuf2",
             "libX11.so.6": "libx11",
             "libwayland-client.so.0": "wayland",
             "libwayland-server.so.0": "wayland",
+            "libwayland-cursor.so.0": "wayland",
+            "libwayland-egl.so.1": "wayland",
             "libtiff.so.6": "libtiff",
             "libgif.so.7": "libgif",
         }
