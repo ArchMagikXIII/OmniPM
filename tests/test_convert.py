@@ -2519,6 +2519,31 @@ class TestConvertArchToDeb(unittest.TestCase):
             ["libpulse0", "libxtst6", "libxcomposite1", "libxdamage1", "libxss1"],
         )
 
+    def test_arch_gstreamer_vulkan_json_pam_sonames_map_to_debian_provider(self):
+        deps = convert_module._map_arch_dependency_field(
+            [
+                "libgstreamer-1.0.so=0-64",
+                "libgstbase-1.0.so=0-64",
+                "libgstvideo-1.0.so=0-64",
+                "libgstgl-1.0.so=0-64",
+                "libvulkan.so=1-64",
+                "libjson-c.so=5-64",
+                "libpam.so=0-64",
+            ],
+            {},
+        )
+        self.assertEqual(
+            deps,
+            [
+                "libgstreamer1.0-0",
+                "libgstreamer-plugins-base1.0-0",
+                "libgstreamer-gl1.0-0",
+                "libvulkan1",
+                "libjson-c5",
+                "libpam0g",
+            ],
+        )
+
     def test_arch_soname_dependencies_map_to_provider(self):
         deps = convert_module._map_arch_dependency_field(
             [
@@ -2630,6 +2655,13 @@ class TestConvertArchToRpm(unittest.TestCase):
             "libXcomposite.so=0-64": "libXcomposite",
             "libXdamage.so=1-64": "libXdamage",
             "libXss.so=1-64": "libXScrnSaver",
+            "libgstreamer-1.0.so=0-64": "gstreamer1",
+            "libgstbase-1.0.so=0-64": "gstreamer1-plugins-base",
+            "libgstvideo-1.0.so=0-64": "gstreamer1-plugins-base",
+            "libgstgl-1.0.so=0-64": "gstreamer1-plugins-base",
+            "libvulkan.so=1-64": "vulkan-loader",
+            "libjson-c.so=5-64": "json-c",
+            "libpam.so=0-64": "pam",
         }
         for soname, rpm_name in deps.items():
             with self.subTest(soname=soname):
@@ -3221,6 +3253,11 @@ class TestConvertXbps(unittest.TestCase):
             "libxcomposite": "libXcomposite",
             "libxdamage": "libXdamage",
             "libxss": "libXScrnSaver",
+            "gstreamer": "gstreamer1",
+            "gst-plugins-base-libs": "gst-plugins-base1",
+            "vulkan-icd-loader": "vulkan-loader",
+            "json-c": "json-c",
+            "pam": "pam",
         }
         for arch_name, void_name in expected.items():
             with self.subTest(arch_name=arch_name):
@@ -3259,6 +3296,13 @@ class TestConvertXbps(unittest.TestCase):
             "libxcomposite": "libXcomposite",
             "libxdamage": "libXdamage",
             "libxss": "libXScrnSaver",
+            "libgstreamer-1.0": "gstreamer1",
+            "libgstbase-1.0": "gst-plugins-base1",
+            "libgstvideo-1.0": "gst-plugins-base1",
+            "libgstgl-1.0": "gst-plugins-base1",
+            "libvulkan": "vulkan-loader",
+            "libjson-c": "json-c",
+            "libpam": "pam",
         }
         for soname, void_name in expected.items():
             with self.subTest(soname=soname):
@@ -3298,6 +3342,11 @@ class TestConvertXbps(unittest.TestCase):
             "libXcomposite": "libxcomposite",
             "libXdamage": "libxdamage",
             "libXScrnSaver": "libxss",
+            "gstreamer1": "gstreamer",
+            "gst-plugins-base1": "gst-plugins-base-libs",
+            "vulkan-loader": "vulkan-icd-loader",
+            "json-c": "json-c",
+            "pam": "pam",
         }
         for void_name, arch_name in expected.items():
             with self.subTest(void_name=void_name):
@@ -3334,6 +3383,13 @@ class TestConvertXbps(unittest.TestCase):
             "libXcomposite.so.0": "libxcomposite",
             "libXdamage.so.1": "libxdamage",
             "libXss.so.1": "libxss",
+            "libgstreamer-1.0.so.0": "gstreamer",
+            "libgstbase-1.0.so.0": "gst-plugins-base-libs",
+            "libgstvideo-1.0.so.0": "gst-plugins-base-libs",
+            "libgstgl-1.0.so.0": "gst-plugins-base-libs",
+            "libvulkan.so.1": "vulkan-icd-loader",
+            "libjson-c.so.5": "json-c",
+            "libpam.so.0": "pam",
         }
         for soname, arch_name in expected.items():
             with self.subTest(soname=soname):

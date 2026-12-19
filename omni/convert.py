@@ -4140,6 +4140,22 @@ _RPM_SONAME_DEP = {
     "libxcomposite": "libxcomposite",
     "libxdamage": "libxdamage",
     "libxss": "libxss",
+    "libgstreamer-1.0": "gstreamer",
+    "libgstbase-1.0": "gst-plugins-base-libs",
+    "libgstvideo-1.0": "gst-plugins-base-libs",
+    "libgstaudio-1.0": "gst-plugins-base-libs",
+    "libgstpbutils-1.0": "gst-plugins-base-libs",
+    "libgstapp-1.0": "gst-plugins-base-libs",
+    "libgsttag-1.0": "gst-plugins-base-libs",
+    "libgstriff-1.0": "gst-plugins-base-libs",
+    "libgstallocators-1.0": "gst-plugins-base-libs",
+    "libgstfft-1.0": "gst-plugins-base-libs",
+    "libgstgl-1.0": "gst-plugins-base-libs",
+    "libvulkan": "vulkan-icd-loader",
+    "libjson-c": "json-c",
+    "libpam": "pam",
+    "libpam_misc": "pam",
+    "libpamc": "pam",
 }
 
 
@@ -5100,6 +5116,17 @@ ARCH_TO_DEB_DEP = {
     "libxcomposite": "libxcomposite1",
     "libxdamage": "libxdamage1",
     "libxss": "libxss1",
+    "gstreamer": "libgstreamer1.0-0",
+    "gst-plugins-base-libs": "libgstreamer-plugins-base1.0-0",
+    "vulkan-icd-loader": "libvulkan1",
+    "json-c": "libjson-c5",
+    "pam": "libpam0g",
+}
+
+# Debian splits some Arch sonames into separate packages. This map overrides
+# the ARCH_TO_DEB_DEP lookup for those sonames.
+_ARCH_SONAME_TO_DEB_OVERRIDE = {
+    "libgstgl-1.0": "libgstreamer-gl1.0-0",
 }
 
 _ARCH_SONAME_RE = re.compile(r"^(.+?)\.so(?:\.[0-9][0-9.]*)?$", re.IGNORECASE)
@@ -5197,7 +5224,9 @@ def _map_arch_to_deb_name(name: str, mappings) -> Optional[str]:
     libbase = _arch_soname_libbase(base)
     if libbase is not None:
         arch_pkg = _RPM_SONAME_DEP.get(libbase)
-        deb = ARCH_TO_DEB_DEP.get(arch_pkg) if arch_pkg else None
+        deb = _ARCH_SONAME_TO_DEB_OVERRIDE.get(libbase)
+        if deb is None:
+            deb = ARCH_TO_DEB_DEP.get(arch_pkg) if arch_pkg else None
         if deb is None and mappings:
             try:
                 from .mappings import translate_with_mappings
@@ -5629,6 +5658,11 @@ ARCH_TO_RPM_DEP = {
     "libxcomposite": "libXcomposite",
     "libxdamage": "libXdamage",
     "libxss": "libXScrnSaver",
+    "gstreamer": "gstreamer1",
+    "gst-plugins-base-libs": "gstreamer1-plugins-base",
+    "vulkan-icd-loader": "vulkan-loader",
+    "json-c": "json-c",
+    "pam": "pam",
 }
 
 _ARCH_TO_RPM_ARCH = {
@@ -6267,6 +6301,11 @@ VOID_TO_ARCH_DEP = {
     "libxcomposite": "libxcomposite",
     "libxdamage": "libxdamage",
     "libxscrnsaver": "libxss",
+    "gstreamer1": "gstreamer",
+    "gst-plugins-base1": "gst-plugins-base-libs",
+    "vulkan-loader": "vulkan-icd-loader",
+    "json-c": "json-c",
+    "pam": "pam",
 }
 
 ARCH_TO_VOID_DEP = {
@@ -6341,6 +6380,11 @@ ARCH_TO_VOID_DEP = {
     "libxcomposite": "libXcomposite",
     "libxdamage": "libXdamage",
     "libxss": "libXScrnSaver",
+    "gstreamer": "gstreamer1",
+    "gst-plugins-base-libs": "gst-plugins-base1",
+    "vulkan-icd-loader": "vulkan-loader",
+    "json-c": "json-c",
+    "pam": "pam",
 }
 
 
@@ -6414,6 +6458,22 @@ SONAME_TO_VOID_DEP = {
     "libxcomposite": "libXcomposite",
     "libxdamage": "libXdamage",
     "libxss": "libXScrnSaver",
+    "libgstreamer-1.0": "gstreamer1",
+    "libgstbase-1.0": "gst-plugins-base1",
+    "libgstvideo-1.0": "gst-plugins-base1",
+    "libgstaudio-1.0": "gst-plugins-base1",
+    "libgstpbutils-1.0": "gst-plugins-base1",
+    "libgstapp-1.0": "gst-plugins-base1",
+    "libgsttag-1.0": "gst-plugins-base1",
+    "libgstriff-1.0": "gst-plugins-base1",
+    "libgstallocators-1.0": "gst-plugins-base1",
+    "libgstfft-1.0": "gst-plugins-base1",
+    "libgstgl-1.0": "gst-plugins-base1",
+    "libvulkan": "vulkan-loader",
+    "libjson-c": "json-c",
+    "libpam": "pam",
+    "libpam_misc": "pam",
+    "libpamc": "pam",
 }
 
 
@@ -6462,6 +6522,22 @@ VOID_SONAME_TO_ARCH_DEP = {
     "libxcomposite": "libxcomposite",
     "libxdamage": "libxdamage",
     "libxss": "libxss",
+    "libgstreamer-1.0": "gstreamer",
+    "libgstbase-1.0": "gst-plugins-base-libs",
+    "libgstvideo-1.0": "gst-plugins-base-libs",
+    "libgstaudio-1.0": "gst-plugins-base-libs",
+    "libgstpbutils-1.0": "gst-plugins-base-libs",
+    "libgstapp-1.0": "gst-plugins-base-libs",
+    "libgsttag-1.0": "gst-plugins-base-libs",
+    "libgstriff-1.0": "gst-plugins-base-libs",
+    "libgstallocators-1.0": "gst-plugins-base-libs",
+    "libgstfft-1.0": "gst-plugins-base-libs",
+    "libgstgl-1.0": "gst-plugins-base-libs",
+    "libvulkan": "vulkan-icd-loader",
+    "libjson-c": "json-c",
+    "libpam": "pam",
+    "libpam_misc": "pam",
+    "libpamc": "pam",
 }
 
 
