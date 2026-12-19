@@ -2478,12 +2478,16 @@ class TestConvertArchToRpm(unittest.TestCase):
 
     def test_fetch_arch_package_by_name(self):
         with tempfile.TemporaryDirectory() as td:
+            calls = []
+
+            def fake_index(repo, arch):
+                calls.append((repo, arch))
+                if repo == "extra":
+                    return {"sl": "sl-5.05-6-x86_64.pkg.tar.zst"}
+                return {}
+
             with (
-                mock.patch.object(
-                    convert_module,
-                    "_load_arch_repo_index",
-                    side_effect=[{"sl": "sl-5.05-6-x86_64.pkg.tar.zst"}, {}],
-                ),
+                mock.patch.object(convert_module, "_load_arch_repo_index", side_effect=fake_index),
                 mock.patch.object(convert_module, "_download_file", return_value="/tmp/sl.pkg.tar.zst") as dl,
             ):
                 fetched = fetch_arch_package_by_name("sl", out_dir=td, host_arch="x86_64")
@@ -2491,6 +2495,8 @@ class TestConvertArchToRpm(unittest.TestCase):
             path, url, used = fetched
             self.assertEqual(used, "sl")
             self.assertIn("extra/os/x86_64/sl-5.05-6-x86_64.pkg.tar.zst", url)
+            self.assertEqual(calls[0], ("cachyos", "x86_64"))
+            self.assertEqual(calls[-1], ("extra", "x86_64"))
             dl.assert_called_once()
 
     def test_cachyos_arch_repo_urls(self):
@@ -2508,7 +2514,7 @@ class TestConvertArchToRpm(unittest.TestCase):
         )
         self.assertIsNone(convert_module._arch_repo_db_url("cachyos", "aarch64"))
 
-    def test_fetch_arch_package_from_cachyos_fallback(self):
+    def test_fetch_arch_package_prefers_cachyos(self):
         with tempfile.TemporaryDirectory() as td:
             calls = []
 
@@ -2530,7 +2536,7 @@ class TestConvertArchToRpm(unittest.TestCase):
                 url,
                 "https://mirror.cachyos.org/repo/x86_64/cachyos/cachyos-tool-1.0-1-x86_64.pkg.tar.zst",
             )
-            self.assertEqual(calls[:3], [("extra", "x86_64"), ("core", "x86_64"), ("cachyos", "x86_64")])
+            self.assertEqual(calls, [("cachyos", "x86_64")])
             dl.assert_called_once()
 
     def test_cli_arch_and_target_flags(self):

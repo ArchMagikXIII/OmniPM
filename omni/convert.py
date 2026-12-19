@@ -3628,9 +3628,8 @@ def fetch_arch_package_by_name(
 
     arch = (host_arch or platform.machine() or "x86_64").strip().lower()
     os.makedirs(out_dir, exist_ok=True)
-    repos = list(_ARCH_REPOS)
-    if arch == "x86_64":
-        repos.extend(_CACHYOS_REPOS)
+    repos = list(_CACHYOS_REPOS) if arch == "x86_64" else []
+    repos.extend(_ARCH_REPOS)
     for repo in repos:
         try:
             index = _load_arch_repo_index(repo, arch)
