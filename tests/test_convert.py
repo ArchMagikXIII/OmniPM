@@ -2503,6 +2503,22 @@ class TestConvertArchToDeb(unittest.TestCase):
             ],
         )
 
+    def test_arch_audio_x11_sonames_map_to_debian_provider(self):
+        deps = convert_module._map_arch_dependency_field(
+            [
+                "libpulse.so=0-64",
+                "libXtst.so=6-64",
+                "libXcomposite.so=0-64",
+                "libXdamage.so=1-64",
+                "libXss.so=1-64",
+            ],
+            {},
+        )
+        self.assertEqual(
+            deps,
+            ["libpulse0", "libxtst6", "libxcomposite1", "libxdamage1", "libxss1"],
+        )
+
     def test_arch_soname_dependencies_map_to_provider(self):
         deps = convert_module._map_arch_dependency_field(
             [
@@ -2609,6 +2625,11 @@ class TestConvertArchToRpm(unittest.TestCase):
             "libwayland-cursor.so=0-64": "libwayland-client",
             "libwayland-egl.so=1-64": "libwayland-client",
             "libgif.so=7-64": "giflib",
+            "libpulse.so=0-64": "pulseaudio-libs",
+            "libXtst.so=6-64": "libXtst",
+            "libXcomposite.so=0-64": "libXcomposite",
+            "libXdamage.so=1-64": "libXdamage",
+            "libXss.so=1-64": "libXScrnSaver",
         }
         for soname, rpm_name in deps.items():
             with self.subTest(soname=soname):
@@ -3195,6 +3216,11 @@ class TestConvertXbps(unittest.TestCase):
             "libwebp": "libwebp",
             "libtiff": "tiff",
             "libgif": "giflib",
+            "libpulse": "libpulse",
+            "libxtst": "libXtst",
+            "libxcomposite": "libXcomposite",
+            "libxdamage": "libXdamage",
+            "libxss": "libXScrnSaver",
         }
         for arch_name, void_name in expected.items():
             with self.subTest(arch_name=arch_name):
@@ -3228,6 +3254,11 @@ class TestConvertXbps(unittest.TestCase):
             "libwayland-egl": "wayland",
             "libtiff": "tiff",
             "libgif": "giflib",
+            "libpulse": "libpulse",
+            "libxtst": "libXtst",
+            "libxcomposite": "libXcomposite",
+            "libxdamage": "libXdamage",
+            "libxss": "libXScrnSaver",
         }
         for soname, void_name in expected.items():
             with self.subTest(soname=soname):
@@ -3262,6 +3293,11 @@ class TestConvertXbps(unittest.TestCase):
             "libwebp": "libwebp",
             "tiff": "libtiff",
             "giflib": "libgif",
+            "libpulse": "libpulse",
+            "libXtst": "libxtst",
+            "libXcomposite": "libxcomposite",
+            "libXdamage": "libxdamage",
+            "libXScrnSaver": "libxss",
         }
         for void_name, arch_name in expected.items():
             with self.subTest(void_name=void_name):
@@ -3293,6 +3329,11 @@ class TestConvertXbps(unittest.TestCase):
             "libwayland-egl.so.1": "wayland",
             "libtiff.so.6": "libtiff",
             "libgif.so.7": "libgif",
+            "libpulse.so.0": "libpulse",
+            "libXtst.so.6": "libxtst",
+            "libXcomposite.so.0": "libxcomposite",
+            "libXdamage.so.1": "libxdamage",
+            "libXss.so.1": "libxss",
         }
         for soname, arch_name in expected.items():
             with self.subTest(soname=soname):

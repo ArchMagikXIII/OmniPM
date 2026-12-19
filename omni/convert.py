@@ -4135,6 +4135,11 @@ _RPM_SONAME_DEP = {
     "libwebp": "libwebp",
     "libtiff": "libtiff",
     "libgif": "libgif",
+    "libpulse": "libpulse",
+    "libxtst": "libxtst",
+    "libxcomposite": "libxcomposite",
+    "libxdamage": "libxdamage",
+    "libxss": "libxss",
 }
 
 
@@ -5090,6 +5095,11 @@ ARCH_TO_DEB_DEP = {
     "libwebp": "libwebp7",
     "libtiff": "libtiff6",
     "libgif": "libgif7",
+    "libpulse": "libpulse0",
+    "libxtst": "libxtst6",
+    "libxcomposite": "libxcomposite1",
+    "libxdamage": "libxdamage1",
+    "libxss": "libxss1",
 }
 
 _ARCH_SONAME_RE = re.compile(r"^(.+?)\.so(?:\.[0-9][0-9.]*)?$", re.IGNORECASE)
@@ -5614,6 +5624,11 @@ ARCH_TO_RPM_DEP = {
     "libwebp": "libwebp",
     "libtiff": "libtiff",
     "libgif": "giflib",
+    "libpulse": "pulseaudio-libs",
+    "libxtst": "libXtst",
+    "libxcomposite": "libXcomposite",
+    "libxdamage": "libXdamage",
+    "libxss": "libXScrnSaver",
 }
 
 _ARCH_TO_RPM_ARCH = {
@@ -6247,6 +6262,11 @@ VOID_TO_ARCH_DEP = {
     "libwebp": "libwebp",
     "tiff": "libtiff",
     "giflib": "libgif",
+    "libpulse": "libpulse",
+    "libxtst": "libxtst",
+    "libxcomposite": "libxcomposite",
+    "libxdamage": "libxdamage",
+    "libxscrnsaver": "libxss",
 }
 
 ARCH_TO_VOID_DEP = {
@@ -6316,6 +6336,11 @@ ARCH_TO_VOID_DEP = {
     "libwebp": "libwebp",
     "libtiff": "tiff",
     "libgif": "giflib",
+    "libpulse": "libpulse",
+    "libxtst": "libXtst",
+    "libxcomposite": "libXcomposite",
+    "libxdamage": "libXdamage",
+    "libxss": "libXScrnSaver",
 }
 
 
@@ -6384,6 +6409,11 @@ SONAME_TO_VOID_DEP = {
     "libwebp": "libwebp",
     "libtiff": "tiff",
     "libgif": "giflib",
+    "libpulse": "libpulse",
+    "libxtst": "libXtst",
+    "libxcomposite": "libXcomposite",
+    "libxdamage": "libXdamage",
+    "libxss": "libXScrnSaver",
 }
 
 
@@ -6427,6 +6457,11 @@ VOID_SONAME_TO_ARCH_DEP = {
     "libwebp": "libwebp",
     "libtiff": "libtiff",
     "libgif": "libgif",
+    "libpulse": "libpulse",
+    "libxtst": "libxtst",
+    "libxcomposite": "libxcomposite",
+    "libxdamage": "libxdamage",
+    "libxss": "libxss",
 }
 
 
