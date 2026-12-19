@@ -2366,6 +2366,17 @@ class TestConvertArchToDeb(unittest.TestCase):
                 control_text = tf.extractfile("control").read().decode()
             self.assertIn("Version: 1:1.0-2", control_text)
 
+    def test_arch_deb_versions_preserve_epochs_in_constraints(self):
+        self.assertEqual(convert_module._sanitize_deb_version("1:2.3-4"), "1:2.3-4")
+        self.assertEqual(
+            convert_module._map_arch_dependency_field(["libfoo=1:2.3-4"], {}),
+            ["libfoo (= 1:2.3-4)"],
+        )
+        self.assertEqual(
+            convert_module._map_arch_provides_to_deb(["foo=1:2.3-4"]),
+            ["foo (= 1:2.3-4)"],
+        )
+
     def test_arch_libgcc_maps_to_debian_runtime(self):
         self.assertEqual(
             convert_module._map_arch_dependency_field(["libgcc"], {}),

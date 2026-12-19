@@ -222,19 +222,20 @@ def _sanitize_constraint_version(version: str) -> str:
 
 
 def _sanitize_deb_version(version: str) -> str:
-    """Sanitize a version for a .deb control field, keeping upstream-revision split.
+    """Sanitize a version for a .deb control field, keeping epochs and revision.
 
-    Debian versions like ``1.0-1`` (upstream 1.0, Debian revision 1) are kept
-    intact; only truly invalid characters are replaced.
+    Debian versions like ``1.0-1`` (upstream 1.0, Debian revision 1) and
+    ``1:1.0-1`` (epoch 1) are kept intact; only truly invalid characters are
+    replaced.
     """
-    v = (version or "").strip()
-    if ":" in v and v.split(":", 1)[0].isdigit():
-        v = v.split(":", 1)[1]
+    epoch, v = _split_arch_epoch(version)
     v = re.sub(r"[^A-Za-z0-9.+~-]", ".", v).strip(".")
     if not v:
         v = "1"
     if not v[0].isdigit() and v[0] not in "+~":
         v = "0." + v
+    if epoch and int(epoch) != 0:
+        v = f"{int(epoch)}:{v}"
     return v
 
 
@@ -5200,10 +5201,7 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
             res.error = "Arch package missing pkgver."
             return res
 
-        epoch, version_rest = _split_arch_epoch(raw_version)
-        version = _sanitize_deb_version(version_rest)
-        if epoch and int(epoch) != 0:
-            version = f"{int(epoch)}:{version}"
+        version = _sanitize_deb_version(raw_version)
         res.pkgname = pkgname
         res.pkgver = version
         res.arch = arch
