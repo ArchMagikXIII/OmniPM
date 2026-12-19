@@ -3129,6 +3129,63 @@ class TestConvertXbps(unittest.TestCase):
             self.assertIn("echo upgraded 1.0-1", install_raw)
             self.assertIn('if [ "$4" = yes ]', install_raw)
 
+    def test_arch_to_xbps_desktop_libraries_map_to_void(self):
+        expected = {
+            "cairo": "cairo",
+            "pango": "pango",
+            "harfbuzz": "harfbuzz",
+            "gdk-pixbuf2": "gdk-pixbuf",
+            "librsvg": "librsvg",
+            "libnotify": "libnotify",
+            "libsecret": "libsecret",
+            "libx11": "libX11",
+            "libxext": "libXext",
+            "libxrandr": "libXrandr",
+            "libxi": "libXi",
+            "libxcursor": "libXcursor",
+            "libxinerama": "libXinerama",
+            "libxfixes": "libXfixes",
+            "libxrender": "libXrender",
+            "libxkbcommon": "libxkbcommon",
+            "libepoxy": "libepoxy",
+            "wayland": "wayland",
+            "libogg": "libogg",
+            "libvorbis": "libvorbis",
+            "opus": "opus",
+            "libwebp": "libwebp",
+            "libtiff": "tiff",
+            "libgif": "giflib",
+        }
+        for arch_name, void_name in expected.items():
+            with self.subTest(arch_name=arch_name):
+                self.assertEqual(
+                    convert_module._mapped_name(
+                        arch_name, {}, "arch", "void", convert_module.ARCH_TO_VOID_DEP
+                    ),
+                    void_name,
+                )
+
+    def test_arch_to_xbps_desktop_sonames_map_to_void(self):
+        expected = {
+            "libcairo": "cairo",
+            "libpango-1.0": "pango",
+            "libpangoft2-1.0": "pango",
+            "libharfbuzz": "harfbuzz",
+            "libgdk_pixbuf-2.0": "gdk-pixbuf",
+            "librsvg-2": "librsvg",
+            "libX11": "libX11",
+            "libwayland-client": "wayland",
+            "libwayland-server": "wayland",
+            "libtiff": "tiff",
+            "libgif": "giflib",
+        }
+        for soname, void_name in expected.items():
+            with self.subTest(soname=soname):
+                self.assertEqual(
+                    convert_module.SONAME_TO_VOID_DEP[soname.lower()],
+                    void_name,
+                )
+
 
 class TestConvertedRemoval(unittest.TestCase):
     def test_remove_converted_uses_pacman(self):
