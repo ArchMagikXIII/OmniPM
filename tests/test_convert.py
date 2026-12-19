@@ -2417,6 +2417,64 @@ class TestConvertArchToDeb(unittest.TestCase):
             ["libgcc-s1"],
         )
 
+    def test_arch_desktop_libraries_map_to_debian(self):
+        expected = {
+            "cairo": "libcairo2",
+            "pango": "libpango-1.0-0",
+            "harfbuzz": "libharfbuzz0b",
+            "gdk-pixbuf2": "libgdk-pixbuf-2.0-0",
+            "librsvg": "librsvg2-2",
+            "libnotify": "libnotify4",
+            "libsecret": "libsecret-1-0",
+            "libx11": "libx11-6",
+            "libxext": "libxext6",
+            "libxrandr": "libxrandr2",
+            "libxi": "libxi6",
+            "libxcursor": "libxcursor1",
+            "libxinerama": "libxinerama1",
+            "libxfixes": "libxfixes3",
+            "libxrender": "libxrender1",
+            "libxkbcommon": "libxkbcommon0",
+            "libepoxy": "libepoxy0",
+            "wayland": "libwayland-client0",
+            "libogg": "libogg0",
+            "libvorbis": "libvorbis0a",
+            "opus": "libopus0",
+            "libwebp": "libwebp7",
+            "libtiff": "libtiff6",
+            "libgif": "libgif7",
+        }
+        for arch_name, deb_name in expected.items():
+            with self.subTest(arch_name=arch_name):
+                self.assertEqual(
+                    convert_module._map_arch_dependency_field([arch_name], {}),
+                    [deb_name],
+                )
+
+    def test_arch_desktop_sonames_map_to_debian_provider(self):
+        deps = convert_module._map_arch_dependency_field(
+            [
+                "libcairo.so=2-64",
+                "libpango-1.0.so=0-64",
+                "libharfbuzz.so=0-64",
+                "libX11.so=6-64",
+                "libwayland-client.so=0-64",
+                "libopus.so=0-64",
+            ],
+            {},
+        )
+        self.assertEqual(
+            deps,
+            [
+                "libcairo2",
+                "libpango-1.0-0",
+                "libharfbuzz0b",
+                "libx11-6",
+                "libwayland-client0",
+                "libopus0",
+            ],
+        )
+
     def test_arch_soname_dependencies_map_to_provider(self):
         deps = convert_module._map_arch_dependency_field(
             [
