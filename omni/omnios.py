@@ -29,8 +29,9 @@ import subprocess
 import tarfile
 import tempfile
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, Iterator, List, Optional
 
 REPOS_CONF = Path("etc/omni/repos.conf")
 DB_REL = Path("var/lib/omni/installed.json")
@@ -66,7 +67,7 @@ def parse_pkginfo(text: str) -> Dict[str, object]:
 def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
     """Read .PKGINFO from a .omni file without extracting the payload."""
     try:
-        with tarfile.open(pkg_path) as tf:
+        with _tar_open(pkg_path) as tf:
             for member in tf.getmembers():
                 if _norm(member.name) == ".PKGINFO":
                     f = tf.extractfile(member)
@@ -78,8 +79,31 @@ def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
     return None
 
 
-def _open_payload(pkg_path: Path) -> tarfile.TarFile:
-    return tarfile.open(pkg_path)
+@contextmanager
+def _tar_open(pkg_path: Path) -> Iterator[tarfile.TarFile]:
+    """Open a .omni tarball.
+
+    Python 3.13's tarfile cannot decompress zstd (added in 3.14), and
+    OmniOS ships Python 3.13, so fall back to decompressing through the
+    `zstd` binary into a temp file when tarfile can't read it natively.
+    """
+    try:
+        with tarfile.open(pkg_path) as tf:
+            yield tf
+        return
+    except (tarfile.TarError, OSError, EOFError):
+        pass
+    tmp = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
+    try:
+        with open(tmp.name, "wb") as out:
+            subprocess.run(["zstd", "-dc", str(pkg_path)], stdout=out, check=True)
+        with tarfile.open(tmp.name) as tf:
+            yield tf
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -308,7 +332,7 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
         name = str(info["pkgname"])
         version = str(info.get("pkgver", ""))
         upgrading = name in db
-        with _open_payload(pkg) as tf:
+        with _tar_open(pkg) as tf:
             _run_scriptlet(tf, "pre_upgrade" if upgrading else "pre_install", version, root)
             members = [m for m in _safe_members(tf, root)
                        if _norm(m.name) not in (".PKGINFO", ".INSTALL")]
