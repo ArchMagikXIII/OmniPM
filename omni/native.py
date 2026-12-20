@@ -263,7 +263,6 @@ def file_owner(path: str, db: Optional[Dict[str, Any]] = None) -> Optional[str]:
 def check_conflicts(
     meta: Dict[str, Any],
     db: Optional[Dict[str, Any]] = None,
-    force: bool = False,
     root: Optional[str] = None,
 ) -> List[str]:
     """Return conflict messages for installing ``meta`` (empty when clean)."""
@@ -303,8 +302,6 @@ def check_conflicts(
             issues.append(f"existing unowned path {path} would be overwritten")
         elif owner is not None and owner != name:
             issues.append(f"file {path} is owned by {owner}")
-    if force:
-        return []
     return issues
 
 
@@ -367,8 +364,122 @@ def _host_satisfies(dep: str, manager: Optional[str]) -> bool:
     return False
 
 
-def _host_installed_packages(manager: Optional[str] = None) -> List[str]:
-    """Return installed package names from the host package manager."""
+def _dpkg_status_packages(path: str) -> List[str]:
+    """Return installed package names from a dpkg status file."""
+    names: List[str] = []
+    block: Dict[str, str] = {}
+
+    def flush() -> None:
+        status = block.get("Status", "").split()
+        if status and status[-1] == "installed" and block.get("Package"):
+            names.append(block["Package"])
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.rstrip("\n")
+                if not line.strip():
+                    flush()
+                    block = {}
+                    continue
+                if line[:1] in (" ", "\t"):
+                    continue
+                key, sep, value = line.partition(":")
+                if sep:
+                    block[key.strip()] = value.strip()
+            flush()
+    except OSError:
+        return []
+    return names
+
+
+def _pacman_local_packages(root_real: str) -> List[str]:
+    """Return installed package names from a pacman local database under a root."""
+    local = os.path.join(root_real, "var", "lib", "pacman", "local")
+    try:
+        entries = os.listdir(local)
+    except OSError:
+        return []
+    names: List[str] = []
+    for entry in entries:
+        desc = os.path.join(local, entry, "desc")
+        try:
+            with open(desc, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for i, line in enumerate(lines):
+            if line.strip() == "%NAME%" and i + 1 < len(lines) and lines[i + 1].strip():
+                names.append(lines[i + 1].strip())
+                break
+    return names
+
+
+def _apk_installed_packages(root_real: str) -> List[str]:
+    """Return installed package names from an apk database under a root."""
+    db = os.path.join(root_real, "lib", "apk", "db", "installed")
+    names: List[str] = []
+    try:
+        with open(db, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("P:"):
+                    name = line[2:].strip()
+                    if name:
+                        names.append(name)
+    except OSError:
+        return []
+    return names
+
+
+def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> List[str]:
+    """Return installed package names from package databases under ``root``."""
+    root_real = os.path.abspath(root)
+    if not os.path.isdir(root_real):
+        return []
+    names: List[str] = []
+
+    def wants(*mgrs: str) -> bool:
+        return manager is None or manager in mgrs
+
+    try:
+        if wants("apt", "apt-get", "debian"):
+            status = os.path.join(root_real, "var", "lib", "dpkg", "status")
+            if os.path.isfile(status):
+                names.extend(_dpkg_status_packages(status))
+        if wants("pacman", "yay", "paru", "arch"):
+            names.extend(_pacman_local_packages(root_real))
+        if wants("apk", "alpine"):
+            names.extend(_apk_installed_packages(root_real))
+        if wants("dnf", "yum", "zypper", "rpm", "fedora") and _which("rpm"):
+            p = subprocess.run(
+                ["rpm", "--root", root_real, "-qa", "--qf", "%{NAME}\\n"],
+                capture_output=True,
+                text=True,
+            )
+            if p.returncode == 0:
+                names.extend((p.stdout or "").splitlines())
+        if wants("xbps-install", "xbps", "void") and _which("xbps-query"):
+            p = subprocess.run(
+                ["xbps-query", "--rootdir", root_real, "-l"],
+                capture_output=True,
+                text=True,
+            )
+            if p.returncode == 0:
+                for line in (p.stdout or "").splitlines():
+                    parts = line.split(None, 2)
+                    if len(parts) >= 2:
+                        names.append(parts[1].rsplit("-", 1)[0])
+    except Exception:
+        return sorted({str(n).strip() for n in names if str(n).strip()})
+    return sorted({str(n).strip() for n in names if str(n).strip()})
+
+
+def _host_installed_packages(
+    manager: Optional[str] = None, root: Optional[str] = None
+) -> List[str]:
+    """Return installed package names from the host package manager or a root."""
+    if root:
+        return _installed_packages_under_root(root, manager)
     if manager is None:
         try:
             from .detect import detect_system
@@ -388,9 +499,16 @@ def _host_installed_packages(manager: Optional[str] = None) -> List[str]:
             if not _which("dpkg-query"):
                 return []
             p = subprocess.run(
-                ["dpkg-query", "-W", "-f=${Package}\\n"], capture_output=True, text=True
+                ["dpkg-query", "-W", "-f=${db:Status-Status} ${Package}\\n"],
+                capture_output=True,
+                text=True,
             )
-            names = (p.stdout or "").splitlines() if p.returncode == 0 else []
+            names = []
+            if p.returncode == 0:
+                for line in (p.stdout or "").splitlines():
+                    parts = line.split(None, 1)
+                    if len(parts) == 2 and parts[0] == "installed":
+                        names.append(parts[1].strip())
         elif manager in ("dnf", "yum", "zypper"):
             if not _which("rpm"):
                 return []
@@ -745,7 +863,7 @@ def install_omni_package(
     root_abs = os.path.abspath(root)
     root_real = os.path.realpath(root_abs)
     name = str(meta["name"])
-    issues = check_conflicts(meta, data, force=force, root=root_real)
+    issues = check_conflicts(meta, data, root=root_real)
     if issues:
         raise RuntimeError("Refusing to install Omni package: " + "; ".join(issues))
     base_provides = _load_base_provides(db_file, data)
@@ -807,14 +925,9 @@ def install_omni_package(
                 elif os.path.isdir(dst):
                     pass
                 elif os.path.lexists(dst):
-                    if not force:
-                        raise RuntimeError(
-                            f"Destination {entry.get('path')} exists and is not a directory."
-                        )
-                    os.remove(dst)
-                    os.mkdir(dst)
-                    created_dirs.append(dst)
-                    os.chmod(dst, int(entry.get("mode") or 0o755))
+                    raise RuntimeError(
+                        f"Destination {entry.get('path')} exists and is not a directory."
+                    )
                 else:
                     os.mkdir(dst)
                     created_dirs.append(dst)

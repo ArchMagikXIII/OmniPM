@@ -2950,10 +2950,13 @@ def cmd_base_provides(args: argparse.Namespace) -> int:
     """Show or write base-system package names for native dependency checks."""
     from . import native
 
-    names = native._host_installed_packages(getattr(args, "manager", None) or None)
+    root = getattr(args, "root", None) or None
+    names = native._host_installed_packages(
+        getattr(args, "manager", None) or None, root=root
+    )
     if not names:
         print(
-            "No installed host packages found (is a supported package manager available?).",
+            "No installed packages found (is a supported package manager or --root database available?).",
             file=sys.stderr,
         )
         return 1
@@ -3023,7 +3026,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--json", action="store_true", help="Output JSON (does not execute install)")
     i.add_argument("--dry-run", action="store_true", help="Show what would be installed without executing")
     i.add_argument("-y", "--yes", action="store_true", help="Do not prompt before installing")
-    i.add_argument("--force", action="store_true", help="Install Omni-native packages even when dependencies are missing")
+    i.add_argument("--force", action="store_true", help="Install Omni-native packages even when dependencies are missing (does not bypass conflicts)")
     i.set_defaults(func=cmd_install)
 
     info = sub.add_parser("info", help="Show cross-distro package info for a project")
@@ -3067,7 +3070,7 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--target", choices=["arch", "deb", "rpm", "xbps", "omni"], default=None, help="Target format (default: arch for .deb/.rpm/.xbps inputs, deb for Arch inputs; omni builds an Omni-native package)")
     cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman, or Omni-native when the host has no native manager)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
-    cv.add_argument("--force", action="store_true", help="Install Omni-native packages even when dependencies are missing")
+    cv.add_argument("--force", action="store_true", help="Install Omni-native packages even when dependencies are missing (does not bypass conflicts)")
     cv.set_defaults(func=cmd_convert)
 
     ver = sub.add_parser("version", help="Show Omni version")
@@ -3080,6 +3083,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     bp = sub.add_parser("base-provides", help="Seed base-system package names for Omni-native dependency checks")
     bp.add_argument("--manager", help="Host package manager to query (default: detected)")
+    bp.add_argument("--root", help="Read installed package databases under this root directory instead of the host")
     bp.add_argument("--output", help="Write the base-provides JSON file to this path")
     bp.add_argument("--db", help="Write base-provides.json beside this installed database")
     bp.set_defaults(func=cmd_base_provides)

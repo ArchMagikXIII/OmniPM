@@ -24,5 +24,6 @@ complete -c omni -n "__fish_seen_subcommand_from convert" -l install -d "Install
 complete -c omni -n "__fish_seen_subcommand_from convert" -s y -l yes -d "Auto confirm"
 complete -c omni -n "__fish_seen_subcommand_from install convert" -l force -d "Install despite missing dependencies"
 complete -c omni -n "__fish_seen_subcommand_from base-provides" -l manager -d "Host package manager"
+complete -c omni -n "__fish_seen_subcommand_from base-provides" -l root -d "Read package databases under this root"
 complete -c omni -n "__fish_seen_subcommand_from base-provides" -l output -d "Write base-provides JSON file"
 complete -c omni -n "__fish_seen_subcommand_from base-provides" -l db -d "Write sidecar beside installed database"

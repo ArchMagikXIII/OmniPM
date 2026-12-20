@@ -18,7 +18,7 @@ _omni_completions() {
       COMPREPLY=( $(compgen -W "--out --deb --rpm --xbps --arch --target --install --yes -y --force" -- "${cur}") )
       ;;
     base-provides)
-      COMPREPLY=( $(compgen -W "--manager --output --db" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--manager --root --output --db" -- "${cur}") )
       ;;
     translate)
       COMPREPLY=( $(compgen -W "--from --to --profile --offline --verify --json" -- "${cur}") )

@@ -112,7 +112,7 @@ class NativeFormatTests(unittest.TestCase):
             self.assertEqual(native.load_db(db)["packages"], {})
 
     @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
-    def test_install_refuses_unowned_existing_file_and_force_overrides(self):
+    def test_install_refuses_unowned_existing_file_even_with_dep_force(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             stage = root / "stage"
@@ -129,9 +129,10 @@ class NativeFormatTests(unittest.TestCase):
                 native.install_omni_package(pkg, root=str(dest_root), db=db)
             self.assertIn("unowned", str(ctx.exception))
             self.assertEqual(existing.read_text(), "base-system-file\n")
-            files = native.install_omni_package(pkg, root=str(dest_root), db=db, force=True)
-            self.assertIn("/usr/bin/hello", files)
-            self.assertNotEqual(existing.read_text(), "base-system-file\n")
+            with self.assertRaises(RuntimeError) as ctx:
+                native.install_omni_package(pkg, root=str(dest_root), db=db, force=True)
+            self.assertIn("unowned", str(ctx.exception))
+            self.assertEqual(existing.read_text(), "base-system-file\n")
 
     @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
     def test_install_rejects_tampered_payload_before_writing(self):
@@ -366,6 +367,56 @@ class NativeFormatTests(unittest.TestCase):
             self.assertEqual(path, str(Path(td) / "base-provides.json"))
             self.assertEqual(
                 native._load_base_provides(db, {"packages": {}}), {"glibc", "zlib"}
+            )
+
+    def test_base_provides_dpkg_filters_not_installed(self):
+        called = []
+        fake = mock.Mock(
+            returncode=0,
+            stdout="installed glibc\nconfig-files libold\ninstalled zlib\n",
+            stderr="",
+        )
+
+        def fake_run(cmd, capture_output=True, text=True):
+            called.append(cmd)
+            return fake
+
+        with (
+            mock.patch.object(native, "_which", return_value=True),
+            mock.patch.object(native.subprocess, "run", side_effect=fake_run),
+        ):
+            names = native._host_installed_packages("apt")
+        self.assertEqual(names, ["glibc", "zlib"])
+        self.assertIn("db:Status-Status", called[0][2])
+
+    def test_base_provides_seed_from_root_dpkg_status(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            status = root / "var/lib/dpkg/status"
+            status.parent.mkdir(parents=True)
+            status.write_text(
+                "Package: glibc\nStatus: install ok installed\n\n"
+                "Package: libold\nStatus: deinstall ok config-files\n\n"
+                "Package: zlib\nStatus: install ok installed\n\n"
+            )
+            out = root / "base-provides.json"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_module.main(
+                    [
+                        "base-provides",
+                        "--root",
+                        str(root),
+                        "--manager",
+                        "apt",
+                        "--output",
+                        str(out),
+                    ]
+                )
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertEqual(
+                native._load_base_provides(str(root / "db.json"), {"packages": {}}),
+                {"glibc", "zlib"},
             )
 
     @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
