@@ -444,6 +444,31 @@ class NativeFormatTests(unittest.TestCase):
         self.assertEqual(names, [])
         self.assertIn("could not fully read package databases", err.getvalue())
 
+    def test_base_provides_root_warns_when_requested_db_missing(self):
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stderr(err):
+            names = native._installed_packages_under_root(td, "apt")
+        self.assertEqual(names, [])
+        self.assertIn("dpkg status file not found", err.getvalue())
+
+    def test_base_provides_root_warns_when_host_tool_missing(self):
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            native, "_which", return_value=False
+        ), contextlib.redirect_stderr(err):
+            names = native._installed_packages_under_root(td, "xbps-install")
+        self.assertEqual(names, [])
+        self.assertIn("xbps-query not found on host", err.getvalue())
+
+    def test_base_provides_root_warns_when_no_database_found(self):
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            native, "_which", return_value=False
+        ), contextlib.redirect_stderr(err):
+            names = native._installed_packages_under_root(td, None)
+        self.assertEqual(names, [])
+        self.assertIn("no supported package database found", err.getvalue())
+
     @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
     def test_missing_dependencies_refuse_install_unless_force(self):
         with tempfile.TemporaryDirectory() as td:

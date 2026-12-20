@@ -18,6 +18,7 @@ from omni.cli import (
     _latest_github_release,
     _pipx_editable_repo,
     _normalize_argv,
+    _native_installed_packages,
     _npm_update_cmd,
     _ollama_models,
     _update_steps,
@@ -540,6 +541,40 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         self.assertIn("[Omni-native packages]", out)
         self.assertIn("hello 1.0-1", out)
         self.assertIn("Omni-native packages (not upgraded): hello 1.0-1", out)
+
+    def test_cmd_update_lists_native_before_noninteractive_gate(self):
+        buf = io.StringIO()
+        with mock.patch("omni.cli.detect_system", return_value=object()), mock.patch(
+            "omni.cli._update_steps", return_value=[]
+        ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
+            "omni.cli._has_converted_installs", return_value=False
+        ), mock.patch(
+            "omni.cli._native_installed_packages",
+            return_value=[("hello", "1.0-1")],
+        ), mock.patch(
+            "omni.cli.sys.stdin.isatty", return_value=False
+        ), contextlib.redirect_stdout(buf):
+            rc = cmd_update(types.SimpleNamespace(yes=False))
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("hello 1.0-1", out)
+        self.assertIn("Run `omni update -y` to proceed non-interactively.", out)
+
+    def test_native_installed_packages_warns_on_collision_and_bad_record(self):
+        db_user = {"packages": {"app": {"version": "1.0"}, "bad": "not-a-dict"}}
+        db_sys = {"packages": {"app": {"version": "2.0"}}}
+        err = io.StringIO()
+        with mock.patch(
+            "omni.native.db_path", return_value="/tmp/omni-user-db.json"
+        ), mock.patch(
+            "omni.native.system_db_path", return_value="/tmp/omni-system-db.json"
+        ), mock.patch(
+            "omni.native.load_db", side_effect=[db_user, db_sys]
+        ), contextlib.redirect_stderr(err):
+            result = _native_installed_packages()
+        self.assertEqual(result, [("app", "2.0")])
+        self.assertIn("malformed native package record 'bad'", err.getvalue())
+        self.assertIn("exists in both", err.getvalue())
 
     def test_simple_alias_syntax(self):
         self.assertEqual(_normalize_argv(["ripgrep"]), ["search", "ripgrep"])

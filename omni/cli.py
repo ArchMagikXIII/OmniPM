@@ -1688,7 +1688,7 @@ def _native_installed_packages() -> List[Tuple[str, str]]:
     """Return (name, version) pairs from Omni-native installed databases."""
     from . import native
 
-    found: Dict[str, str] = {}
+    found: Dict[str, Tuple[str, str]] = {}
     paths: List[str] = []
     for path in (native.db_path(), native.system_db_path()):
         if path not in paths:
@@ -1704,9 +1704,23 @@ def _native_installed_packages() -> List[Tuple[str, str]]:
                 )
             continue
         for name, meta in (data.get("packages") or {}).items():
-            version = str((meta or {}).get("version") or "")
-            found[str(name)] = version
-    return sorted(found.items())
+            if not isinstance(meta, dict):
+                print(
+                    f"Warning: skipping malformed native package record {name!r} in {path}.",
+                    file=sys.stderr,
+                )
+                continue
+            version = str(meta.get("version") or "")
+            key = str(name)
+            if key in found and found[key][0] != version:
+                prev_version, prev_path = found[key]
+                print(
+                    f"Warning: native package {key!r} exists in both {prev_path} "
+                    f"({prev_version}) and {path} ({version}); using {version} from {path}.",
+                    file=sys.stderr,
+                )
+            found[key] = (version, path)
+    return sorted((name, version) for name, (version, _path) in found.items())
 
 
 def cmd_update(args: argparse.Namespace) -> int:
@@ -1724,6 +1738,11 @@ def cmd_update(args: argparse.Namespace) -> int:
         return 1
 
     print("Omni Update")
+    if native_packages:
+        print("\n[Omni-native packages]")
+        for pkg_name, version in native_packages:
+            print(f"  {pkg_name} {version}".rstrip())
+        print("Omni-native packages are listed here; omni update cannot upgrade them yet.")
     if not args.yes:
         if not sys.stdin.isatty():
             # still run in non-interactive contexts only when explicitly confirmed by flag
@@ -1770,12 +1789,6 @@ def cmd_update(args: argparse.Namespace) -> int:
             converted_ok = False
             print(f"Failed converted package upgrades: {', '.join(converted_failures)}")
         results.append(("Converted packages", converted_ok))
-
-    if native_packages:
-        print("\n[Omni-native packages]")
-        for pkg_name, version in native_packages:
-            print(f"  {pkg_name} {version}".rstrip())
-        print("Omni-native packages are listed here; omni update cannot upgrade them yet.")
 
     print("\nSummary")
     for name, ok in results:

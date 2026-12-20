@@ -441,8 +441,6 @@ def _apk_installed_packages(root_real: str) -> List[str]:
 def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> List[str]:
     """Return installed package names from package databases under ``root``."""
     root_real = os.path.abspath(root)
-    if not os.path.isdir(root_real):
-        return []
     names: List[str] = []
 
     def wants(*mgrs: str) -> bool:
@@ -451,40 +449,88 @@ def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> 
     def warn(msg: str) -> None:
         print(f"[omni] Warning: {msg}", file=sys.stderr)
 
+    if not os.path.isdir(root_real):
+        warn(f"root directory not found: {root_real}")
+        return []
+
+    def rpm_db_present() -> bool:
+        base = os.path.join(root_real, "var", "lib", "rpm")
+        return any(
+            os.path.exists(os.path.join(base, name))
+            for name in ("rpmdb.sqlite", "Packages", "Packages.db")
+        )
+
+    def xbps_db_present() -> bool:
+        base = os.path.join(root_real, "var", "db", "xbps")
+        try:
+            return any(name.startswith("pkgdb-") for name in os.listdir(base))
+        except OSError:
+            return False
+
+    saw_source = False
     try:
         if wants("apt", "apt-get", "debian"):
             status = os.path.join(root_real, "var", "lib", "dpkg", "status")
             if os.path.isfile(status):
+                saw_source = True
                 names.extend(_dpkg_status_packages(status))
+            elif manager is not None:
+                warn(f"dpkg status file not found under {root_real}; base-provides may be incomplete.")
         if wants("pacman", "yay", "paru", "arch"):
-            names.extend(_pacman_local_packages(root_real))
+            local = os.path.join(root_real, "var", "lib", "pacman", "local")
+            if os.path.isdir(local):
+                saw_source = True
+                names.extend(_pacman_local_packages(root_real))
+            elif manager is not None:
+                warn(f"pacman local database not found under {root_real}; base-provides may be incomplete.")
         if wants("apk", "alpine"):
-            names.extend(_apk_installed_packages(root_real))
-        if wants("dnf", "yum", "zypper", "rpm", "fedora") and _which("rpm"):
-            p = subprocess.run(
-                ["rpm", "--root", root_real, "-qa", "--qf", "%{NAME}\\n"],
-                capture_output=True,
-                text=True,
-            )
-            if p.returncode != 0:
-                warn(f"rpm query under {root_real} failed; base-provides may be incomplete.")
+            apk_db = os.path.join(root_real, "lib", "apk", "db", "installed")
+            if os.path.isfile(apk_db):
+                saw_source = True
+                names.extend(_apk_installed_packages(root_real))
+            elif manager is not None:
+                warn(f"apk installed database not found under {root_real}; base-provides may be incomplete.")
+        if wants("dnf", "yum", "zypper", "rpm", "fedora"):
+            if not _which("rpm"):
+                if manager is not None or rpm_db_present():
+                    warn(
+                        f"rpm not found on host; cannot read rpm database under {root_real}."
+                    )
             else:
-                names.extend((p.stdout or "").splitlines())
-        if wants("xbps-install", "xbps", "void") and _which("xbps-query"):
-            p = subprocess.run(
-                ["xbps-query", "--rootdir", root_real, "-l"],
-                capture_output=True,
-                text=True,
-            )
-            if p.returncode != 0:
-                warn(f"xbps query under {root_real} failed; base-provides may be incomplete.")
+                p = subprocess.run(
+                    ["rpm", "--root", root_real, "-qa", "--qf", "%{NAME}\\n"],
+                    capture_output=True,
+                    text=True,
+                )
+                if p.returncode != 0:
+                    warn(f"rpm query under {root_real} failed; base-provides may be incomplete.")
+                else:
+                    saw_source = True
+                    names.extend((p.stdout or "").splitlines())
+        if wants("xbps-install", "xbps", "void"):
+            if not _which("xbps-query"):
+                if manager is not None or xbps_db_present():
+                    warn(
+                        f"xbps-query not found on host; cannot read xbps database under {root_real}."
+                    )
             else:
-                for line in (p.stdout or "").splitlines():
-                    parts = line.split(None, 2)
-                    if len(parts) >= 2:
-                        names.append(_pkg_name_from_pkgver(parts[1], r"_\d+$"))
+                p = subprocess.run(
+                    ["xbps-query", "--rootdir", root_real, "-l"],
+                    capture_output=True,
+                    text=True,
+                )
+                if p.returncode != 0:
+                    warn(f"xbps query under {root_real} failed; base-provides may be incomplete.")
+                else:
+                    saw_source = True
+                    for line in (p.stdout or "").splitlines():
+                        parts = line.split(None, 2)
+                        if len(parts) >= 2:
+                            names.append(_pkg_name_from_pkgver(parts[1], r"_\d+$"))
     except Exception as e:
         warn(f"could not fully read package databases under {root_real}: {e}")
+    if not saw_source and manager is None:
+        warn(f"no supported package database found under {root_real}; base-provides may be incomplete.")
     return sorted({str(n).strip() for n in names if str(n).strip()})
 
 
