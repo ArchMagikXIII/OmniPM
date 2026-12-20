@@ -2279,7 +2279,7 @@ def cmd_mappings(args: argparse.Namespace) -> int:
     return 0
 
 
-def _version_key(v: str):
+def _version_sort_key(v: str):
     # Best-effort version key for sorting (not perfect across all distro schemes).
     import re
     parts = re.split(r"[^0-9A-Za-z]+", v or "")
@@ -2339,7 +2339,7 @@ def cmd_versions(args: argparse.Namespace) -> int:
             seen.add(key)
             rows.append({"name": name, "version": ver, "repo": repo, "status": p.get("status")})
         # pick "latest" by rough version key
-        rows_sorted = sorted(rows, key=lambda r: _version_key(r["version"]), reverse=True)
+        rows_sorted = sorted(rows, key=lambda r: _version_sort_key(r["version"]), reverse=True)
         grouped[fam] = rows_sorted
 
     # determine overall newest across all families (rough)
@@ -2347,7 +2347,7 @@ def cmd_versions(args: argparse.Namespace) -> int:
     for fam, rows in grouped.items():
         for r in rows:
             all_rows.append({"family": fam, **r})
-    all_rows_sorted = sorted(all_rows, key=lambda r: _version_key(r["version"]), reverse=True)
+    all_rows_sorted = sorted(all_rows, key=lambda r: _version_sort_key(r["version"]), reverse=True)
     newest = all_rows_sorted[0] if all_rows_sorted else None
 
     if args.json:
