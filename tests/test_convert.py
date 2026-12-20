@@ -4599,6 +4599,95 @@ class DownloadVerificationTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("pacman") and shutil.which("bsdtar"), "pacman and bsdtar required")
+class ArchiveSafetyTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required")
+    def test_safe_extract_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            tar = os.path.join(td, "evil.tar")
+            with tarfile.open(tar, "w") as tf:
+                ti = tarfile.TarInfo("../evil.txt")
+                ti.size = 1
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(b"x"))
+            dest = os.path.join(td, "dest")
+            os.makedirs(dest)
+            code, _out, err = convert_module._safe_extract_archive(tar, dest)
+            self.assertNotEqual(code, 0)
+            self.assertIn("unsafe path", err.decode())
+            self.assertFalse(os.path.exists(os.path.join(td, "evil.txt")))
+
+    @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required")
+    def test_safe_extract_extracts_normal_member(self):
+        with tempfile.TemporaryDirectory() as td:
+            tar = os.path.join(td, "ok.tar")
+            with tarfile.open(tar, "w") as tf:
+                ti = tarfile.TarInfo("ok.txt")
+                ti.size = 2
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(b"ok"))
+            dest = os.path.join(td, "dest")
+            os.makedirs(dest)
+            code, _out, _err = convert_module._safe_extract_archive(tar, dest)
+            self.assertEqual(code, 0)
+            self.assertTrue(os.path.exists(os.path.join(dest, "ok.txt")))
+
+
+class ManifestSafetyTests(unittest.TestCase):
+    def test_corrupt_manifest_is_not_silently_overwritten(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                p = bridge._manifest_path()
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("{not json")
+                with self.assertRaises(RuntimeError):
+                    bridge._load_manifest()
+                with self.assertRaises(RuntimeError):
+                    bridge.record_converted_install("x", "1", "src", None, [])
+                with open(p, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "{not json")
+
+    def test_failed_upgrade_is_reported(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                bridge.record_converted_install(
+                    "hello-omni-test",
+                    "1.0-1",
+                    "https://example.com/hello_1.0.deb",
+                    "/tmp/hello-1-1.pkg.tar.zst",
+                    [],
+                    debian_name="hello-omni-test",
+                )
+                failures = []
+                with (
+                    mock.patch(
+                        "omni.convert.find_debian_package",
+                        return_value=("https://example.com/hello_2.0.deb", "2.0", "hello-omni-test"),
+                    ),
+                    mock.patch("omni.convert._download_deb", return_value="/tmp/hello_2.0.deb"),
+                    mock.patch("omni.cli._convert_and_maybe_install", return_value=1),
+                ):
+                    upgraded = _upgrade_converted_installs(failures=failures)
+                self.assertEqual(upgraded, [])
+                self.assertEqual(failures, ["hello-omni-test"])
+
+
+class UpdateYesTests(unittest.TestCase):
+    def test_update_steps_yes_adds_noninteractive_flags(self):
+        from omni.cli import _update_steps
+
+        with mock.patch("omni.cli.shutil.which", return_value=False):
+            info = mock.Mock(distro_family="arch", package_managers=["pacman"])
+            steps = _update_steps(info, yes=True)
+            self.assertEqual(steps[0][1][0], ["sudo", "pacman", "-Syu", "--noconfirm"])
+            info2 = mock.Mock(distro_family="debian", package_managers=["apt"])
+            steps2 = _update_steps(info2, yes=True)
+            self.assertIn("-y", steps2[0][1][1])
+            info3 = mock.Mock(distro_family="void", package_managers=["xbps-install"])
+            steps3 = _update_steps(info3, yes=True)
+            self.assertIn("-y", steps3[0][1][0])
+
+
 class PacmanEpochFilenameTests(unittest.TestCase):
     def test_pacman_accepts_converted_package_with_epoch_in_filename(self):
         with tempfile.TemporaryDirectory() as td:

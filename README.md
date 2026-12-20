@@ -246,7 +246,7 @@ Advanced profile-aware schema (optional):
 omni/                 # Python package (CLI, detection, repology client, translation)
 omni/data/            # Bundled mapping data (included in wheels/sdists)
 scripts/omni          # Source-checkout wrapper script
-completions/          # fish/bash completions
+omni/data/completions/  # bundled fish/bash completions
 tests/                # Unit tests
 .github/workflows/    # CI
 ```

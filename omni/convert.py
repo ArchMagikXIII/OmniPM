@@ -142,6 +142,41 @@ def _which(name: str) -> bool:
     return shutil.which(name) is not None
 
 
+def _safe_extract_archive(
+    archive: str,
+    dest: str,
+    *,
+    input_data: Optional[bytes] = None,
+    label: str = "archive",
+) -> Tuple[int, bytes, bytes]:
+    """List-check and safely extract an archive with bsdtar.
+
+    Rejects absolute paths and ``..`` path escapes, and passes
+    ``--no-same-owner`` so extracted files are owned by the current user.
+    """
+    is_stdin = archive == "-"
+    list_cmd = ["bsdtar", "-tf", "-"] if is_stdin else ["bsdtar", "-tf", archive]
+    code, out, err = _run(list_cmd, input_data=input_data)
+    if code != 0:
+        return code, out, err
+    for raw_name in out.decode("utf-8", "ignore").splitlines():
+        name = raw_name.strip()
+        if not name:
+            continue
+        if name.startswith(("/", "\\")) or any(part == ".." for part in name.replace("\\", "/").split("/")):
+            msg = f"Refusing to extract {label}: unsafe path {name!r} (absolute or '..' escape)."
+            return 1, b"", msg.encode("utf-8")
+    extract_cmd = [
+        "bsdtar",
+        "-xf",
+        "-" if is_stdin else archive,
+        "-C",
+        dest,
+        "--no-same-owner",
+    ]
+    return _run(extract_cmd, input_data=input_data)
+
+
 def _is_single_token(line: str) -> bool:
     """True if the line is a pure ``VAR=value`` assignment (one shell word).
 
@@ -3970,7 +4005,7 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
         os.makedirs(extract)
         os.makedirs(pkgroot)
 
-        code, _out, err = _run(["bsdtar", "-xf", os.path.abspath(deb_path), "-C", extract])
+        code, _out, err = _safe_extract_archive(os.path.abspath(deb_path), extract, label="deb")
         if code != 0:
             res.error = f"Failed to extract deb: {err.decode('utf-8', 'ignore').strip()[-500:]}"
             return res
@@ -3988,7 +4023,7 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
 
         control_dir = os.path.join(td, "control")
         os.makedirs(control_dir)
-        code, _out, err = _run(["bsdtar", "-xf", control_arc, "-C", control_dir])
+        code, _out, err = _safe_extract_archive(control_arc, control_dir, label="deb control")
         if code != 0:
             res.error = f"Failed to extract control: {err.decode('utf-8', 'ignore').strip()[-500:]}"
             return res
@@ -4025,7 +4060,7 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
         res.pkgver = pkgver
         res.arch = arch
 
-        code, _out, err = _run(["bsdtar", "-xf", data_arc, "-C", pkgroot])
+        code, _out, err = _safe_extract_archive(data_arc, pkgroot, label="deb data")
         if code != 0:
             res.error = f"Failed to extract data: {err.decode('utf-8', 'ignore').strip()[-500:]}"
             return res
@@ -4580,13 +4615,13 @@ def _translate_rpm_scripts(tags: Dict[int, object]) -> Tuple[Optional[str], List
 
 
 def _extract_rpm_payload(rpm_path: str, pkgroot: str) -> Tuple[bool, str]:
-    code, _out, err = _run(["bsdtar", "-xf", os.path.abspath(rpm_path), "-C", pkgroot])
+    code, _out, err = _safe_extract_archive(os.path.abspath(rpm_path), pkgroot, label="rpm")
     if code == 0:
         return True, ""
     if _which("rpm2cpio"):
         code2, cpio, err2 = _run(["rpm2cpio", os.path.abspath(rpm_path)])
         if code2 == 0 and cpio:
-            code3, _o3, err3 = _run(["bsdtar", "-xf", "-", "-C", pkgroot], input_data=cpio)
+            code3, _o3, err3 = _safe_extract_archive("-", pkgroot, input_data=cpio, label="rpm payload")
             if code3 == 0:
                 return True, ""
             return False, err3.decode("utf-8", "ignore").strip()[-400:]
@@ -5665,7 +5700,7 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
     with tempfile.TemporaryDirectory(prefix="omni-arch2deb-") as td:
         extract = os.path.join(td, "extract")
         os.makedirs(extract)
-        code, _out, err = _run(["bsdtar", "-xf", os.path.abspath(pkg_path), "-C", extract])
+        code, _out, err = _safe_extract_archive(os.path.abspath(pkg_path), extract, label="Arch package")
         if code != 0:
             res.error = f"Failed to extract Arch package: {err.decode('utf-8', 'ignore').strip()[-500:]}"
             return res
@@ -6194,7 +6229,7 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
     with tempfile.TemporaryDirectory(prefix="omni-arch2rpm-") as td:
         extract = os.path.join(td, "extract")
         os.makedirs(extract)
-        code, _out, err = _run(["bsdtar", "-xf", os.path.abspath(pkg_path), "-C", extract])
+        code, _out, err = _safe_extract_archive(os.path.abspath(pkg_path), extract, label="Arch package")
         if code != 0:
             res.error = f"Failed to extract Arch package: {err.decode('utf-8', 'ignore').strip()[-500:]}"
             return res
@@ -7224,7 +7259,7 @@ def _convert_local_xbps_to_arch(xbps_path: str, out_dir: str, source_label: Opti
     with tempfile.TemporaryDirectory(prefix="omni-xbps2arch-") as td:
         extract = os.path.join(td, "extract")
         os.makedirs(extract)
-        code, _out, err = _run(["bsdtar", "-xf", os.path.abspath(xbps_path), "-C", extract])
+        code, _out, err = _safe_extract_archive(os.path.abspath(xbps_path), extract, label="xbps package")
         if code != 0:
             res.error = f"Failed to extract xbps package: {err.decode('utf-8', 'ignore').strip()[-500:]}"
             return res
@@ -7722,7 +7757,7 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
     with tempfile.TemporaryDirectory(prefix="omni-arch2xbps-") as td:
         extract = os.path.join(td, "extract")
         os.makedirs(extract)
-        code, _out, err = _run(["bsdtar", "-xf", os.path.abspath(pkg_path), "-C", extract])
+        code, _out, err = _safe_extract_archive(os.path.abspath(pkg_path), extract, label="Arch package")
         if code != 0:
             res.error = f"Failed to extract Arch package: {err.decode('utf-8', 'ignore').strip()[-500:]}"
             return res

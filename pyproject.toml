@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omnipkg"
-version = "0.55.19"
+version = "0.55.20"
 description = "OmniPackageManager - cross-distro package translator for Debian/Arch/AUR/Fedora/Void"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -20,4 +20,4 @@ omnipm = "omni.cli:main"
 include = ["omni*"]
 
 [tool.setuptools.package-data]
-omni = ["data/*.json"]
+omni = ["data/*.json", "data/completions/*"]

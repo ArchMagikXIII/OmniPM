@@ -1,0 +1,32 @@
+# bash completion for omni
+_omni_completions() {
+  local cur prev cmds sub
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  cmds="search install translate detect info versions mappings update remove setup self-update version convert"
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
+    return 0
+  fi
+  sub="${COMP_WORDS[1]}"
+  case "${sub}" in
+    install)
+      COMPREPLY=( $(compgen -W "--from --to --manager --profile --deb --rpm --xbps --arch --aur --out --prefix --system --json --dry-run --yes -y -U --source-url" -- "${cur}") )
+      ;;
+    convert)
+      COMPREPLY=( $(compgen -W "--out --deb --rpm --xbps --arch --target --install --yes -y" -- "${cur}") )
+      ;;
+    translate)
+      COMPREPLY=( $(compgen -W "--from --to --profile --offline --verify --json" -- "${cur}") )
+      ;;
+    search)
+      COMPREPLY=( $(compgen -W "--to --native --local --manager --limit --json" -- "${cur}") )
+      ;;
+    update)
+      COMPREPLY=( $(compgen -W "--yes -y" -- "${cur}") )
+      ;;
+  esac
+  return 0
+}
+complete -F _omni_completions omni

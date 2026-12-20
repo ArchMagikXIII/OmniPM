@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -375,18 +376,24 @@ def _load_manifest() -> dict[str, Any]:
     try:
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict) and isinstance(data.get("installs"), list):
-            return data
-    except Exception:
-        pass
-    return {"installs": []}
+    except Exception as e:
+        raise RuntimeError(
+            f"Could not read install manifest {p}: {e}. Fix or move the file and retry."
+        ) from e
+    if not (isinstance(data, dict) and isinstance(data.get("installs"), list)):
+        raise RuntimeError(
+            f"Install manifest {p} has an unexpected format; refusing to overwrite it."
+        )
+    return data
 
 
 def _save_manifest(data: dict[str, Any]) -> None:
     p = _manifest_path()
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, p)
 
 
 def _collect_installed_files(result: BuildResult) -> list[str]:
@@ -514,7 +521,11 @@ def record_converted_install(
 
 
 def list_installs() -> list[dict[str, Any]]:
-    data = _load_manifest()
+    try:
+        data = _load_manifest()
+    except RuntimeError as e:
+        print(f"[omni] Warning: {e}", file=sys.stderr)
+        return []
     installs = data.get("installs", [])
     return installs if isinstance(installs, list) else []
 

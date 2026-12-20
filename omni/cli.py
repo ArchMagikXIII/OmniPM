@@ -1227,7 +1227,7 @@ def _npm_update_cmd() -> List[str]:
     return ["sudo", "npm", "update", "-g", "--prefix", prefix]
 
 
-def _update_steps(info) -> List[tuple[str, List[List[str]]]]:
+def _update_steps(info, yes: bool = False) -> List[tuple[str, List[List[str]]]]:
     """Whole-system update steps as (label, [argv, ...]) in topgrade order.
 
     Only ecosystems actually present on the host are included: native system
@@ -1242,23 +1242,28 @@ def _update_steps(info) -> List[tuple[str, List[List[str]]]]:
 
     if family == "arch" or (family == "unknown" and ("pacman" in mgrs or "yay" in mgrs or "paru" in mgrs)):
         # yay/paru already perform a full repo+AUR upgrade; don't also run pacman -Syu.
+        yes_flag = ["--noconfirm"] if yes else []
         if "yay" in mgrs:
-            steps.append(("System update", [["yay", "-Syu"]]))
+            steps.append(("System update", [["yay", "-Syu", *yes_flag]]))
         elif "paru" in mgrs:
-            steps.append(("System update", [["paru", "-Syu"]]))
+            steps.append(("System update", [["paru", "-Syu", *yes_flag]]))
         elif "pacman" in mgrs:
-            steps.append(("System update", [["sudo", "pacman", "-Syu"]]))
+            steps.append(("System update", [["sudo", "pacman", "-Syu", *yes_flag]]))
     elif family == "debian" and ("apt" in mgrs or "apt-get" in mgrs):
         steps.append(
-            ("System update", [["sudo", "apt", "update"], ["sudo", "apt", "upgrade"]])
+            (
+                "System update",
+                [["sudo", "apt", "update"], ["sudo", "apt", "upgrade", *(["-y"] if yes else [])]],
+            )
         )
     elif family == "fedora" and ("dnf" in mgrs or "yum" in mgrs):
-        steps.append(("System update", [["sudo", "dnf", "upgrade"]]))
+        steps.append(("System update", [["sudo", "dnf", "upgrade", *(["-y"] if yes else [])]]))
     elif family == "void" and "xbps-install" in mgrs:
-        steps.append(("System update", [["sudo", "xbps-install", "-Su"]]))
+        steps.append(("System update", [["sudo", "xbps-install", "-Su", *(["-y"] if yes else [])]]))
     elif family == "suse" and "zypper" in mgrs:
+        zi = ["--non-interactive"] if yes else []
         steps.append(
-            ("System update", [["sudo", "zypper", "refresh"], ["sudo", "zypper", "update"]])
+            ("System update", [["sudo", "zypper", *zi, "refresh"], ["sudo", "zypper", *zi, "update"]])
         )
 
     if shutil.which("pacdiff"):
@@ -1470,13 +1475,15 @@ def _has_converted_installs() -> bool:
         return False
 
 
-def _upgrade_converted_installs() -> List[str]:
+def _upgrade_converted_installs(failures: Optional[List[str]] = None) -> List[str]:
     """Re-fetch/re-convert converted packages whose upstream advanced.
 
     Debian entries are tracked by Debian binary name; RPM entries by Fedora
     binary name (``fedora_name``). Returns pacman names that were upgraded.
+    Failed upgrades are appended to ``failures`` when given.
     Best-effort: entries without a known upstream binary name are skipped.
     """
+    failed = failures if failures is not None else []
     try:
         from .bridge import list_installs
         from .convert import (
@@ -1533,6 +1540,8 @@ def _upgrade_converted_installs() -> List[str]:
                     )
                     if rc == 0:
                         upgraded.append(pacman_name)
+                    else:
+                        failed.append(pacman_name)
                     continue
                 print(
                     f"\n[converted:{pacman_name}] tracked {target} install has no automatic "
@@ -1569,9 +1578,12 @@ def _upgrade_converted_installs() -> List[str]:
                     )
                 except Exception as e:
                     print(f"[converted:{pacman_name}] upgrade failed: {e}")
+                    failed.append(pacman_name)
                     continue
                 if rc == 0:
                     upgraded.append(pacman_name)
+                else:
+                    failed.append(pacman_name)
                 continue
 
             if source_kind == "rpm":
@@ -1603,9 +1615,12 @@ def _upgrade_converted_installs() -> List[str]:
                     )
                 except Exception as e:
                     print(f"[converted:{pacman_name}] upgrade failed: {e}")
+                    failed.append(pacman_name)
                     continue
                 if rc == 0:
                     upgraded.append(pacman_name)
+                else:
+                    failed.append(pacman_name)
                 continue
 
             # Debian path (existing behavior).
@@ -1637,11 +1652,15 @@ def _upgrade_converted_installs() -> List[str]:
                 )
             except Exception as e:
                 print(f"[converted:{pacman_name}] upgrade failed: {e}")
+                failed.append(pacman_name)
                 continue
             if rc == 0:
                 upgraded.append(pacman_name)
+            else:
+                failed.append(pacman_name)
         except Exception as e:
             print(f"[converted:{pacman_name}] upgrade check failed: {e}")
+            failed.append(pacman_name)
             continue
     return upgraded
 
@@ -1651,7 +1670,7 @@ def cmd_update(args: argparse.Namespace) -> int:
     Snap, pipx, npm globals, tldr, Ollama models, converted packages —
     then a summary of every step."""
     info = detect_system()
-    steps = _update_steps(info)
+    steps = _update_steps(info, yes=bool(args.yes))
     self_available = _self_update_available()
     has_converted = _has_converted_installs()
 
@@ -1694,13 +1713,17 @@ def cmd_update(args: argparse.Namespace) -> int:
         print("\n[Converted packages]")
         converted_ok = True
         upgraded: List[str] = []
+        converted_failures: List[str] = []
         try:
-            upgraded = _upgrade_converted_installs()
+            upgraded = _upgrade_converted_installs(failures=converted_failures)
         except Exception as e:
             print(f"Converted package upgrade check failed: {e}")
             converted_ok = False
         if upgraded:
             print(f"Upgraded converted packages: {', '.join(upgraded)}")
+        if converted_failures:
+            converted_ok = False
+            print(f"Failed converted package upgrades: {', '.join(converted_failures)}")
         results.append(("Converted packages", converted_ok))
 
     print("\nSummary")
@@ -2352,6 +2375,14 @@ def cmd_convert(args: argparse.Namespace) -> int:
         for n in out.notes:
             print(f"- {n}")
         if args.install:
+            host_family = detect_system().distro_family
+            target_family = {"deb": "debian", "rpm": "fedora", "xbps": "void"}.get(target)
+            if target_family and host_family != target_family:
+                print(
+                    f"Target '{target_family}' is not this host ({host_family}); "
+                    "install the converted package on the matching system."
+                )
+                return 1
             if target == "rpm":
                 tool = "rpm"
                 install_cmd = [tool, "-i", "--nosignature", out.target_package]
@@ -2428,7 +2459,11 @@ def cmd_remove(args: argparse.Namespace) -> int:
         print("\nUse: omni remove <name>  or  omni remove -U recent")
         return 0
 
-    ok, msg = remove_install(target or "", recent=recent)
+    try:
+        ok, msg = remove_install(target or "", recent=recent)
+    except RuntimeError as e:
+        print(e)
+        return 1
     print(msg)
     return 0 if ok else 1
 
