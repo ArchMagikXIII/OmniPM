@@ -108,6 +108,24 @@ def test_zstd_package_readable(tmp_path):
     assert (root / "usr/bin/zt").exists()
 
 
+def test_hardlink_install(tmp_path):
+    """Meson installs files as hardlinks; omni must copy link targets."""
+    root = _root_with_repo(tmp_path)
+    repo = Path((root / "etc/omni/repos.conf").read_text().strip())
+    path = repo / "hl-1.omni"
+    with tarfile.open(path, "w:gz") as tf:
+        data = b"pkgname=hl\npkgver=1\n"
+        ti = tarfile.TarInfo(".PKGINFO"); ti.size = len(data); ti.mode = 0o644
+        tf.addfile(ti, io.BytesIO(data))
+        ti = tarfile.TarInfo("usr/share/data/file"); ti.size = 3; ti.mode = 0o644
+        tf.addfile(ti, io.BytesIO(b"abc"))
+        ti = tarfile.TarInfo("usr/share/X11/file")
+        ti.type = tarfile.LNKTYPE; ti.linkname = "./usr/share/data/file"
+        tf.addfile(ti)
+    assert omnios.install_packages(["hl"], root=root) == 0
+    assert (root / "usr/share/X11/file").read_bytes() == b"abc"
+
+
 def test_detect_omnios(monkeypatch):
     from omni import detect
     info = detect._family_from("omnios", ["arch"], ["omni"])

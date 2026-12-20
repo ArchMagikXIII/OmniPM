@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import tarfile
@@ -337,6 +338,7 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
             members = [m for m in _safe_members(tf, root)
                        if _norm(m.name) not in (".PKGINFO", ".INSTALL")]
             installed_files = []
+            by_name = {_norm(x.name): x for x in members}
             for m in members:
                 rel = _norm(m.name)
                 if m.isdir():
@@ -344,12 +346,32 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
                     continue
                 dest = root / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                src = tf.extractfile(m)
-                if src is None:
-                    if m.issym() or m.islnk():
+                if m.issym():
+                    dest.unlink(missing_ok=True)
+                    os.symlink(m.linkname, dest)
+                    installed_files.append(rel)
+                    continue
+                if m.islnk():
+                    # Hardlink: copy the target member's content (meson
+                    # installs duplicate files as hardlinks whose linkname
+                    # tarfile cannot always resolve, e.g. via symlinked dirs).
+                    tname = posixpath.normpath(_norm(m.linkname)).lstrip("/")
+                    target = by_name.get(tname)
+                    tsrc = tf.extractfile(target) if target is not None else None
+                    if tsrc is not None:
+                        with open(dest, "wb") as out:
+                            shutil.copyfileobj(tsrc, out)
+                        os.chmod(dest, target.mode or m.mode)
+                    elif (root / tname).exists():
+                        dest.unlink(missing_ok=True)
+                        os.link(root / tname, dest)
+                    else:
                         dest.unlink(missing_ok=True)
                         os.symlink(m.linkname, dest)
-                        installed_files.append(rel)
+                    installed_files.append(rel)
+                    continue
+                src = tf.extractfile(m)
+                if src is None:
                     continue
                 with open(dest, "wb") as out:
                     shutil.copyfileobj(src, out)
