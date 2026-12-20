@@ -238,10 +238,15 @@ def resolve(names: List[str], root: Path = Path("/")) -> List[Dict[str, object]]
     def visit(name: str, chain: List[str]) -> None:
         if name in seen:
             return
-        if name in db and name not in chain:
-            seen.add(name)
-            return
         info = by_name.get(name)
+        if name in db and name not in chain:
+            # Already installed: skip only when the installed version is
+            # the repo version (or no repo version exists, i.e. a base
+            # package like systemd). Base seeds use version "base", so a
+            # rebuilt .omni of the same name correctly upgrades them.
+            if info is None or str(db[name].get("version", "")) == str(info.get("pkgver", "")):
+                seen.add(name)
+                return
         if info is None:
             raise KeyError(f"omni: package not found in any OmniOS repo: {name} "
                            f"(needed by {' -> '.join(chain) or 'command line'})")

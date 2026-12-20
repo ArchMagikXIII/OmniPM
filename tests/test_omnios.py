@@ -126,6 +126,21 @@ def test_hardlink_install(tmp_path):
     assert (root / "usr/share/X11/file").read_bytes() == b"abc"
 
 
+def test_seeded_base_entry_upgrades(tmp_path):
+    """Base-seeded DB entries (version 'base') must not block installing
+    a rebuilt .omni of the same name (dogfood chroot builds rely on it)."""
+    root = _root_with_repo(tmp_path)
+    repo = Path((root / "etc/omni/repos.conf").read_text().strip())
+    _make_pkg(repo, "libx", "2.0", files={"usr/lib/libx.so": b"new"})
+    (root / "var/lib/omni").mkdir(parents=True, exist_ok=True)
+    (root / "var/lib/omni/installed.json").write_text(
+        json.dumps({"libx": {"version": "base", "files": [], "base": True}}))
+    assert omnios.install_packages(["libx"], root=root) == 0
+    assert (root / "usr/lib/libx.so").read_bytes() == b"new"
+    db = json.loads((root / "var/lib/omni/installed.json").read_text())
+    assert db["libx"]["version"] == "2.0"
+
+
 def test_detect_omnios(monkeypatch):
     from omni import detect
     info = detect._family_from("omnios", ["arch"], ["omni"])
