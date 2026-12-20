@@ -140,6 +140,9 @@ def search_xbps(query: str, limit: int = 30) -> List[Dict[str, str]]:
 def search_native(query: str, manager: Optional[str], limit: int = 30) -> List[Dict[str, str]]:
     if not manager:
         return []
+    if manager == "omni":
+        from .omnios import search_omnios
+        return search_omnios(query, limit=limit)
     if manager == "pacman":
         return search_pacman(query, limit=limit)
     if manager in ("yay", "paru"):
@@ -159,6 +162,9 @@ def is_installed(package: str, manager: Optional[str]) -> Optional[bool]:
     if not manager or not package:
         return None
     try:
+        if manager == "omni":
+            from .omnios import is_installed_omnios
+            return is_installed_omnios(package)
         if manager in ("pacman", "yay", "paru"):
             if not _which("pacman"):
                 return None
@@ -231,6 +237,11 @@ def local_package_info(package: str, manager: Optional[str]) -> Dict[str, Any]:
     """
     result: Dict[str, Any] = {"name": package, "exists": None, "repo": None, "manager": manager}
     if not manager or not package:
+        return result
+    if manager == "omni":
+        from .omnios import local_package_info_omnios
+        info = local_package_info_omnios(package)
+        result.update(exists=info.get("exists"), repo=info.get("repo"))
         return result
     try:
         if manager in ("pacman", "yay", "paru"):

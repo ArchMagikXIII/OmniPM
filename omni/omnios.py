@@ -1,0 +1,368 @@
+"""Native OmniOS package backend.
+
+OmniOS is an LFS-based distro whose package manager is `omni` itself.
+Packages are `.omni` files: a tar archive (zstd/xz/gzip/plain tar,
+detected by magic via tarfile) containing
+
+    .PKGINFO      key=value lines: pkgname, pkgver, arch, depends
+                  (space-separated, one `depends=` line per dependency is
+                  also accepted), description, provides
+    .INSTALL      optional POSIX sh scriptlets with functions
+                  pre_install / post_install / pre_upgrade / post_upgrade /
+                  pre_remove / post_remove (each receives $1 = new version)
+    <files...>    payload paths relative to the install root (usr/...)
+
+Installed state lives in ``<root>/var/lib/omni/installed.json`` and repos
+are listed in ``<root>/etc/omni/repos.conf`` (one directory or URL per
+line, `#` comments; directories are scanned for *.omni, URLs are fetched
+to a cache dir under ``<root>/var/cache/omni/repos/``).
+
+This module is deliberately dependency-free (stdlib only) so it can run
+inside the minimal OmniOS base system.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import urllib.request
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional
+
+REPOS_CONF = Path("etc/omni/repos.conf")
+DB_REL = Path("var/lib/omni/installed.json")
+CACHE_REL = Path("var/cache/omni/repos")
+
+
+def _norm(name: str) -> str:
+    """Strip a leading ./ from a tar member name (NOT .PKGINFO's dot!)."""
+    return name[2:] if name.startswith("./") else name
+
+
+# --------------------------------------------------------------------------
+# metadata
+# --------------------------------------------------------------------------
+
+def parse_pkginfo(text: str) -> Dict[str, object]:
+    info: Dict[str, object] = {"depends": [], "provides": []}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key, val = key.strip(), val.strip()
+        if key == "depends":
+            info["depends"].extend(val.split())  # type: ignore[attr-defined]
+        elif key == "provides":
+            info["provides"].extend(val.split())  # type: ignore[attr-defined]
+        else:
+            info[key] = val
+    return info
+
+
+def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
+    """Read .PKGINFO from a .omni file without extracting the payload."""
+    try:
+        with tarfile.open(pkg_path) as tf:
+            for member in tf.getmembers():
+                if _norm(member.name) == ".PKGINFO":
+                    f = tf.extractfile(member)
+                    if f is None:
+                        return None
+                    return parse_pkginfo(f.read().decode("utf-8", "replace"))
+    except (tarfile.TarError, OSError, EOFError):
+        return None
+    return None
+
+
+def _open_payload(pkg_path: Path) -> tarfile.TarFile:
+    return tarfile.open(pkg_path)
+
+
+# --------------------------------------------------------------------------
+# repos / search
+# --------------------------------------------------------------------------
+
+def repo_dirs(root: Path) -> List[Path]:
+    """Local repo directories from <root>/etc/omni/repos.conf (+ ISO repo)."""
+    dirs: List[Path] = []
+    conf = root / REPOS_CONF
+    if conf.is_file():
+        for line in conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "://" in line:
+                cached = _fetch_repo(root, line)
+                if cached:
+                    dirs.append(cached)
+                continue
+            p = Path(line)
+            dirs.append(p if p.is_absolute() else root / p)
+    # Offline install media (Calamares/live ISO) always counts.
+    for extra in (root / "opt/omnios/repo", Path("/run/omnios/repo"), Path("/opt/omnios/repo")):
+        if extra.is_dir() and extra not in dirs:
+            dirs.append(extra)
+    return dirs
+
+
+def _fetch_repo(root: Path, url: str) -> Optional[Path]:
+    cache = root / CACHE_REL / url.replace("/", "_").replace(":", "_")
+    if any(cache.glob("*.omni")):
+        return cache
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(url.rstrip("/") + "/index.txt", timeout=15) as r:
+            names = r.read().decode().splitlines()
+        for name in names:
+            name = name.strip()
+            if not name.endswith(".omni"):
+                continue
+            dest = cache / Path(name).name
+            if not dest.exists():
+                urllib.request.urlretrieve(url.rstrip("/") + "/" + name, dest)
+        return cache
+    except Exception:
+        return cache if cache.is_dir() else None
+
+
+def _iter_repo_packages(root: Path) -> Iterable[Dict[str, object]]:
+    for d in repo_dirs(root):
+        if not d.is_dir():
+            continue
+        for pkg in sorted(d.glob("*.omni")):
+            info = read_pkginfo(pkg)
+            if info and info.get("pkgname"):
+                info["file"] = str(pkg)
+                info["repo"] = str(d)
+                yield info
+
+
+def search_omnios(query: str, root: Path = Path("/"), limit: int = 30) -> List[Dict[str, str]]:
+    q = query.lower()
+    results: List[Dict[str, str]] = []
+    for info in _iter_repo_packages(root):
+        name = str(info.get("pkgname", ""))
+        if q not in name.lower() and q not in str(info.get("description", "")).lower():
+            continue
+        results.append({
+            "manager": "omni", "repo": str(info.get("repo", "omnios")),
+            "name": name, "version": str(info.get("pkgver", "")),
+            "description": str(info.get("description", "")),
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+def local_package_info_omnios(package: str, root: Path = Path("/")) -> Dict[str, object]:
+    for info in _iter_repo_packages(root):
+        if info.get("pkgname") == package or package in (info.get("provides") or []):
+            return {"name": package, "exists": True, "repo": info.get("repo"),
+                    "manager": "omni", "version": info.get("pkgver"), "file": info.get("file")}
+    return {"name": package, "exists": False, "repo": None, "manager": "omni"}
+
+
+# --------------------------------------------------------------------------
+# installed DB
+# --------------------------------------------------------------------------
+
+def load_db(root: Path) -> Dict[str, Dict[str, object]]:
+    db_file = root / DB_REL
+    if db_file.is_file():
+        try:
+            data = json.loads(db_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (ValueError, OSError):
+            pass
+    return {}
+
+
+def save_db(root: Path, db: Dict[str, Dict[str, object]]) -> None:
+    db_file = root / DB_REL
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = db_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(db, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, db_file)
+
+
+def is_installed_omnios(package: str, root: Path = Path("/")) -> Optional[bool]:
+    return package in load_db(root)
+
+
+# --------------------------------------------------------------------------
+# dependency resolution / install / remove
+# --------------------------------------------------------------------------
+
+def resolve(names: List[str], root: Path = Path("/")) -> List[Dict[str, object]]:
+    """Topologically ordered install plan (deps first). Raises KeyError."""
+    db = load_db(root)
+    by_name: Dict[str, Dict[str, object]] = {}
+    for info in _iter_repo_packages(root):
+        by_name[str(info["pkgname"])] = info
+        for prov in info.get("provides") or []:
+            by_name.setdefault(str(prov), info)
+
+    plan: List[Dict[str, object]] = []
+    seen: set = set()
+
+    def visit(name: str, chain: List[str]) -> None:
+        if name in seen:
+            return
+        if name in db and name not in chain:
+            seen.add(name)
+            return
+        info = by_name.get(name)
+        if info is None:
+            raise KeyError(f"omni: package not found in any OmniOS repo: {name} "
+                           f"(needed by {' -> '.join(chain) or 'command line'})")
+        if name in chain:
+            raise KeyError(f"omni: dependency cycle: {' -> '.join(chain + [name])}")
+        for dep in info.get("depends") or []:
+            visit(str(dep), chain + [name])
+        seen.add(name)
+        plan.append(info)
+
+    for n in names:
+        visit(n, [])
+    return plan
+
+
+def _run_scriptlet(tar: tarfile.TarFile, func: str, version: str, root: Path) -> None:
+    member = next((m for m in tar.getmembers() if _norm(m.name) == ".INSTALL"), None)
+    if member is None:
+        return
+    f = tar.extractfile(member)
+    if f is None:
+        return
+    script = f.read().decode("utf-8", "replace")
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as tf:
+        tf.write(script)
+        tf.write(f"\n{func} {version!r}\n")
+        path = tf.name
+    try:
+        # Scriptlets run chrooted into the target root when possible so
+        # Calamares can install into /target from the live environment.
+        if root != Path("/") and shutil.which("chroot"):
+            subprocess.run(["chroot", str(root), "/bin/sh", path], check=False,
+                           capture_output=True, text=True, timeout=300)
+        else:
+            env = dict(os.environ)
+            subprocess.run(["/bin/sh", path], check=False, env=env,
+                           capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    # NOTE: scriptlets generated by OmniOS recipes must use absolute paths
+    # under / (they run chrooted); failures are tolerated by design (best
+    # effort, like maintainer scripts) and never abort an install.
+
+
+def _safe_members(tf: tarfile.TarFile, root: Path) -> List[tarfile.TarInfo]:
+    out = []
+    root_resolved = root.resolve()
+    for m in tf.getmembers():
+        name = _norm(m.name)
+        if not name:
+            continue
+        dest = (root_resolved / name)
+        if root_resolved not in dest.resolve().parents and dest.resolve() != root_resolved:
+            raise ValueError(f"omni: refusing unsafe path in package: {m.name}")
+        if m.islnk() or m.issym():
+            target = m.linkname
+            if os.path.isabs(target):
+                # absolute symlink target is fine inside the rootfs view
+                pass
+            elif root_resolved not in (dest.parent / target).resolve().parents:
+                raise ValueError(f"omni: refusing escaping symlink in package: {m.name}")
+        out.append(m)
+    return out
+
+
+def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False) -> int:
+    """Resolve and install packages. Returns a process-style exit code."""
+    root = Path(root)
+    try:
+        plan = resolve(names, root)
+    except KeyError as e:
+        print(str(e))
+        return 1
+    if not plan:
+        print("omni: nothing to do (all requested packages already installed)")
+        return 0
+    print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
+    if dry_run:
+        return 0
+
+    db = load_db(root)
+    for info in plan:
+        pkg = Path(str(info["file"]))
+        name = str(info["pkgname"])
+        version = str(info.get("pkgver", ""))
+        upgrading = name in db
+        with _open_payload(pkg) as tf:
+            _run_scriptlet(tf, "pre_upgrade" if upgrading else "pre_install", version, root)
+            members = [m for m in _safe_members(tf, root)
+                       if _norm(m.name) not in (".PKGINFO", ".INSTALL")]
+            installed_files = []
+            for m in members:
+                rel = _norm(m.name)
+                if m.isdir():
+                    (root / rel).mkdir(parents=True, exist_ok=True)
+                    continue
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(m)
+                if src is None:
+                    if m.issym() or m.islnk():
+                        dest.unlink(missing_ok=True)
+                        os.symlink(m.linkname, dest)
+                        installed_files.append(rel)
+                    continue
+                with open(dest, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                os.chmod(dest, m.mode)
+                installed_files.append(rel)
+            _run_scriptlet(tf, "post_upgrade" if upgrading else "post_install", version, root)
+        db[name] = {"version": version, "depends": info.get("depends", []),
+                    "provides": info.get("provides", []), "files": installed_files,
+                    "repo": info.get("repo")}
+        save_db(root, db)
+        print(f"omni: installed {name} {version}")
+    if shutil.which("ldconfig"):
+        try:
+            subprocess.run(["ldconfig"], capture_output=True, timeout=60, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return 0
+
+
+def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False) -> int:
+    root = Path(root)
+    db = load_db(root)
+    rc = 0
+    for name in names:
+        entry = db.get(name)
+        if not entry:
+            print(f"omni: {name}: not installed")
+            rc = 1
+            continue
+        print(f"omni: remove {name} {entry.get('version', '')}")
+        if dry_run:
+            continue
+        for rel in entry.get("files", []):
+            try:
+                (root / str(rel)).unlink()
+            except (IsADirectoryError, FileNotFoundError):
+                pass
+        del db[name]
+        save_db(root, db)
+    return rc

@@ -40,6 +40,7 @@ def _read_os_release() -> dict:
 def _detect_package_managers() -> List[str]:
     # Order matters: prefer native/high-level frontends where appropriate.
     candidates = [
+        ("omni", "omni"),
         ("pacman", "pacman"),
         ("yay", "yay"),
         ("paru", "paru"),
@@ -61,6 +62,9 @@ def _detect_package_managers() -> List[str]:
 
 
 def _family_from(os_id: str, id_like: List[str], managers: List[str]) -> str:
+    # OmniOS (LFS-based, omni is its native manager) must win over ID_LIKE.
+    if os_id.lower() == "omnios":
+        return "omnios"
     tokens = {os_id.lower(), *[t.lower() for t in id_like]}
     if tokens & {"debian", "ubuntu", "linuxmint", "pop", "elementary", "kali", "raspbian"}:
         return "debian"
@@ -86,6 +90,7 @@ def _family_from(os_id: str, id_like: List[str], managers: List[str]) -> str:
 
 def _primary_manager(family: str, managers: List[str]) -> Optional[str]:
     prefs = {
+        "omnios": ["omni"],
         "debian": ["apt", "apt-get"],
         "arch": ["pacman", "yay", "paru"],
         "fedora": ["dnf", "yum"],
@@ -228,6 +233,7 @@ def repo_preference_key(repo: Optional[str], family: str) -> Tuple[int, int, int
 
 def family_to_manager(family: str) -> Optional[str]:
     return {
+        "omnios": "omni",
         "debian": "apt",
         "arch": "pacman",
         "fedora": "dnf",

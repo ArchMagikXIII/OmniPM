@@ -592,6 +592,22 @@ def cmd_install(args: argparse.Namespace) -> int:
     target_family = _target_family_from_args(args, info.distro_family)
     source_family = _source_family_from_args(args)
 
+    # OmniOS native install: omni itself is the package manager there
+    # (.omni packages from /etc/omni/repos.conf). --root lets Calamares
+    # install into the target system from the live environment.
+    _omnios_mode = (info.distro_family == "omnios" or args.manager == "omni") and not (
+        source_url or args.deb or args.rpm or args.xbps or args.arch or args.aur)
+    if _omnios_mode:
+        from pathlib import Path as _P
+        from .omnios import install_packages as _omni_install
+        if not args.dry_run and not args.yes and sys.stdin.isatty() and not getattr(args, "root", None):
+            if not _confirm("Proceed with OmniOS install? [y/N] "):
+                print("Aborted.")
+                return 0
+        return _omni_install([args.package],
+                             root=_P(getattr(args, "root", None) or "/"),
+                             dry_run=bool(args.dry_run))
+
     # Foreign package input (.deb/.rpm/.xbps): convert to a native Arch
     # package and install it through pacman (on Arch hosts).
     foreign_input = None
@@ -2466,6 +2482,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--arch", action="store_true", help="Fetch this Arch package by name, convert it to the host format (.deb/.rpm), and install it")
     i.add_argument("--aur", action="store_true", help="Fetch this package from the AUR by name and build/install it from source")
     i.add_argument("--out", help="Output directory for converted .deb packages")
+    i.add_argument("--root", help="Install into this root prefix (OmniOS native backend, e.g. Calamares target)")
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
     i.add_argument("--system", action="store_true", help="Use system-wide install for source-build fallback (may use sudo)")
     i.add_argument("--json", action="store_true", help="Output JSON (does not execute install)")
