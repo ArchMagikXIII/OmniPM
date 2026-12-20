@@ -16,7 +16,9 @@ from omni import bridge
 from omni import convert as convert_module
 from omni.cli import _is_deb_input, _upgrade_converted_installs, build_parser
 from omni.cli import _is_rpm_input
+from omni.cli import _convert_arch_input
 from omni.convert import (
+    ConvertResult,
     _arch_install_to_deb_scripts,
     _arch_install_to_rpm_scriptlets,
     _arch_install_to_xbps_scripts,
@@ -4594,6 +4596,85 @@ class DownloadVerificationTests(unittest.TestCase):
                     res = fn(url, out_dir=td)
                     self.assertFalse(res.ok)
                     self.assertIn("insecure http", res.error)
+
+
+class ProvenanceRecordTests(unittest.TestCase):
+    def test_reverse_install_records_provenance(self):
+        out = ConvertResult(
+            ok=True,
+            source="/tmp/sl.pkg.tar.zst",
+            source_kind="arch",
+            target_package="/tmp/sl_5.05-6_amd64.deb",
+            pkgname="sl",
+            pkgver="5.05-6",
+        )
+        recordings = []
+        with (
+            mock.patch.object(convert_module, "convert_arch_to_deb_package", return_value=out),
+            mock.patch("omni.cli.shutil.which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch("omni.cli.sys.stdin.isatty", return_value=True),
+            mock.patch("omni.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as run,
+            mock.patch(
+                "omni.bridge.record_converted_install",
+                side_effect=lambda *a, **kw: recordings.append((a, kw)),
+            ),
+        ):
+            rc = _convert_arch_input(
+                "/tmp/sl.pkg.tar.zst",
+                out_dir="/tmp",
+                target="deb",
+                install=True,
+                yes=True,
+                arch_name="sl",
+                arch_url="https://example.invalid/sl.pkg.tar.zst",
+                record_source="https://example.invalid/sl.pkg.tar.zst",
+            )
+        self.assertEqual(rc, 0)
+        run.assert_called_once()
+        self.assertEqual(len(recordings), 1)
+        args, kwargs = recordings[0]
+        self.assertEqual(args[0], "sl")
+        self.assertEqual(kwargs["source_kind"], "arch")
+        self.assertEqual(kwargs["target"], "deb")
+        self.assertEqual(kwargs["package_name"], "sl")
+        self.assertEqual(kwargs["arch_name"], "sl")
+
+    def test_remove_foreign_converted_uses_native_manager(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                bridge.record_converted_install(
+                    "sl",
+                    "5.05-6",
+                    "https://example.invalid/sl.pkg.tar.zst",
+                    "/tmp/sl_5.05-6_amd64.deb",
+                    [],
+                    source_kind="arch",
+                    target="deb",
+                    package_name="sl",
+                    arch_name="sl",
+                )
+                entries = bridge.list_installs()
+                self.assertEqual(entries[0]["target"], "deb")
+                self.assertIsNone(entries[0]["pacman_name"])
+                calls = []
+
+                def fake_run(cmd, **_kw):
+                    calls.append(cmd)
+                    return mock.Mock(returncode=0)
+
+                with (
+                    mock.patch(
+                        "omni.bridge.shutil.which",
+                        side_effect=lambda n: f"/usr/bin/{n}" if n in ("dpkg-query", "sudo") else None,
+                    ),
+                    mock.patch("omni.bridge.subprocess.run", side_effect=fake_run),
+                ):
+                    ok, msg = bridge.remove_install("sl")
+                self.assertTrue(ok)
+                self.assertIn("Removed deb package 'sl'", msg)
+                self.assertIn(["dpkg-query", "-W", "sl"], calls)
+                self.assertIn(["sudo", "dpkg", "-r", "sl"], calls)
+                self.assertEqual(bridge.list_installs(), [])
 
 
 if __name__ == "__main__":

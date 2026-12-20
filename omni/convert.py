@@ -5397,6 +5397,16 @@ _ARCH_TO_DEB_ARCH = {
 }
 
 
+def read_arch_package_pkgver(pkg_path: str) -> Optional[str]:
+    """Read the pkgver from an Arch package's .PKGINFO (best-effort)."""
+    code, out, _err = _run_text(["bsdtar", "-xOf", os.path.abspath(pkg_path), ".PKGINFO"])
+    if code != 0 or not out:
+        return None
+    info = _parse_pkginfo(out)
+    ver = str(info.get("pkgver") or "").strip()
+    return ver or None
+
+
 def _parse_pkginfo(text: str) -> Dict[str, object]:
     """Parse pacman .PKGINFO (key = value per line; multi-value keys repeat).
 

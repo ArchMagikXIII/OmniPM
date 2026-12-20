@@ -344,6 +344,11 @@ def _record_entry(entry: dict[str, Any]) -> None:
 
     def _same(a: dict[str, Any]) -> bool:
         if a.get("type") == "converted" and entry.get("type") == "converted":
+            target = entry.get("target") or "arch"
+            if (a.get("target") or "arch") != target:
+                return False
+            if target != "arch":
+                return bool(entry.get("package_name")) and a.get("package_name") == entry.get("package_name")
             # A converted package may be re-converted from a newer upstream
             # source; it still represents the same installed pacman package.
             return bool(entry.get("pacman_name")) and a.get("pacman_name") == entry.get("pacman_name")
@@ -389,12 +394,20 @@ def record_converted_install(
     fedora_release: Optional[str] = None,
     xbps_name: Optional[str] = None,
     xbps_url: Optional[str] = None,
+    target: str = "arch",
+    package_name: Optional[str] = None,
+    arch_name: Optional[str] = None,
+    arch_url: Optional[str] = None,
 ) -> None:
     entry = {
         "type": "converted",
         "source_kind": source_kind,
+        "target": target,
         "project": pkgname,
-        "pacman_name": pkgname,
+        "pacman_name": pkgname if target == "arch" else None,
+        "package_name": package_name or pkgname,
+        "arch_name": arch_name,
+        "arch_url": arch_url,
         "pkgver": pkgver,
         "source_url": source,
         "debian_name": debian_name,
@@ -467,8 +480,49 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
     if not target:
         return False, f"No tracked install found for '{name_or_url}'."
 
-    # Converted packages are registered with pacman; remove through pacman so
-    # the local database stays consistent instead of deleting files manually.
+    # Converted packages target a native manager. Remove through that manager
+    # so the local database stays consistent instead of deleting files.
+    entry_target = str(target.get("target") or "arch")
+    if target.get("type") == "converted" and entry_target in ("deb", "rpm", "xbps"):
+        pkg_name = str(target.get("package_name") or target.get("project") or "")
+        queries = {
+            "deb": ["dpkg-query", "-W", pkg_name],
+            "rpm": ["rpm", "-q", pkg_name],
+            "xbps": ["xbps-query", "-S", pkg_name],
+        }
+        removers = {
+            "deb": ["dpkg", "-r", pkg_name],
+            "rpm": ["rpm", "-e", pkg_name],
+            "xbps": ["xbps-remove", "-y", pkg_name],
+        }
+        query_tools = {"deb": "dpkg-query", "rpm": "rpm", "xbps": "xbps-query"}
+        if pkg_name and _which(query_tools[entry_target]):
+            q = subprocess.run(queries[entry_target], capture_output=True, text=True)
+            if q.returncode == 0:
+                rm_cmd = removers[entry_target]
+                if shutil.which("sudo"):
+                    rm_cmd = ["sudo"] + rm_cmd
+                print(f"[omni] Removing {entry_target} package: {pkg_name}")
+                p = subprocess.run(rm_cmd)
+                if p.returncode != 0:
+                    return False, f"{removers[entry_target][0]} failed for '{pkg_name}' (exit {p.returncode})."
+                new_installs = [e for e in installs if e is not target]
+                data["installs"] = new_installs
+                _save_manifest(data)
+                kept = target.get("package_file")
+                msg = f"Removed {entry_target} package '{pkg_name}'."
+                if kept:
+                    msg += f" Converted package file kept at: {kept}"
+                return True, msg
+        # Not registered with the native manager (or the manager is missing).
+        new_installs = [e for e in installs if e is not target]
+        data["installs"] = new_installs
+        _save_manifest(data)
+        return True, (
+            f"'{pkg_name}' is not registered in the {entry_target} package database; "
+            "cleared Omni tracking without deleting any files."
+        )
+
     pacman_name = str(target.get("pacman_name") or "")
     if target.get("type") == "converted" and pacman_name and _which("pacman"):
         q = subprocess.run(["pacman", "-Q", pacman_name], capture_output=True, text=True)

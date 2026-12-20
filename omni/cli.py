@@ -711,6 +711,9 @@ def cmd_install(args: argparse.Namespace) -> int:
             yes=bool(args.yes or direct_source_mode),
             dry_run=bool(getattr(args, "dry_run", False)),
             json_out=bool(getattr(args, "json", False)),
+            arch_name=args.package,
+            arch_url=arch_url,
+            record_source=arch_url,
         )
 
     if getattr(args, "aur", False):
@@ -1477,13 +1480,16 @@ def _upgrade_converted_installs() -> List[str]:
     try:
         from .bridge import list_installs
         from .convert import (
+            _deb_version_key,
             _download_deb,
             _download_file,
+            fetch_arch_package_by_name,
             find_debian_package,
             find_fedora_package,
             find_xbps_package,
             is_newer_debian_version,
             is_newer_rpm_version,
+            read_arch_package_pkgver,
         )
     except Exception:
         return []
@@ -1494,9 +1500,45 @@ def _upgrade_converted_installs() -> List[str]:
             continue
         pacman_name = str(entry.get("pacman_name") or entry.get("project") or "")
         source_kind = str(entry.get("source_kind") or "deb")
+        target = str(entry.get("target") or "arch")
         if not pacman_name:
             continue
         try:
+            if target != "arch":
+                arch_name = str(entry.get("arch_name") or "")
+                if target in ("deb", "rpm", "xbps") and arch_name:
+                    dl_dir = os.path.expanduser("~/.cache/omnipkg/arch-downloads")
+                    os.makedirs(dl_dir, exist_ok=True)
+                    fetched = fetch_arch_package_by_name(arch_name, out_dir=dl_dir)
+                    if not fetched:
+                        print(f"\n[converted:{pacman_name}] Arch package {arch_name} not found for upgrade check.")
+                        continue
+                    arch_path, arch_url, _used = fetched
+                    new_ver = read_arch_package_pkgver(arch_path)
+                    old_ver = str(entry.get("pkgver") or "")
+                    if not new_ver or _deb_version_key(new_ver) <= _deb_version_key(old_ver):
+                        continue
+                    print(
+                        f"\n[converted:{pacman_name}] upstream Arch {arch_name} {new_ver} is newer; rebuilding {target} package..."
+                    )
+                    rc = _convert_arch_input(
+                        arch_path,
+                        out_dir=dl_dir,
+                        target=target,
+                        install=True,
+                        yes=True,
+                        arch_name=arch_name,
+                        arch_url=arch_url,
+                        record_source=arch_url,
+                    )
+                    if rc == 0:
+                        upgraded.append(pacman_name)
+                    continue
+                print(
+                    f"\n[converted:{pacman_name}] tracked {target} install has no automatic "
+                    "upstream check; remove with `omni remove` or upgrade manually."
+                )
+                continue
             if source_kind == "xbps":
                 xbps_name = str(entry.get("xbps_name") or "")
                 if not xbps_name and str(entry.get("source_url") or "").lower().split("?", 1)[0].endswith(".xbps"):
@@ -2109,6 +2151,9 @@ def _convert_arch_input(
     yes: bool,
     dry_run: bool = False,
     json_out: bool = False,
+    arch_name: Optional[str] = None,
+    arch_url: Optional[str] = None,
+    record_source: Optional[str] = None,
 ) -> int:
     """Convert an Arch package file to .deb/.rpm/.xbps (target=deb|rpm|xbps)."""
     from .convert import (
@@ -2179,7 +2224,27 @@ def _convert_arch_input(
         if not _confirm("Install converted package? [y/N] "):
             print("Aborted.")
             return 0
-    return subprocess.run(cmd).returncode
+    rc = subprocess.run(cmd).returncode
+    if rc == 0:
+        try:
+            from .bridge import record_converted_install
+
+            record_converted_install(
+                out.pkgname or "",
+                out.pkgver,
+                record_source or arch_url or src,
+                out.target_package,
+                [],
+                source_kind="arch",
+                target=target,
+                package_name=out.pkgname,
+                arch_name=arch_name,
+                arch_url=arch_url,
+            )
+            print("Recorded converted install for `omni remove`.")
+        except Exception:
+            pass
+    return rc
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
@@ -2235,11 +2300,14 @@ def cmd_convert(args: argparse.Namespace) -> int:
             return 0
         return _convert_arch_input(
             arch_path,
-            out_dir=args.out,
-            target=getattr(args, "target", "deb") or "deb",
-            install=bool(args.install),
-            yes=bool(getattr(args, "yes", False)),
-        )
+                out_dir=args.out,
+                target=getattr(args, "target", "deb") or "deb",
+                install=bool(args.install),
+                yes=bool(getattr(args, "yes", False)),
+                arch_name=src,
+                arch_url=arch_url,
+                record_source=arch_url,
+            )
     # File/URL input: dispatch by source kind and requested target format.
     # Defaults: Arch inputs -> deb, Deb/RPM inputs -> arch. Cross conversions
     # (deb<->rpm) pivot through an intermediate Arch package.
@@ -2306,7 +2374,25 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 if not _confirm("Install converted package? [y/N] "):
                     print("Aborted.")
                     return 0
-            return subprocess.run(cmd).returncode
+            rc = subprocess.run(cmd).returncode
+            if rc == 0:
+                try:
+                    from .bridge import record_converted_install
+
+                    record_converted_install(
+                        out.pkgname or "",
+                        out.pkgver,
+                        src,
+                        out.target_package,
+                        [],
+                        source_kind=kind or "deb",
+                        target=target,
+                        package_name=out.pkgname,
+                    )
+                    print("Recorded converted install for `omni remove`.")
+                except Exception:
+                    pass
+            return rc
         return 0
     return _convert_and_maybe_install(
         src,
@@ -2555,9 +2641,9 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("-y", "--yes", action="store_true", help="Do not prompt / pass non-interactive flags where supported")
     u.set_defaults(func=cmd_update)
 
-    r = sub.add_parser("remove", help="Remove a tracked source-build install")
-    r.add_argument("name", nargs="?", help="Project name to remove (or omit to list tracked installs)")
-    r.add_argument("-U", "--url", help="Source URL to remove, or 'recent' for the last source install")
+    r = sub.add_parser("remove", help="Remove a tracked source-build or converted package install")
+    r.add_argument("name", nargs="?", help="Project or converted package name to remove (or omit to list tracked installs)")
+    r.add_argument("-U", "--url", help="Source URL or package name to remove, or 'recent' for the last tracked install")
     r.add_argument("--recent", action="store_true", help="Remove the most recent tracked source install")
     r.set_defaults(func=cmd_remove)
 
