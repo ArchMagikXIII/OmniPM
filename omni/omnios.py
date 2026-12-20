@@ -246,16 +246,18 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False) -> Li
     plan: List[Dict[str, object]] = []
     seen: set = set()
 
-    def visit(name: str, chain: List[str]) -> None:
+    def visit(name: str, chain: List[str], top: bool = False) -> None:
         if name in seen:
             return
         info = by_name.get(name)
-        if name in db and name not in chain and not force:
-            # Already installed: skip only when the installed version is
-            # the repo version (or no repo version exists, i.e. a base
-            # package like systemd). Base seeds use version "base", so a
+        if name in db and name not in chain:
+            # Already installed: skip when no repo version exists (base
+            # package like openssl/systemd, satisfied by the base system)
+            # or when versions match. Base seeds use version "base", so a
             # rebuilt .omni of the same name correctly upgrades them.
-            if info is None or str(db[name].get("version", "")) == str(info.get("pkgver", "")):
+            # force applies only to explicitly requested (top) packages.
+            if info is None or (not (force and top)
+                                and str(db[name].get("version", "")) == str(info.get("pkgver", ""))):
                 seen.add(name)
                 return
         if info is None:
@@ -269,7 +271,7 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False) -> Li
         plan.append(info)
 
     for n in names:
-        visit(n, [])
+        visit(n, [], top=True)
     return plan
 
 

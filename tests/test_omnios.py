@@ -162,6 +162,19 @@ def test_force_reinstall_same_version(tmp_path):
     assert (root / "usr/lib/libz.so").read_bytes() == b"x"
 
 
+def test_force_with_base_only_dep(tmp_path):
+    """--force on a top package must not break deps satisfied by the base
+    system (in DB but not in repo, e.g. openssl)."""
+    root = _root_with_repo(tmp_path)
+    repo = Path((root / "etc/omni/repos.conf").read_text().strip())
+    _make_pkg(repo, "top", "1.0", depends=["openssl"], files={"usr/bin/top": b"x"})
+    (root / "var/lib/omni").mkdir(parents=True, exist_ok=True)
+    (root / "var/lib/omni/installed.json").write_text(
+        json.dumps({"openssl": {"version": "base", "files": [], "base": True}}))
+    assert omnios.install_packages(["top"], root=root, force=True) == 0
+    assert (root / "usr/bin/top").exists()
+
+
 def test_detect_omnios(monkeypatch):
     from omni import detect
     info = detect._family_from("omnios", ["arch"], ["omni"])
