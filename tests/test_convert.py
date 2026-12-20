@@ -4822,6 +4822,20 @@ class LoudFailureTests(unittest.TestCase):
             self.assertFalse(res.ok)
             self.assertIn("Unknown Arch architecture", res.error)
 
+    @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required")
+    def test_missing_arch_arch_to_deb_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg = root / "noarchfield-1.0-1.pkg.tar.zst"
+            _build_arch_pkg_fixture(
+                pkg,
+                {"pkgname": "noarchfield", "pkgver": "1.0-1", "pkgdesc": "x"},
+                {"usr/bin/noarchfield": "#!/bin/sh\n"},
+            )
+            res = convert_arch_to_deb_package(str(pkg), out_dir=str(root / "out"))
+            self.assertFalse(res.ok)
+            self.assertIn("Unknown Arch architecture", res.error)
+
 
 class ProvenanceRecordTests(unittest.TestCase):
     def test_reverse_install_records_provenance(self):

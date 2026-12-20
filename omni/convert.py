@@ -5616,7 +5616,7 @@ def _parse_pkginfo(text: str) -> Dict[str, object]:
 
 
 def _arch_to_deb_arch(arch: str) -> Optional[str]:
-    return _ARCH_TO_DEB_ARCH.get((arch or "x86_64").strip().lower())
+    return _ARCH_TO_DEB_ARCH.get((arch or "").strip().lower())
 
 
 def _map_arch_to_deb_name(name: str, mappings) -> Optional[str]:
@@ -5796,7 +5796,7 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
         pkgname = (pkginfo.get("pkgname") or "").strip().lower()
         raw_version = (pkginfo.get("pkgver") or "").strip()
         # .PKGINFO uses `arch`; .BUILDINFO uses `pkgarch` -- accept either.
-        arch_raw = str(pkginfo.get("arch") or pkginfo.get("pkgarch") or "x86_64").strip().lower()
+        arch_raw = str(pkginfo.get("arch") or pkginfo.get("pkgarch") or "").strip().lower()
         arch = _arch_to_deb_arch(arch_raw)
         if arch is None:
             res.error = f"Unknown Arch architecture {arch_raw!r}; cannot convert."
@@ -6324,7 +6324,7 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
 
         pkgname = (pkginfo.get("pkgname") or "").strip().lower()
         raw_version = (pkginfo.get("pkgver") or "").strip()
-        arch_raw = (pkginfo.get("arch") or pkginfo.get("pkgarch") or "x86_64").strip().lower()
+        arch_raw = (pkginfo.get("arch") or pkginfo.get("pkgarch") or "").strip().lower()
         if arch_raw not in _ARCH_TO_RPM_ARCH:
             res.error = f"Unknown Arch architecture {arch_raw!r}; cannot convert."
             return res
@@ -6355,8 +6355,6 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
         res.pkgname = pkgname
         res.pkgver = f"{epoch}:{version}-{release}" if epoch else f"{version}-{release}"
         res.arch = rpm_arch
-        if arch_raw not in _ARCH_TO_RPM_ARCH:
-            res.notes.append(f"Unknown Arch architecture {arch_raw!r}; assuming x86_64.")
 
         # Payload collection (dirs + files, excluding Arch metadata).
         control_top = {".PKGINFO", ".MTREE", ".BUILDINFO", ".INSTALL"}
@@ -7516,7 +7514,7 @@ def _convert_local_xbps_to_arch(xbps_path: str, out_dir: str, source_label: Opti
 
         pkgname = str(props.get("pkgname") or "").strip().lower()
         version_field = str(props.get("version") or "").strip()
-        arch_raw = str(props.get("architecture") or "x86_64").strip().lower()
+        arch_raw = str(props.get("architecture") or "").strip().lower()
         arch_map = {
             "x86_64": "x86_64",
             "noarch": "any",
@@ -8011,7 +8009,7 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
 
         pkgname = (pkginfo.get("pkgname") or "").strip().lower()
         raw_version = (pkginfo.get("pkgver") or "").strip()
-        arch_raw = (pkginfo.get("arch") or pkginfo.get("pkgarch") or "x86_64").strip().lower()
+        arch_raw = (pkginfo.get("arch") or pkginfo.get("pkgarch") or "").strip().lower()
         arch_map = {
             "x86_64": "x86_64",
             "any": "noarch",

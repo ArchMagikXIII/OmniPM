@@ -1967,6 +1967,7 @@ def _remove_omni_native_package(name: str) -> Optional[int]:
         except PermissionError:
             if not is_system:
                 continue
+            # Re-check under sudo below; it may still not be installed there.
             found = True
         except Exception:
             continue
@@ -1991,7 +1992,7 @@ def _remove_omni_native_package(name: str) -> Optional[int]:
             "from omni.native import load_db, remove_omni_package\n"
             "data = load_db(sys.argv[2])\n"
             "if sys.argv[1] not in (data.get('packages') or {}):\n"
-            "    print('NOTFOUND'); sys.exit(1)\n"
+            "    print('NOTFOUND'); sys.exit(4)\n"
             "removed = remove_omni_package(sys.argv[1], db=sys.argv[2], execute_scriptlets=True)\n"
             "print(f'Removed Omni-native package {sys.argv[1]} ({len(removed)} path(s)).')\n"
         )
@@ -2007,6 +2008,9 @@ def _remove_omni_native_package(name: str) -> Optional[int]:
                 _omni_package_parent(),
             ]
         )
+        if p.returncode == 4:
+            # Not in the system DB after all; let converted-install removal run.
+            return None
         return p.returncode
     return None
 
@@ -2737,18 +2741,30 @@ def cmd_remove(args: argparse.Namespace) -> int:
         print("\nUse: omni remove <name>  or  omni remove -U recent")
         return 0
 
+    native_rc: Optional[int] = None
     if target and not recent:
         native_rc = _remove_omni_native_package(target)
-        if native_rc is not None:
-            return native_rc
 
     try:
         ok, msg = remove_install(target or "", recent=recent)
     except RuntimeError as e:
+        if native_rc == 0:
+            print(f"[omni] Warning: {e}", file=sys.stderr)
+            return 0
         print(e)
         return 1
+    if ok:
+        print(msg)
+        return 0
+    if native_rc == 0 and msg.startswith("No tracked"):
+        # Native removal succeeded and there was no converted record.
+        return 0
+    if native_rc is not None and native_rc != 0:
+        if msg and not msg.startswith("No tracked"):
+            print(msg)
+        return native_rc
     print(msg)
-    return 0 if ok else 1
+    return 1
 
 
 def cmd_mappings(args: argparse.Namespace) -> int:
@@ -3055,6 +3071,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 130
     except BrokenPipeError:
         return 0
-    except RuntimeError as e:
+    except (RuntimeError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1

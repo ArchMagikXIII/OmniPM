@@ -316,35 +316,137 @@ def _provide_name(prov: str) -> str:
     return str(prov).strip().split("=", 1)[0].strip()
 
 
-def check_dependencies(meta: Dict[str, Any], db: Optional[Dict[str, Any]] = None) -> List[str]:
-    """Return dependencies not provided by installed Omni packages."""
+_HOST_MANAGER_AUTO = object()
+
+
+def _host_satisfies(dep: str, manager: Optional[str]) -> bool:
+    """Best-effort check whether the host package manager satisfies ``dep``."""
+    if not manager or not dep:
+        return False
+    try:
+        if manager in ("pacman", "yay", "paru"):
+            if not _which("pacman"):
+                return False
+            p = subprocess.run(["pacman", "-T", dep], capture_output=True, text=True)
+            return p.returncode == 0
+        if manager in ("apt", "apt-get"):
+            if not _which("dpkg-query"):
+                return False
+            p = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Status}", _dep_name(dep)], capture_output=True, text=True
+            )
+            return p.returncode == 0 and "installed" in (p.stdout or "")
+        if manager in ("dnf", "yum", "zypper"):
+            if not _which("rpm"):
+                return False
+            p = subprocess.run(
+                ["rpm", "-q", "--whatprovides", dep], capture_output=True, text=True
+            )
+            return p.returncode == 0
+        if manager == "xbps-install":
+            if not _which("xbps-query"):
+                return False
+            p = subprocess.run(
+                ["xbps-query", "-S", _dep_name(dep)], capture_output=True, text=True
+            )
+            return p.returncode == 0
+        if manager == "apk":
+            if not _which("apk"):
+                return False
+            p = subprocess.run(["apk", "info", "-e", _dep_name(dep)], capture_output=True, text=True)
+            return p.returncode == 0
+    except Exception:
+        return False
+    return False
+
+
+def _load_base_provides(db_file: str, data: Dict[str, Any]) -> set:
+    """Return base-system names from the DB and a base-provides sidecar."""
+    provided = set()
+    for item in data.get("base_provides") or []:
+        if isinstance(item, str) and item.strip():
+            provided.add(_provide_name(item))
+    sidecar = os.path.join(os.path.dirname(db_file), "base-provides.json")
+    try:
+        if os.path.isfile(sidecar):
+            with open(sidecar, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            items = raw.get("provides") if isinstance(raw, dict) else raw
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, str) and item.strip():
+                        provided.add(_provide_name(item))
+    except (OSError, ValueError):
+        pass
+    return provided
+
+
+def check_dependencies(
+    meta: Dict[str, Any],
+    db: Optional[Dict[str, Any]] = None,
+    host_manager: Any = _HOST_MANAGER_AUTO,
+    base_provides: Optional[set] = None,
+) -> List[str]:
+    """Return dependencies not satisfied by installed packages or the base system."""
     data = db if db is not None else load_db()
     packages = data.get("packages") or {}
-    provided = set()
+    provided = set(base_provides or ())
     for pkg_name, pkg in packages.items():
         provided.add(str(pkg_name))
         for prov in pkg.get("provides") or []:
             provided.add(_provide_name(prov))
-    provided.add(str(meta.get("name") or ""))
-    for prov in meta.get("provides") or []:
-        provided.add(_provide_name(prov))
+    manager = host_manager
+    if manager is _HOST_MANAGER_AUTO:
+        try:
+            from .detect import detect_system
+
+            manager = detect_system().primary_manager
+        except Exception:
+            manager = None
     missing: List[str] = []
     for dep in meta.get("deps") or []:
         dep_name = _dep_name(dep)
-        if dep_name and dep_name not in provided:
-            missing.append(str(dep))
+        if not dep_name or dep_name in provided:
+            continue
+        if manager and _host_satisfies(str(dep), str(manager)):
+            continue
+        missing.append(str(dep))
     return missing
 
 
-def _run_scriptlet(body: Optional[str], cwd: str = "/") -> None:
+def _scriptlet_args(kind: str, version: str, old_version: str) -> List[str]:
+    """Return pacman-style scriptlet arguments ($1/$2) for ``kind``."""
+    if kind in ("pre_install", "post_install"):
+        return [str(version)]
+    if kind in ("pre_upgrade", "post_upgrade"):
+        return [str(version), str(old_version or "")]
+    if kind in ("pre_remove", "post_remove"):
+        return [str(old_version or version)]
+    return []
+
+
+def _run_scriptlet(
+    body: Optional[str],
+    cwd: str = "/",
+    args: Optional[List[str]] = None,
+    name: str = "scriptlet",
+) -> bool:
+    """Run a stored scriptlet body inside a shell function with version args."""
     if not body or not str(body).strip():
-        return
-    p = subprocess.run(["/bin/sh", "-c", str(body)], cwd=cwd or "/", check=False)
+        return True
+    script = "omni_scriptlet() {\n" + str(body).rstrip() + "\n}\nomni_scriptlet \"$@\"\n"
+    p = subprocess.run(
+        ["/bin/sh", "-c", script, f"omni-{name}", *(str(a) for a in (args or []))],
+        cwd=cwd or "/",
+        check=False,
+    )
     if p.returncode != 0:
         print(
-            f"[omni] Warning: Omni scriptlet exited with status {p.returncode}.",
+            f"[omni] Warning: Omni {name} scriptlet exited with status {p.returncode}.",
             file=sys.stderr,
         )
+        return False
+    return True
 
 
 def _verify_extracted_payload(td: str, entries: List[Dict[str, Any]]) -> None:
@@ -562,10 +664,12 @@ def install_omni_package(
     issues = check_conflicts(meta, data, force=force, root=root_real)
     if issues:
         raise RuntimeError("Refusing to install Omni package: " + "; ".join(issues))
-    missing_deps = check_dependencies(meta, data)
+    base_provides = _load_base_provides(db_file, data)
+    missing_deps = check_dependencies(meta, data, base_provides=base_provides)
     if missing_deps:
         print(
-            "[omni] Warning: dependencies not satisfied by installed Omni packages: "
+            "[omni] Warning: dependencies not satisfied by installed Omni packages, "
+            "the host package manager, or base-system provides: "
             + ", ".join(missing_deps),
             file=sys.stderr,
         )
@@ -582,9 +686,16 @@ def install_omni_package(
         if os.path.lexists(meta_file):
             os.remove(meta_file)
         _verify_extracted_payload(td, entries)
+        old_version = str(old_record.get("version") or "") if old_record else ""
         if can_run_scriptlets:
             pre_key = "pre_upgrade" if old_record else "pre_install"
-            _run_scriptlet(scriptlets.get(pre_key), cwd=root_real)
+            if not _run_scriptlet(
+                scriptlets.get(pre_key),
+                cwd=root_real,
+                args=_scriptlet_args(pre_key, str(meta["version"]), old_version),
+                name=pre_key,
+            ):
+                raise RuntimeError(f"Omni {pre_key} scriptlet failed; install aborted.")
         os.makedirs(root_real, exist_ok=True)
         dir_entries = [e for e in entries if e.get("type") == "directory"]
         other_entries = [e for e in entries if e.get("type") != "directory"]
@@ -644,6 +755,15 @@ def install_omni_package(
                 "root": root_real,
                 "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
+            if can_run_scriptlets:
+                post_key = "post_upgrade" if old_record else "post_install"
+                if not _run_scriptlet(
+                    scriptlets.get(post_key),
+                    cwd=root_real,
+                    args=_scriptlet_args(post_key, str(meta["version"]), old_version),
+                    name=post_key,
+                ):
+                    raise RuntimeError(f"Omni {post_key} scriptlet failed; install rolled back.")
             save_db(data, db_file)
         except Exception:
             _rollback(installed, backups, created_dirs)
@@ -667,9 +787,6 @@ def install_omni_package(
         ):
             if str(old_entry.get("path") or "") not in new_paths:
                 _remove_recorded_file(old_entry, root_real, [])
-    if can_run_scriptlets:
-        post_key = "post_upgrade" if old_record else "post_install"
-        _run_scriptlet(scriptlets.get(post_key), cwd=root_real)
     return [str(e.get("path") or "") for e in entries]
 
 
@@ -691,8 +808,15 @@ def remove_omni_package(
     root_real = os.path.realpath(os.path.abspath(root))
     scriptlets = record.get("scriptlets") or {}
     can_run_scriptlets = execute_scriptlets and root_real == os.sep
+    old_version = str(record.get("version") or "")
     if can_run_scriptlets:
-        _run_scriptlet(scriptlets.get("pre_remove"), cwd=root_real)
+        if not _run_scriptlet(
+            scriptlets.get("pre_remove"),
+            cwd=root_real,
+            args=_scriptlet_args("pre_remove", old_version, old_version),
+            name="pre_remove",
+        ):
+            raise RuntimeError("Omni pre_remove scriptlet failed; removal aborted.")
     removed: List[str] = []
     entries = list(record.get("files") or [])
     for entry in entries:
@@ -708,7 +832,13 @@ def remove_omni_package(
     data["packages"].pop(name, None)
     save_db(data, db_file)
     if can_run_scriptlets:
-        _run_scriptlet(scriptlets.get("post_remove"), cwd=root_real)
+        if not _run_scriptlet(
+            scriptlets.get("post_remove"),
+            cwd=root_real,
+            args=_scriptlet_args("post_remove", old_version, old_version),
+            name="post_remove",
+        ):
+            raise RuntimeError("Omni post_remove scriptlet failed.")
     return removed
 
 

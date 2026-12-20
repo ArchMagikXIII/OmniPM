@@ -277,6 +277,129 @@ class NativeFormatTests(unittest.TestCase):
             self.assertFalse((dest_root / "usr/bin/hello").exists())
             self.assertEqual(native.load_db(db)["packages"], {})
 
+    def test_scriptlet_runs_in_function_with_version_args(self):
+        with tempfile.TemporaryDirectory() as td:
+            marker = Path(td) / "out"
+            body = (
+                'local first="$1"\n'
+                'local second="$2"\n'
+                'printf "%s|%s" "$first" "$second" > "$3"\n'
+                "return 0\n"
+            )
+            ok = native._run_scriptlet(
+                body, cwd=td, args=["2.0-1", "1.0-1", str(marker)], name="post_upgrade"
+            )
+            self.assertTrue(ok)
+            self.assertEqual(marker.read_text(), "2.0-1|1.0-1")
+            self.assertEqual(native._scriptlet_args("post_install", "1.0-1", ""), ["1.0-1"])
+            self.assertEqual(
+                native._scriptlet_args("pre_upgrade", "2.0-1", "1.0-1"), ["2.0-1", "1.0-1"]
+            )
+            self.assertEqual(native._scriptlet_args("post_remove", "0", "1.0-1"), ["1.0-1"])
+
+    def test_failed_scriptlet_returns_false_and_warns(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok = native._run_scriptlet("exit 3\n", cwd="/", name="post_install")
+        self.assertFalse(ok)
+        self.assertIn("post_install scriptlet exited with status 3", err.getvalue())
+
+    def test_check_dependencies_uses_other_providers_host_and_base(self):
+        meta = {
+            "name": "app",
+            "provides": ["libapp=1"],
+            "deps": ["libapp", "glibc", "openssl>=3.0"],
+        }
+        db = {"packages": {"other": {"provides": ["openssl=3.1"]}}}
+        self.assertEqual(
+            native.check_dependencies(meta, db, host_manager=""), ["libapp", "glibc"]
+        )
+        with mock.patch.object(
+            native, "_host_satisfies", side_effect=lambda dep, mgr: dep.startswith("glibc")
+        ):
+            self.assertEqual(
+                native.check_dependencies(meta, db, host_manager="pacman"), ["libapp"]
+            )
+        self.assertEqual(
+            native.check_dependencies(
+                meta, db, host_manager="", base_provides={"libapp", "glibc"}
+            ),
+            [],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            sidecar = Path(td) / "base-provides.json"
+            sidecar.write_text('{"provides": ["glibc=2.0", "zlib"]}', encoding="utf-8")
+            provided = native._load_base_provides(
+                str(Path(td) / "installed-db.json"), {"base_provides": ["libc"]}
+            )
+            self.assertEqual(provided, {"libc", "glibc", "zlib"})
+
+    def test_cli_remove_falls_back_when_system_db_unreadable(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            user_db = str(root / "user-db.json")
+            system_db = str(root / "system-db.json")
+            calls = []
+
+            def fake_load_db(path):
+                if path == system_db:
+                    raise PermissionError("denied")
+                return {"format_version": 1, "packages": {}}
+
+            def fake_remove_install(target, recent=False):
+                calls.append((target, recent))
+                return True, "Removed converted package 'hello'."
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(native, "db_path", return_value=user_db),
+                mock.patch.object(native, "system_db_path", return_value=system_db),
+                mock.patch.object(native, "load_db", side_effect=fake_load_db),
+                mock.patch.object(cli_module.os, "geteuid", return_value=1000),
+                mock.patch.object(cli_module.shutil, "which", return_value="/usr/bin/sudo"),
+                mock.patch.object(
+                    cli_module.subprocess, "run", return_value=mock.Mock(returncode=4)
+                ),
+                mock.patch("omni.bridge.remove_install", side_effect=fake_remove_install),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = cli_module.main(["remove", "hello"])
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertEqual(calls, [("hello", False)])
+            self.assertIn("Removed converted", buf.getvalue())
+
+    def test_cli_remove_removes_native_and_converted_records(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            (stage / "usr/bin").mkdir(parents=True)
+            (stage / "usr/bin/hello").write_text("hi\n")
+            pkg = native.build_omni_package(
+                str(stage), str(root / "out"), name="hello", version="1.0-1"
+            )
+            dest_root = root / "system"
+            dest_root.mkdir()
+            db = str(root / "db.json")
+            native.install_omni_package(pkg, root=str(dest_root), db=db)
+            buf = io.StringIO()
+            with (
+                mock.patch.object(native, "db_path", return_value=db),
+                mock.patch.object(
+                    native, "system_db_path", return_value=str(root / "system-db.json")
+                ),
+                mock.patch(
+                    "omni.bridge.remove_install",
+                    return_value=(True, "Removed converted package 'hello'."),
+                ),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = cli_module.main(["remove", "hello"])
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertEqual(native.load_db(db)["packages"], {})
+            self.assertFalse((dest_root / "usr/bin/hello").exists())
+            self.assertIn("Removed Omni-native package hello", buf.getvalue())
+            self.assertIn("Removed converted package 'hello'", buf.getvalue())
+
     def test_invalid_metadata_rejected(self):
         with self.assertRaises(ValueError):
             native.build_omni_package("/nonexistent", "/tmp", name="", version="1")
