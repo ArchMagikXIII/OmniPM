@@ -150,6 +150,18 @@ def test_newest_version_wins(tmp_path):
     assert (root / "usr/lib/liby.so").read_bytes() == b"new"
 
 
+def test_force_reinstall_same_version(tmp_path):
+    root = _root_with_repo(tmp_path)
+    repo = Path((root / "etc/omni/repos.conf").read_text().strip())
+    _make_pkg(repo, "libz", "1.0", files={"usr/lib/libz.so": b"x"})
+    assert omnios.install_packages(["libz"], root=root) == 0
+    # Same version again: no-op without force, reinstalls with force.
+    assert omnios.install_packages(["libz"], root=root) == 0
+    (root / "usr/lib/libz.so").write_bytes(b"corrupt")
+    assert omnios.install_packages(["libz"], root=root, force=True) == 0
+    assert (root / "usr/lib/libz.so").read_bytes() == b"x"
+
+
 def test_detect_omnios(monkeypatch):
     from omni import detect
     info = detect._family_from("omnios", ["arch"], ["omni"])

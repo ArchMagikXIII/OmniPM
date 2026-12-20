@@ -606,7 +606,8 @@ def cmd_install(args: argparse.Namespace) -> int:
                 return 0
         return _omni_install([args.package],
                              root=_P(getattr(args, "root", None) or "/"),
-                             dry_run=bool(args.dry_run))
+                             dry_run=bool(args.dry_run),
+                             force=bool(getattr(args, "force", False)))
 
     # Foreign package input (.deb/.rpm/.xbps): convert to a native Arch
     # package and install it through pacman (on Arch hosts).
@@ -2483,6 +2484,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--aur", action="store_true", help="Fetch this package from the AUR by name and build/install it from source")
     i.add_argument("--out", help="Output directory for converted .deb packages")
     i.add_argument("--root", help="Install into this root prefix (OmniOS native backend, e.g. Calamares target)")
+    i.add_argument("--force", action="store_true", help="OmniOS: reinstall even if the same version is installed")
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
     i.add_argument("--system", action="store_true", help="Use system-wide install for source-build fallback (may use sudo)")
     i.add_argument("--json", action="store_true", help="Output JSON (does not execute install)")

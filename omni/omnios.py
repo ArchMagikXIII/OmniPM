@@ -230,7 +230,7 @@ def _ver_key(version: object) -> tuple:
     return tuple(parts) + (0,) * (6 - len(parts)) if len(parts) < 6 else tuple(parts)
 
 
-def resolve(names: List[str], root: Path = Path("/")) -> List[Dict[str, object]]:
+def resolve(names: List[str], root: Path = Path("/"), force: bool = False) -> List[Dict[str, object]]:
     """Topologically ordered install plan (deps first). Raises KeyError."""
     db = load_db(root)
     by_name: Dict[str, Dict[str, object]] = {}
@@ -250,7 +250,7 @@ def resolve(names: List[str], root: Path = Path("/")) -> List[Dict[str, object]]
         if name in seen:
             return
         info = by_name.get(name)
-        if name in db and name not in chain:
+        if name in db and name not in chain and not force:
             # Already installed: skip only when the installed version is
             # the repo version (or no repo version exists, i.e. a base
             # package like systemd). Base seeds use version "base", so a
@@ -328,11 +328,12 @@ def _safe_members(tf: tarfile.TarFile, root: Path) -> List[tarfile.TarInfo]:
     return out
 
 
-def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False) -> int:
+def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False,
+                     force: bool = False) -> int:
     """Resolve and install packages. Returns a process-style exit code."""
     root = Path(root)
     try:
-        plan = resolve(names, root)
+        plan = resolve(names, root, force=force)
     except KeyError as e:
         print(str(e))
         return 1
