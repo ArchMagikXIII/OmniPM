@@ -4194,6 +4194,21 @@ _RPM_SONAME_DEP = {
     "libkrb5support": "krb5",
     "libldap": "libldap",
     "liblber": "libldap",
+    "libp11-kit": "libp11-kit",
+    "libnettle": "nettle",
+    "libhogweed": "nettle",
+    "libgmp": "gmp",
+    "libgmpxx": "gmp",
+    "libunistring": "libunistring",
+    "libpsl": "libpsl",
+    "libsasl2": "libsasl",
+    "libverto": "libverto",
+    "libkeyutils": "keyutils",
+    "libcom_err": "e2fsprogs",
+    "libss": "e2fsprogs",
+    "libe2p": "e2fsprogs",
+    "libext2fs": "e2fsprogs",
+    "liblmdb": "lmdb",
 }
 
 
@@ -5177,6 +5192,17 @@ ARCH_TO_DEB_DEP = {
     "libssh2": "libssh2-1",
     "krb5": "libkrb5-3",
     "libldap": "libldap2",
+    "libp11-kit": "libp11-kit0",
+    "p11-kit": "p11-kit",
+    "nettle": "libnettle8",
+    "gmp": "libgmp10",
+    "libunistring": "libunistring5",
+    "libpsl": "libpsl5",
+    "libsasl": "libsasl2-2",
+    "libverto": "libverto1",
+    "keyutils": "keyutils",
+    "e2fsprogs": "e2fsprogs",
+    "lmdb": "lmdb-utils",
 }
 
 # Debian splits some Arch sonames into separate packages. This map overrides
@@ -5196,6 +5222,14 @@ _ARCH_SONAME_TO_DEB_OVERRIDE = {
     "libkdb_ldap": "krb5-kdc-ldap",
     "libkrad": "libkrad0",
     "libkrb5support": "libkrb5support0",
+    "libhogweed": "libhogweed6",
+    "libgmpxx": "libgmpxx4ldbl",
+    "libkeyutils": "libkeyutils1",
+    "libcom_err": "libcom-err2",
+    "libss": "libss2",
+    "libe2p": "libext2fs2",
+    "libext2fs": "libext2fs2",
+    "liblmdb": "liblmdb0",
 }
 
 _ARCH_SONAME_RE = re.compile(r"^(.+?)\.so(?:\.[0-9][0-9.]*)?$", re.IGNORECASE)
@@ -5750,12 +5784,30 @@ ARCH_TO_RPM_DEP = {
     "libssh2": "libssh2",
     "krb5": "krb5-libs",
     "libldap": "openldap",
+    "libp11-kit": "p11-kit",
+    "p11-kit": "p11-kit",
+    "nettle": "nettle",
+    "gmp": "gmp",
+    "libunistring": "libunistring",
+    "libpsl": "libpsl",
+    "libsasl": "cyrus-sasl-lib",
+    "libverto": "libverto",
+    "keyutils": "keyutils",
+    "e2fsprogs": "e2fsprogs",
+    "lmdb": "lmdb",
 }
 
 # Fedora splits some Arch sonames into separate packages. This map overrides
 # the ARCH_TO_RPM_DEP lookup for those sonames.
 _ARCH_SONAME_TO_RPM_OVERRIDE = {
     "libgnutlsxx": "gnutls-c++",
+    "libgmpxx": "gmp-c++",
+    "libkeyutils": "keyutils-libs",
+    "libcom_err": "libcom_err",
+    "libss": "libss",
+    "libe2p": "e2fsprogs-libs",
+    "libext2fs": "e2fsprogs-libs",
+    "liblmdb": "lmdb-libs",
 }
 
 _ARCH_TO_RPM_ARCH = {
@@ -6421,6 +6473,18 @@ VOID_TO_ARCH_DEP = {
     "libssh2": "libssh2",
     "mit-krb5-libs": "krb5",
     "libldap": "libldap",
+    "p11-kit": "p11-kit",
+    "nettle": "nettle",
+    "gmp": "gmp",
+    "gmpxx": "gmp",
+    "libunistring": "libunistring",
+    "libpsl": "libpsl",
+    "libsasl": "libsasl",
+    "keyutils": "keyutils",
+    "libkeyutils": "keyutils",
+    "e2fsprogs": "e2fsprogs",
+    "e2fsprogs-libs": "e2fsprogs",
+    "lmdb": "lmdb",
 }
 
 ARCH_TO_VOID_DEP = {
@@ -6518,6 +6582,17 @@ ARCH_TO_VOID_DEP = {
     "libssh2": "libssh2",
     "krb5": "mit-krb5-libs",
     "libldap": "libldap",
+    "libp11-kit": "p11-kit",
+    "p11-kit": "p11-kit",
+    "nettle": "nettle",
+    "gmp": "gmp",
+    "libunistring": "libunistring",
+    "libpsl": "libpsl",
+    "libsasl": "libsasl",
+    "libverto": "mit-krb5-libs",
+    "keyutils": "keyutils",
+    "e2fsprogs": "e2fsprogs",
+    "lmdb": "lmdb",
 }
 
 
@@ -6645,6 +6720,21 @@ SONAME_TO_VOID_DEP = {
     "libkrb5support": "mit-krb5-libs",
     "libldap": "libldap",
     "liblber": "libldap",
+    "libp11-kit": "p11-kit",
+    "libnettle": "nettle",
+    "libhogweed": "nettle",
+    "libgmp": "gmp",
+    "libgmpxx": "gmpxx",
+    "libunistring": "libunistring",
+    "libpsl": "libpsl",
+    "libsasl2": "libsasl",
+    "libverto": "mit-krb5-libs",
+    "libkeyutils": "libkeyutils",
+    "libcom_err": "e2fsprogs-libs",
+    "libss": "e2fsprogs-libs",
+    "libe2p": "e2fsprogs-libs",
+    "libext2fs": "e2fsprogs-libs",
+    "liblmdb": "lmdb",
 }
 
 
@@ -6747,6 +6837,21 @@ VOID_SONAME_TO_ARCH_DEP = {
     "libkrb5support": "krb5",
     "libldap": "libldap",
     "liblber": "libldap",
+    "libp11-kit": "libp11-kit",
+    "libnettle": "nettle",
+    "libhogweed": "nettle",
+    "libgmp": "gmp",
+    "libgmpxx": "gmp",
+    "libunistring": "libunistring",
+    "libpsl": "libpsl",
+    "libsasl2": "libsasl",
+    "libverto": "libverto",
+    "libkeyutils": "keyutils",
+    "libcom_err": "e2fsprogs",
+    "libss": "e2fsprogs",
+    "libe2p": "e2fsprogs",
+    "libext2fs": "e2fsprogs",
+    "liblmdb": "lmdb",
 }
 
 

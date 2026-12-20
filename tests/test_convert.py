@@ -2662,6 +2662,84 @@ class TestConvertArchToDeb(unittest.TestCase):
                     convert_module._map_arch_to_deb_name(soname, {}), provider
                 )
 
+    def test_arch_p11_nettle_gmp_e2fs_lmdb_sonames_map_to_debian_provider(self):
+        expected_packages = {
+            "libp11-kit": "libp11-kit0",
+            "p11-kit": "p11-kit",
+            "nettle": "libnettle8",
+            "gmp": "libgmp10",
+            "libunistring": "libunistring5",
+            "libpsl": "libpsl5",
+            "libsasl": "libsasl2-2",
+            "libverto": "libverto1",
+            "keyutils": "keyutils",
+            "e2fsprogs": "e2fsprogs",
+            "lmdb": "lmdb-utils",
+        }
+        for arch_name, deb_name in expected_packages.items():
+            with self.subTest(arch_name=arch_name):
+                self.assertEqual(
+                    convert_module._map_arch_to_deb_name(arch_name, {}), deb_name
+                )
+        expected_sonames = {
+            "libp11-kit.so.0": "libp11-kit0",
+            "libnettle.so.9": "libnettle8",
+            "libhogweed.so.7": "libhogweed6",
+            "libgmp.so.10": "libgmp10",
+            "libgmpxx.so.4": "libgmpxx4ldbl",
+            "libunistring.so.5": "libunistring5",
+            "libpsl.so.5": "libpsl5",
+            "libsasl2.so.3": "libsasl2-2",
+            "libverto.so.1": "libverto1",
+            "libkeyutils.so.1": "libkeyutils1",
+            "libcom_err.so.2": "libcom-err2",
+            "libss.so.2": "libss2",
+            "libe2p.so.2": "libext2fs2",
+            "libext2fs.so.2": "libext2fs2",
+            "liblmdb.so.0": "liblmdb0",
+        }
+        for soname, provider in expected_sonames.items():
+            with self.subTest(soname=soname):
+                self.assertEqual(
+                    convert_module._map_arch_to_deb_name(soname, {}), provider
+                )
+        deps = convert_module._map_arch_dependency_field(
+            [
+                "libp11-kit.so=0-64",
+                "libnettle.so=9-64",
+                "libhogweed.so=7-64",
+                "libgmp.so=10-64",
+                "libgmpxx.so=4-64",
+                "libunistring.so=5-64",
+                "libpsl.so=5-64",
+                "libsasl2.so=3-64",
+                "libverto.so=1-64",
+                "libkeyutils.so=1-64",
+                "libcom_err.so=2-64",
+                "libss.so=2-64",
+                "liblmdb.so=0-64",
+            ],
+            {},
+        )
+        self.assertEqual(
+            deps,
+            [
+                "libp11-kit0",
+                "libnettle8",
+                "libhogweed6",
+                "libgmp10",
+                "libgmpxx4ldbl",
+                "libunistring5",
+                "libpsl5",
+                "libsasl2-2",
+                "libverto1",
+                "libkeyutils1",
+                "libcom-err2",
+                "libss2",
+                "liblmdb0",
+            ],
+        )
+
     def test_arch_soname_dependencies_map_to_provider(self):
         deps = convert_module._map_arch_dependency_field(
             [
@@ -2823,11 +2901,43 @@ class TestConvertArchToRpm(unittest.TestCase):
             "libgssapi_krb5.so=2-64": "krb5-libs",
             "libldap.so=2-64": "openldap",
             "liblber.so=2-64": "openldap",
+            "libp11-kit.so=0-64": "p11-kit",
+            "libnettle.so=9-64": "nettle",
+            "libhogweed.so=7-64": "nettle",
+            "libgmp.so=10-64": "gmp",
+            "libgmpxx.so=4-64": "gmp-c++",
+            "libunistring.so=5-64": "libunistring",
+            "libpsl.so=5-64": "libpsl",
+            "libsasl2.so=3-64": "cyrus-sasl-lib",
+            "libverto.so=1-64": "libverto",
+            "libkeyutils.so=1-64": "keyutils-libs",
+            "libcom_err.so=2-64": "libcom_err",
+            "libss.so=2-64": "libss",
+            "libe2p.so=2-64": "e2fsprogs-libs",
+            "libext2fs.so=2-64": "e2fsprogs-libs",
+            "liblmdb.so=0-64": "lmdb-libs",
         }
         for soname, rpm_name in deps.items():
             with self.subTest(soname=soname):
                 self.assertEqual(
                     convert_module._map_arch_to_rpm_dep(soname, {}),
+                    (rpm_name, 0, ""),
+                )
+        for arch_name, rpm_name in {
+            "p11-kit": "p11-kit",
+            "nettle": "nettle",
+            "gmp": "gmp",
+            "libunistring": "libunistring",
+            "libpsl": "libpsl",
+            "libsasl": "cyrus-sasl-lib",
+            "libverto": "libverto",
+            "keyutils": "keyutils",
+            "e2fsprogs": "e2fsprogs",
+            "lmdb": "lmdb",
+        }.items():
+            with self.subTest(arch_name=arch_name):
+                self.assertEqual(
+                    convert_module._map_arch_to_rpm_dep(arch_name, {}),
                     (rpm_name, 0, ""),
                 )
         self.assertEqual(
@@ -3332,7 +3442,7 @@ class TestConvertXbps(unittest.TestCase):
                     "url": "https://example.com/test-pkg",
                     "license": "MIT",
                     "arch": "x86_64",
-                    "depend": ["glibc>=2.39", "ncurses", "openssl", "libcrypto.so=4-64", "libauparse.so=0-64"],
+                    "depend": ["glibc>=2.39", "ncurses", "openssl", "libcrypto.so=4-64", "libauparse.so=0-64", "liblmdb.so=0-64"],
                     "provides": ["test-pkg-virtual", "libcrypto.so=4-64"],
                 },
                 {
@@ -3363,6 +3473,7 @@ class TestConvertXbps(unittest.TestCase):
             self.assertTrue(any(d.startswith("ncurses-libs") for d in props["run_depends"]))
             self.assertTrue(any(d.startswith("openssl") for d in props["run_depends"]))
             self.assertTrue(any(d.startswith("libauparse") for d in props["run_depends"]))
+            self.assertTrue(any(d.startswith("lmdb") for d in props["run_depends"]))
             self.assertFalse(any(".so" in d for d in props["run_depends"]))
             self.assertTrue(any(p.startswith("test-pkg-virtual") for p in props.get("provides", [])))
             self.assertFalse(any(".so" in p for p in props.get("provides", [])))
@@ -3438,6 +3549,17 @@ class TestConvertXbps(unittest.TestCase):
             "libssh2": "libssh2",
             "krb5": "mit-krb5-libs",
             "libldap": "libldap",
+            "libp11-kit": "p11-kit",
+            "p11-kit": "p11-kit",
+            "nettle": "nettle",
+            "gmp": "gmp",
+            "libunistring": "libunistring",
+            "libpsl": "libpsl",
+            "libsasl": "libsasl",
+            "libverto": "mit-krb5-libs",
+            "keyutils": "keyutils",
+            "e2fsprogs": "e2fsprogs",
+            "lmdb": "lmdb",
         }
         for arch_name, void_name in expected.items():
             with self.subTest(arch_name=arch_name):
@@ -3521,6 +3643,21 @@ class TestConvertXbps(unittest.TestCase):
             "libkrb5support": "mit-krb5-libs",
             "libldap": "libldap",
             "liblber": "libldap",
+            "libp11-kit": "p11-kit",
+            "libnettle": "nettle",
+            "libhogweed": "nettle",
+            "libgmp": "gmp",
+            "libgmpxx": "gmpxx",
+            "libunistring": "libunistring",
+            "libpsl": "libpsl",
+            "libsasl2": "libsasl",
+            "libverto": "mit-krb5-libs",
+            "libkeyutils": "libkeyutils",
+            "libcom_err": "e2fsprogs-libs",
+            "libss": "e2fsprogs-libs",
+            "libe2p": "e2fsprogs-libs",
+            "libext2fs": "e2fsprogs-libs",
+            "liblmdb": "lmdb",
         }
         for soname, void_name in expected.items():
             with self.subTest(soname=soname):
@@ -3585,6 +3722,18 @@ class TestConvertXbps(unittest.TestCase):
             "libssh2": "libssh2",
             "mit-krb5-libs": "krb5",
             "libldap": "libldap",
+            "p11-kit": "p11-kit",
+            "nettle": "nettle",
+            "gmp": "gmp",
+            "gmpxx": "gmp",
+            "libunistring": "libunistring",
+            "libpsl": "libpsl",
+            "libsasl": "libsasl",
+            "keyutils": "keyutils",
+            "libkeyutils": "keyutils",
+            "e2fsprogs": "e2fsprogs",
+            "e2fsprogs-libs": "e2fsprogs",
+            "lmdb": "lmdb",
         }
         for void_name, arch_name in expected.items():
             with self.subTest(void_name=void_name):
@@ -3666,6 +3815,21 @@ class TestConvertXbps(unittest.TestCase):
             "libkrb5support.so.0": "krb5",
             "libldap.so.2": "libldap",
             "liblber.so.2": "libldap",
+            "libp11-kit.so.0": "libp11-kit",
+            "libnettle.so.9": "nettle",
+            "libhogweed.so.7": "nettle",
+            "libgmp.so.10": "gmp",
+            "libgmpxx.so.4": "gmp",
+            "libunistring.so.5": "libunistring",
+            "libpsl.so.5": "libpsl",
+            "libsasl2.so.3": "libsasl",
+            "libverto.so.1": "libverto",
+            "libkeyutils.so.1": "keyutils",
+            "libcom_err.so.2": "e2fsprogs",
+            "libss.so.2": "e2fsprogs",
+            "libe2p.so.2": "e2fsprogs",
+            "libext2fs.so.2": "e2fsprogs",
+            "liblmdb.so.0": "lmdb",
         }
         for soname, arch_name in expected.items():
             with self.subTest(soname=soname):
