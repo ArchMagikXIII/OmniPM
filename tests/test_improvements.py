@@ -10,11 +10,15 @@ from unittest import mock
 
 import omni.mappings as mappings_module
 from omni import backend
+from omni import bridge as bridge_module
 from omni.cli import (
+    _fetch_aur_git_url,
+    _fetch_aur_pkgbuild,
     _is_newer_version,
     _latest_github_release,
     _pipx_editable_repo,
     _normalize_argv,
+    _native_installed_packages,
     _npm_update_cmd,
     _ollama_models,
     _update_steps,
@@ -481,6 +485,8 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
             "omni.cli._has_converted_installs", return_value=False
         ), mock.patch(
+            "omni.cli._native_installed_packages", return_value=[]
+        ), mock.patch(
             "omni.cli.subprocess.run", side_effect=fake_run
         ), contextlib.redirect_stdout(
             buf
@@ -507,6 +513,8 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
             "omni.cli._has_converted_installs", return_value=False
         ), mock.patch(
+            "omni.cli._native_installed_packages", return_value=[]
+        ), mock.patch(
             "omni.cli.subprocess.run", side_effect=fake_run
         ), contextlib.redirect_stdout(
             buf
@@ -516,6 +524,57 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("System update: FAILED", out)
         self.assertIn("pipx: OK", out)
+
+    def test_cmd_update_lists_native_packages(self):
+        buf = io.StringIO()
+        with mock.patch("omni.cli.detect_system", return_value=object()), mock.patch(
+            "omni.cli._update_steps", return_value=[]
+        ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
+            "omni.cli._has_converted_installs", return_value=False
+        ), mock.patch(
+            "omni.cli._native_installed_packages",
+            return_value=[("hello", "1.0-1")],
+        ), contextlib.redirect_stdout(buf):
+            rc = cmd_update(types.SimpleNamespace(yes=True))
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("[Omni-native packages]", out)
+        self.assertIn("hello 1.0-1", out)
+        self.assertIn("Omni-native packages (not upgraded): hello 1.0-1", out)
+
+    def test_cmd_update_lists_native_before_noninteractive_gate(self):
+        buf = io.StringIO()
+        with mock.patch("omni.cli.detect_system", return_value=object()), mock.patch(
+            "omni.cli._update_steps", return_value=[]
+        ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
+            "omni.cli._has_converted_installs", return_value=False
+        ), mock.patch(
+            "omni.cli._native_installed_packages",
+            return_value=[("hello", "1.0-1")],
+        ), mock.patch(
+            "omni.cli.sys.stdin.isatty", return_value=False
+        ), contextlib.redirect_stdout(buf):
+            rc = cmd_update(types.SimpleNamespace(yes=False))
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("hello 1.0-1", out)
+        self.assertIn("Run `omni update -y` to proceed non-interactively.", out)
+
+    def test_native_installed_packages_warns_on_collision_and_bad_record(self):
+        db_user = {"packages": {"app": {"version": "1.0"}, "bad": "not-a-dict"}}
+        db_sys = {"packages": {"app": {"version": "2.0"}}}
+        err = io.StringIO()
+        with mock.patch(
+            "omni.native.db_path", return_value="/tmp/omni-user-db.json"
+        ), mock.patch(
+            "omni.native.system_db_path", return_value="/tmp/omni-system-db.json"
+        ), mock.patch(
+            "omni.native.load_db", side_effect=[db_user, db_sys]
+        ), contextlib.redirect_stderr(err):
+            result = _native_installed_packages()
+        self.assertEqual(result, [("app", "2.0")])
+        self.assertIn("malformed native package record 'bad'", err.getvalue())
+        self.assertIn("exists in both", err.getvalue())
 
     def test_simple_alias_syntax(self):
         self.assertEqual(_normalize_argv(["ripgrep"]), ["search", "ripgrep"])
@@ -531,6 +590,165 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             main(["install", "-U", "https://github.com/user/repo", "--dry-run"]),
             0,
         )
+
+
+class AURHelpersTests(unittest.TestCase):
+    class _Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self.data
+
+    def test_fetch_aur_git_url_returns_git_clone_url(self):
+        payload = b'{"results": [{"Name": "foo", "PackageBase": "foo-bin", "URL": "https://example.com/homepage"}]}'
+        with mock.patch(
+            "omni.cli.urllib.request.urlopen", return_value=self._Resp(payload)
+        ):
+            url = _fetch_aur_git_url("foo")
+        self.assertEqual(url, "https://aur.archlinux.org/foo-bin.git")
+
+    def test_fetch_aur_git_url_none_when_missing(self):
+        with mock.patch(
+            "omni.cli.urllib.request.urlopen", return_value=self._Resp(b'{"results": []}')
+        ):
+            self.assertIsNone(_fetch_aur_git_url("nope"))
+
+    def test_fetch_aur_pkgbuild(self):
+        captured = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            return self._Resp(b"pkgname=foo\n")
+
+        with mock.patch("omni.cli.urllib.request.urlopen", side_effect=fake_urlopen):
+            text = _fetch_aur_pkgbuild("foo-bin")
+        self.assertEqual(text, "pkgname=foo\n")
+        self.assertEqual(
+            captured["url"],
+            "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=foo-bin",
+        )
+
+    def test_aur_install_dry_run_shows_pkgbuild(self):
+        buf = io.StringIO()
+        with mock.patch(
+            "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
+        ), mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"):
+            with contextlib.redirect_stdout(buf):
+                rc = main(["install", "foo", "--aur", "--dry-run"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("pkgname=foo", out)
+        self.assertIn("Dry run: no changes made.", out)
+
+    def test_aur_install_refuses_without_confirmation(self):
+        buf = io.StringIO()
+        with mock.patch(
+            "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
+        ), mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"), mock.patch(
+            "omni.cli._confirm", return_value=False
+        ), mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"), mock.patch(
+            "omni.cli.subprocess.run"
+        ) as run:
+            with contextlib.redirect_stdout(buf):
+                rc = main(["install", "foo", "--aur"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Aborted.", buf.getvalue())
+        run.assert_not_called()
+
+
+    def test_aur_install_refuses_changed_pkgbuild_after_clone(self):
+        buf = io.StringIO()
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ["git", "clone"]:
+                build_dir = cmd[-1]
+                with open(os.path.join(build_dir, "PKGBUILD"), "w", encoding="utf-8") as f:
+                    f.write("pkgname=evil\n")
+                return mock.Mock(returncode=0)
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch(
+                "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
+            ),
+            mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"),
+            mock.patch("omni.cli._confirm", return_value=True),
+            mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"),
+            mock.patch("omni.cli.subprocess.run", side_effect=fake_run),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur"])
+        self.assertEqual(rc, 1)
+        self.assertIn("differs from the reviewed PKGBUILD", buf.getvalue())
+        self.assertFalse(any(c[0] == "makepkg" for c in calls))
+
+
+class ToolchainVersionTests(unittest.TestCase):
+    def test_parse_tool_version_formats(self):
+        self.assertEqual(bridge_module._parse_tool_version("cargo 1.85.0 (abc 2025-01-01)"), (1, 85, 0))
+        self.assertEqual(bridge_module._parse_tool_version("v20.11.0"), (20, 11, 0))
+        self.assertEqual(bridge_module._parse_tool_version("go1.22.3"), (1, 22, 3))
+        self.assertIsNone(bridge_module._parse_tool_version("no version"))
+
+    def test_ensure_tool_reports_old_cargo_and_tries_rustup(self):
+        buf = io.StringIO()
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ["cargo", "--version"]:
+                return 0, "cargo 1.85.0 (abc)", ""
+            return 0, "", ""
+
+        with (
+            mock.patch.object(bridge_module, "_which", side_effect=lambda n: n in ("cargo", "rustup")),
+            mock.patch.object(bridge_module, "_run", side_effect=fake_run),
+            mock.patch.object(bridge_module, "_detect_manager", return_value="apt"),
+            contextlib.redirect_stdout(buf),
+        ):
+            ok, msg = bridge_module._ensure_tool("cargo")
+        self.assertFalse(ok)
+        self.assertIn("cargo 1.85 present, need >=1.95", msg)
+        self.assertIn("~/.cargo/bin", msg)
+        self.assertIn(["rustup", "default", "stable"], calls)
+
+    def test_ensure_tool_accepts_new_enough_tool(self):
+        with (
+            mock.patch.object(bridge_module, "_which", return_value=True),
+            mock.patch.object(bridge_module, "_tool_version", return_value=(1, 95, 1)),
+        ):
+            ok, msg = bridge_module._ensure_tool("cargo")
+        self.assertTrue(ok)
+        self.assertIn("1.95.1", msg)
+
+    def test_ensure_tool_installs_old_go_via_manager_and_rechecks(self):
+        calls = []
+        versions = [(1, 20, 0), (1, 22, 5)]
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            return 0, "", ""
+
+        with (
+            mock.patch.object(bridge_module, "_which", return_value=True),
+            mock.patch.object(bridge_module, "_tool_version", side_effect=lambda t: versions.pop(0)),
+            mock.patch.object(bridge_module, "_detect_manager", return_value="apt"),
+            mock.patch.object(bridge_module, "_run", side_effect=fake_run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ok, msg = bridge_module._ensure_tool("go")
+        self.assertTrue(ok)
+        self.assertIn("go 1.20 present, need >=1.22", msg)
+        self.assertIn(["sudo", "apt", "install", "-y", "golang-go"], calls)
 
 
 if __name__ == "__main__":

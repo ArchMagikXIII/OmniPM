@@ -16,7 +16,9 @@ from omni import bridge
 from omni import convert as convert_module
 from omni.cli import _is_deb_input, _upgrade_converted_installs, build_parser
 from omni.cli import _is_rpm_input
+from omni.cli import _convert_arch_input
 from omni.convert import (
+    ConvertResult,
     _arch_install_to_deb_scripts,
     _arch_install_to_rpm_scriptlets,
     _arch_install_to_xbps_scripts,
@@ -2861,8 +2863,8 @@ class TestConvertArchToDeb(unittest.TestCase):
         deps = convert_module._map_arch_dependency_field(
             [
                 "openssl",
-                "libcrypto.so=4-64",
-                "libssl.so=4-64",
+                "libcrypto.so=3-64",
+                "libssl.so=3-64",
                 "pcre2",
                 "libpcre2-8.so=0-64",
                 "libunmatched.so=1-64",
@@ -2896,7 +2898,7 @@ class TestConvertArchToDeb(unittest.TestCase):
 class TestConvertArchToRpm(unittest.TestCase):
     def test_arch_soname_dependencies_map_to_provider(self):
         self.assertEqual(
-            convert_module._map_arch_to_rpm_dep("libcrypto.so=4-64", {}),
+            convert_module._map_arch_to_rpm_dep("libcrypto.so=3-64", {}),
             ("openssl", 0, ""),
         )
         self.assertEqual(
@@ -3591,7 +3593,7 @@ class TestConvertXbps(unittest.TestCase):
                     "url": "https://example.com/test-pkg",
                     "license": "MIT",
                     "arch": "x86_64",
-                    "depend": ["glibc>=2.39", "ncurses", "openssl", "libcrypto.so=4-64", "libauparse.so=0-64", "liblmdb.so=0-64"],
+                    "depend": ["glibc>=2.39", "ncurses", "openssl", "libcrypto.so=3-64", "libauparse.so=0-64", "liblmdb.so=0-64"],
                     "provides": ["test-pkg-virtual", "libcrypto.so=4-64"],
                 },
                 {
@@ -4223,13 +4225,13 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         self.assertIn('if [ "$4" = yes ]', install)
         self.assertIn('echo "2"', install)
 
-    def test_deb_quotes_vercmp_substitution_in_tests(self):
+    def test_deb_keeps_vercmp_substitution_unquoted(self):
         bodies = {
             "post_upgrade": 'if [ $(vercmp "$1" "$2") -ne 0 ]; then\n  echo changed\nfi\n'
         }
         scripts, skipped = _arch_install_to_deb_scripts(bodies, "2.0-1")
         self.assertEqual(skipped, [])
-        self.assertIn('if [ "$(vercmp "2.0-1" "$2")" -ne 0 ]; then', scripts["postinst"])
+        self.assertIn('if [ $(vercmp "2.0-1" "$2") -ne 0 ]; then', scripts["postinst"])
 
     def test_deb_vercmp_gets_dpkg_helper_and_bash_shebang(self):
         bodies = {
@@ -4469,6 +4471,53 @@ class DownloadVerificationTests(unittest.TestCase):
             self.assertIn("Checksum mismatch", str(ctx.exception))
             self.assertFalse(os.path.exists(os.path.join(td, "sl.deb")))
 
+    def test_arch_fetch_refuses_missing_digest(self):
+        with tempfile.TemporaryDirectory() as td:
+            convert_module._EXPECTED_SHA256.clear()
+
+            def fake_index(repo, arch):
+                if repo == "extra":
+                    return {"sl": {"filename": "sl-5.05-6-x86_64.pkg.tar.zst", "sha256": ""}}
+                return {}
+
+            with (
+                mock.patch.object(convert_module, "_load_arch_repo_index", side_effect=fake_index),
+                mock.patch.object(convert_module, "_x86_cpu_level", return_value=1),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    fetch_arch_package_by_name("sl", out_dir=td, host_arch="x86_64")
+            self.assertIn("No SHA256 digest", str(ctx.exception))
+
+    def test_direct_url_download_warns_when_digest_missing(self):
+        import contextlib
+
+        payload = b"direct-bytes"
+        with tempfile.TemporaryDirectory() as td:
+            err = io.StringIO()
+            with self._urlopen(payload), contextlib.redirect_stderr(err):
+                path = convert_module._download_file("https://example.invalid/direct.deb", td)
+            self.assertTrue(os.path.exists(path))
+            self.assertIn("no sha256 digest", err.getvalue().lower())
+
+    def test_cli_reports_download_error_without_traceback(self):
+        import contextlib
+        from omni.cli import main
+
+        err = io.StringIO()
+        with (
+            mock.patch(
+                "omni.convert.fetch_debian_package_by_name",
+                side_effect=RuntimeError(
+                    "Checksum mismatch for sl.deb: expected SHA256 a, got b. Download rejected."
+                ),
+            ),
+            contextlib.redirect_stderr(err),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = main(["convert", "--deb", "sl"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Error: Checksum mismatch", err.getvalue())
+
     def test_download_file_rejects_http(self):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(ValueError):
@@ -4594,6 +4643,277 @@ class DownloadVerificationTests(unittest.TestCase):
                     res = fn(url, out_dir=td)
                     self.assertFalse(res.ok)
                     self.assertIn("insecure http", res.error)
+
+
+@unittest.skipUnless(shutil.which("pacman") and shutil.which("bsdtar"), "pacman and bsdtar required")
+class ArchiveSafetyTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required")
+    def test_safe_extract_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            tar = os.path.join(td, "evil.tar")
+            with tarfile.open(tar, "w") as tf:
+                ti = tarfile.TarInfo("../evil.txt")
+                ti.size = 1
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(b"x"))
+            dest = os.path.join(td, "dest")
+            os.makedirs(dest)
+            code, _out, err = convert_module._safe_extract_archive(tar, dest)
+            self.assertNotEqual(code, 0)
+            self.assertIn("unsafe path", err.decode())
+            self.assertFalse(os.path.exists(os.path.join(td, "evil.txt")))
+
+    @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required")
+    def test_safe_extract_rejects_file_through_symlink_prefix(self):
+        with tempfile.TemporaryDirectory() as td:
+            tar = os.path.join(td, "evil-link.tar")
+            with tarfile.open(tar, "w") as tf:
+                link = tarfile.TarInfo("link")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "/tmp"
+                tf.addfile(link)
+                ti = tarfile.TarInfo("link/evil.txt")
+                ti.size = 1
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(b"x"))
+            dest = os.path.join(td, "dest")
+            os.makedirs(dest)
+            code, _out, err = convert_module._safe_extract_archive(tar, dest)
+            self.assertNotEqual(code, 0)
+            self.assertIn("through non-directory", err.decode())
+
+    @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required")
+    def test_safe_extract_extracts_normal_member(self):
+        with tempfile.TemporaryDirectory() as td:
+            tar = os.path.join(td, "ok.tar")
+            with tarfile.open(tar, "w") as tf:
+                ti = tarfile.TarInfo("ok.txt")
+                ti.size = 2
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(b"ok"))
+            dest = os.path.join(td, "dest")
+            os.makedirs(dest)
+            code, _out, _err = convert_module._safe_extract_archive(tar, dest)
+            self.assertEqual(code, 0)
+            self.assertTrue(os.path.exists(os.path.join(dest, "ok.txt")))
+
+
+class ManifestSafetyTests(unittest.TestCase):
+    def test_corrupt_manifest_is_not_silently_overwritten(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                p = bridge._manifest_path()
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("{not json")
+                with self.assertRaises(RuntimeError):
+                    bridge._load_manifest()
+                with self.assertRaises(RuntimeError):
+                    bridge.record_converted_install("x", "1", "src", None, [])
+                with open(p, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "{not json")
+
+    def test_failed_upgrade_is_reported(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                bridge.record_converted_install(
+                    "hello-omni-test",
+                    "1.0-1",
+                    "https://example.com/hello_1.0.deb",
+                    "/tmp/hello-1-1.pkg.tar.zst",
+                    [],
+                    debian_name="hello-omni-test",
+                )
+                failures = []
+                with (
+                    mock.patch(
+                        "omni.convert.find_debian_package",
+                        return_value=("https://example.com/hello_2.0.deb", "2.0", "hello-omni-test"),
+                    ),
+                    mock.patch("omni.convert._download_deb", return_value="/tmp/hello_2.0.deb"),
+                    mock.patch("omni.cli._convert_and_maybe_install", return_value=1),
+                ):
+                    upgraded = _upgrade_converted_installs(failures=failures)
+                self.assertEqual(upgraded, [])
+                self.assertEqual(failures, ["hello-omni-test"])
+
+
+class UpdateYesTests(unittest.TestCase):
+    def test_update_steps_yes_adds_noninteractive_flags(self):
+        from omni.cli import _update_steps
+
+        with mock.patch("omni.cli.shutil.which", return_value=False):
+            info = mock.Mock(distro_family="arch", package_managers=["pacman"])
+            steps = _update_steps(info, yes=True)
+            self.assertEqual(steps[0][1][0], ["sudo", "pacman", "-Syu", "--noconfirm"])
+            info2 = mock.Mock(distro_family="debian", package_managers=["apt"])
+            steps2 = _update_steps(info2, yes=True)
+            self.assertIn("-y", steps2[0][1][1])
+            info3 = mock.Mock(distro_family="void", package_managers=["xbps-install"])
+            steps3 = _update_steps(info3, yes=True)
+            self.assertIn("-y", steps3[0][1][0])
+
+
+class PacmanEpochFilenameTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pacman"), "pacman required")
+    def test_pacman_accepts_converted_package_with_epoch_in_filename(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            deb = root / "test-hello_1.2-3_all.deb"
+            _make_deb(deb)
+            res = convert_deb_to_arch_package(str(deb), out_dir=str(root / "out"))
+            self.assertTrue(res.ok, res.error)
+            self.assertIn(":", Path(res.target_package).name)
+            p = subprocess.run(
+                ["pacman", "-Qip", res.target_package], capture_output=True, text=True
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("Version", p.stdout)
+
+
+class LoudFailureTests(unittest.TestCase):
+    def test_pinned_soname_mismatch_is_not_satisfied(self):
+        notes = []
+        deps = convert_module._map_arch_dependency_field(
+            ["libcrypto.so=4-64", "libcrypto.so=3-64", "libunmatched.so=1-64"],
+            {},
+            notes=notes,
+        )
+        self.assertEqual(deps, ["libssl3"])
+        self.assertTrue(any("libcrypto.so=4-64" in n and "soname 3" in n for n in notes))
+        self.assertTrue(any("libunmatched.so=1-64" in n for n in notes))
+        self.assertEqual(convert_module._map_arch_to_rpm_dep("libcrypto.so=4-64", {}), ("", 0, ""))
+        self.assertEqual(
+            convert_module._map_arch_to_rpm_dep("libcrypto.so=3-64", {}),
+            ("openssl", 0, ""),
+        )
+
+    def test_vercmp_substitution_not_rewritten(self):
+        body = 'if [ "$(vercmp "$(printf 1)" 2)" -lt 0 ]; then\n  echo old\nfi\n'
+        out = convert_module._deb_transform_body(
+            body, upgrade=True, keep_dollar2=False, new_version="2.0"
+        )
+        self.assertIsNotNone(out)
+        self.assertIn('$(vercmp "$(printf 1)" 2)', out)
+
+    def test_partial_port_notes(self):
+        notes = convert_module._partial_port_notes(
+            "# Generated by OmniPM: systemd actions ported (other commands dropped)\n", ".INSTALL"
+        )
+        self.assertEqual(len(notes), 1)
+        self.assertIn("Partial scriptlet port (.INSTALL)", notes[0])
+        self.assertIn("other commands dropped", notes[0])
+
+    def test_unknown_architectures_fail(self):
+        self.assertIsNone(convert_module._map_arch("sparc64"))
+        self.assertIsNone(convert_module._arch_to_deb_arch("mips64"))
+
+    @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required")
+    def test_unknown_arch_arch_to_deb_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg = root / "weird-1.0-1-mips64.pkg.tar.zst"
+            _build_arch_pkg_fixture(
+                pkg,
+                {"pkgname": "weird", "pkgver": "1.0-1", "pkgdesc": "x", "arch": "mips64"},
+                {"usr/bin/weird": "#!/bin/sh\n"},
+            )
+            res = convert_arch_to_deb_package(str(pkg), out_dir=str(root / "out"))
+            self.assertFalse(res.ok)
+            self.assertIn("Unknown Arch architecture", res.error)
+
+    @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required")
+    def test_missing_arch_arch_to_deb_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg = root / "noarchfield-1.0-1.pkg.tar.zst"
+            _build_arch_pkg_fixture(
+                pkg,
+                {"pkgname": "noarchfield", "pkgver": "1.0-1", "pkgdesc": "x"},
+                {"usr/bin/noarchfield": "#!/bin/sh\n"},
+            )
+            res = convert_arch_to_deb_package(str(pkg), out_dir=str(root / "out"))
+            self.assertFalse(res.ok)
+            self.assertIn("Unknown Arch architecture", res.error)
+
+
+class ProvenanceRecordTests(unittest.TestCase):
+    def test_reverse_install_records_provenance(self):
+        out = ConvertResult(
+            ok=True,
+            source="/tmp/sl.pkg.tar.zst",
+            source_kind="arch",
+            target_package="/tmp/sl_5.05-6_amd64.deb",
+            pkgname="sl",
+            pkgver="5.05-6",
+        )
+        recordings = []
+        with (
+            mock.patch.object(convert_module, "convert_arch_to_deb_package", return_value=out),
+            mock.patch("omni.cli.shutil.which", side_effect=lambda n: f"/usr/bin/{n}"),
+            mock.patch("omni.cli.sys.stdin.isatty", return_value=True),
+            mock.patch("omni.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as run,
+            mock.patch(
+                "omni.bridge.record_converted_install",
+                side_effect=lambda *a, **kw: recordings.append((a, kw)),
+            ),
+        ):
+            rc = _convert_arch_input(
+                "/tmp/sl.pkg.tar.zst",
+                out_dir="/tmp",
+                target="deb",
+                install=True,
+                yes=True,
+                arch_name="sl",
+                arch_url="https://example.invalid/sl.pkg.tar.zst",
+                record_source="https://example.invalid/sl.pkg.tar.zst",
+            )
+        self.assertEqual(rc, 0)
+        run.assert_called_once()
+        self.assertEqual(len(recordings), 1)
+        args, kwargs = recordings[0]
+        self.assertEqual(args[0], "sl")
+        self.assertEqual(kwargs["source_kind"], "arch")
+        self.assertEqual(kwargs["target"], "deb")
+        self.assertEqual(kwargs["package_name"], "sl")
+        self.assertEqual(kwargs["arch_name"], "sl")
+
+    def test_remove_foreign_converted_uses_native_manager(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                bridge.record_converted_install(
+                    "sl",
+                    "5.05-6",
+                    "https://example.invalid/sl.pkg.tar.zst",
+                    "/tmp/sl_5.05-6_amd64.deb",
+                    [],
+                    source_kind="arch",
+                    target="deb",
+                    package_name="sl",
+                    arch_name="sl",
+                )
+                entries = bridge.list_installs()
+                self.assertEqual(entries[0]["target"], "deb")
+                self.assertIsNone(entries[0]["pacman_name"])
+                calls = []
+
+                def fake_run(cmd, **_kw):
+                    calls.append(cmd)
+                    return mock.Mock(returncode=0)
+
+                with (
+                    mock.patch(
+                        "omni.bridge.shutil.which",
+                        side_effect=lambda n: f"/usr/bin/{n}" if n in ("dpkg-query", "sudo") else None,
+                    ),
+                    mock.patch("omni.bridge.subprocess.run", side_effect=fake_run),
+                ):
+                    ok, msg = bridge.remove_install("sl")
+                self.assertTrue(ok)
+                self.assertIn("Removed deb package 'sl'", msg)
+                self.assertIn(["dpkg-query", "-W", "sl"], calls)
+                self.assertIn(["sudo", "dpkg", "-r", "sl"], calls)
+                self.assertEqual(bridge.list_installs(), [])
 
 
 if __name__ == "__main__":
