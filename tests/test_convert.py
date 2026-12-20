@@ -2583,6 +2583,85 @@ class TestConvertArchToDeb(unittest.TestCase):
                     convert_module._map_arch_to_deb_name(soname, {}), provider
                 )
 
+    def test_arch_acl_attr_audit_crypto_sonames_map_to_debian_provider(self):
+        expected_packages = {
+            "acl": "libacl1",
+            "attr": "libattr1",
+            "audit": "libaudit1",
+            "libcap-ng": "libcap-ng0",
+            "libyaml": "libyaml-0-2",
+            "gnutls": "libgnutls30",
+            "libtasn1": "libtasn1-6",
+            "libidn2": "libidn2-0",
+            "libnghttp2": "libnghttp2-14",
+            "libssh2": "libssh2-1",
+            "krb5": "libkrb5-3",
+            "libldap": "libldap2",
+        }
+        for arch_name, deb_name in expected_packages.items():
+            with self.subTest(arch_name=arch_name):
+                self.assertEqual(
+                    convert_module._map_arch_to_deb_name(arch_name, {}), deb_name
+                )
+        deps = convert_module._map_arch_dependency_field(
+            [
+                "libacl.so=1-64",
+                "libattr.so=1-64",
+                "libaudit.so=1-64",
+                "libauparse.so=0-64",
+                "libcap-ng.so=0-64",
+                "libdrop_ambient.so=0-64",
+                "libyaml-0.so=2-64",
+                "libgnutls.so=30-64",
+                "libgnutls-openssl.so=27-64",
+                "libgnutlsxx.so=30-64",
+                "libtasn1.so=6-64",
+                "libidn2.so=0-64",
+                "libnghttp2.so=14-64",
+                "libssh2.so=1-64",
+                "libkrb5.so=3-64",
+                "libgssapi_krb5.so=2-64",
+                "libldap.so=2-64",
+                "liblber.so=2-64",
+            ],
+            {},
+        )
+        self.assertEqual(
+            deps,
+            [
+                "libacl1",
+                "libattr1",
+                "libaudit1",
+                "libauparse0",
+                "libcap-ng0",
+                "libyaml-0-2",
+                "libgnutls30",
+                "libgnutls-openssl27",
+                "libgnutlsxx30",
+                "libtasn1-6",
+                "libidn2-0",
+                "libnghttp2-14",
+                "libssh2-1",
+                "libkrb5-3",
+                "libgssapi-krb5-2",
+                "libldap2",
+            ],
+        )
+        for soname, provider in {
+            "libgssrpc.so.4": "libgssrpc4",
+            "libk5crypto.so.3": "libk5crypto3",
+            "libkadm5clnt_mit.so.12": "libkadm5clnt-mit12",
+            "libkadm5srv_mit.so.12": "libkadm5srv-mit12",
+            "libkdb5.so.10": "libkdb5-10",
+            "libkdb_ldap.so.1": "krb5-kdc-ldap",
+            "libkrad.so.0": "libkrad0",
+            "libkrb5support.so.0": "libkrb5support0",
+        }.items():
+            with self.subTest(soname=soname):
+                self.assertEqual(
+                    convert_module._map_arch_to_deb_name(soname, {}), provider
+                )
+
     def test_arch_soname_dependencies_map_to_provider(self):
         deps = convert_module._map_arch_dependency_field(
             [
@@ -2668,6 +2747,18 @@ class TestConvertArchToRpm(unittest.TestCase):
             "nss": "nss",
             "nspr": "nspr",
             "libsoup3": "libsoup3",
+            "acl": "libacl",
+            "attr": "libattr",
+            "audit": "audit-libs",
+            "libcap-ng": "libcap-ng",
+            "libyaml": "libyaml",
+            "gnutls": "gnutls",
+            "libtasn1": "libtasn1",
+            "libidn2": "libidn2",
+            "libnghttp2": "libnghttp2",
+            "libssh2": "libssh2",
+            "krb5": "krb5-libs",
+            "libldap": "openldap",
         }
         for arch_name, rpm_name in expected.items():
             with self.subTest(arch_name=arch_name):
@@ -2714,6 +2805,24 @@ class TestConvertArchToRpm(unittest.TestCase):
             "libnss3.so": "nss",
             "libnspr4.so": "nspr",
             "libsoup-3.0.so=0-64": "libsoup3",
+            "libacl.so=1-64": "libacl",
+            "libattr.so=1-64": "libattr",
+            "libaudit.so=1-64": "audit-libs",
+            "libauparse.so=0-64": "audit-libs",
+            "libcap-ng.so=0-64": "libcap-ng",
+            "libdrop_ambient.so=0-64": "libcap-ng",
+            "libyaml-0.so=2-64": "libyaml",
+            "libgnutls.so=30-64": "gnutls",
+            "libgnutls-openssl.so=27-64": "gnutls",
+            "libgnutlsxx.so=30-64": "gnutls-c++",
+            "libtasn1.so=6-64": "libtasn1",
+            "libidn2.so=0-64": "libidn2",
+            "libnghttp2.so=14-64": "libnghttp2",
+            "libssh2.so=1-64": "libssh2",
+            "libkrb5.so=3-64": "krb5-libs",
+            "libgssapi_krb5.so=2-64": "krb5-libs",
+            "libldap.so=2-64": "openldap",
+            "liblber.so=2-64": "openldap",
         }
         for soname, rpm_name in deps.items():
             with self.subTest(soname=soname):
@@ -3223,7 +3332,7 @@ class TestConvertXbps(unittest.TestCase):
                     "url": "https://example.com/test-pkg",
                     "license": "MIT",
                     "arch": "x86_64",
-                    "depend": ["glibc>=2.39", "ncurses", "openssl", "libcrypto.so=4-64"],
+                    "depend": ["glibc>=2.39", "ncurses", "openssl", "libcrypto.so=4-64", "libauparse.so=0-64"],
                     "provides": ["test-pkg-virtual", "libcrypto.so=4-64"],
                 },
                 {
@@ -3253,6 +3362,7 @@ class TestConvertXbps(unittest.TestCase):
             self.assertIn("glibc>=2.39_1", props["run_depends"])
             self.assertTrue(any(d.startswith("ncurses-libs") for d in props["run_depends"]))
             self.assertTrue(any(d.startswith("openssl") for d in props["run_depends"]))
+            self.assertTrue(any(d.startswith("libauparse") for d in props["run_depends"]))
             self.assertFalse(any(".so" in d for d in props["run_depends"]))
             self.assertTrue(any(p.startswith("test-pkg-virtual") for p in props.get("provides", [])))
             self.assertFalse(any(".so" in p for p in props.get("provides", [])))
@@ -3316,6 +3426,18 @@ class TestConvertXbps(unittest.TestCase):
             "nss": "nss",
             "nspr": "nspr",
             "libsoup3": "libsoup3",
+            "acl": "acl",
+            "attr": "attr",
+            "audit": "libaudit",
+            "libcap-ng": "libcap-ng",
+            "libyaml": "libyaml",
+            "gnutls": "gnutls",
+            "libtasn1": "libtasn1",
+            "libidn2": "libidn2",
+            "libnghttp2": "nghttp2",
+            "libssh2": "libssh2",
+            "krb5": "mit-krb5-libs",
+            "libldap": "libldap",
         }
         for arch_name, void_name in expected.items():
             with self.subTest(arch_name=arch_name):
@@ -3373,6 +3495,32 @@ class TestConvertXbps(unittest.TestCase):
             "libplc4": "nspr",
             "libplds4": "nspr",
             "libsoup-3.0": "libsoup3",
+            "libacl": "acl",
+            "libattr": "attr",
+            "libaudit": "libaudit",
+            "libauparse": "libauparse",
+            "libcap-ng": "libcap-ng",
+            "libdrop_ambient": "libcap-ng",
+            "libyaml-0": "libyaml",
+            "libgnutls": "gnutls",
+            "libgnutls-openssl": "gnutls",
+            "libgnutlsxx": "gnutls",
+            "libtasn1": "libtasn1",
+            "libidn2": "libidn2",
+            "libnghttp2": "nghttp2",
+            "libssh2": "libssh2",
+            "libkrb5": "mit-krb5-libs",
+            "libgssapi_krb5": "mit-krb5-libs",
+            "libgssrpc": "mit-krb5-libs",
+            "libk5crypto": "mit-krb5-libs",
+            "libkadm5clnt_mit": "mit-krb5-libs",
+            "libkadm5srv_mit": "mit-krb5-libs",
+            "libkdb5": "mit-krb5-libs",
+            "libkdb_ldap": "mit-krb5-libs",
+            "libkrad": "mit-krb5-libs",
+            "libkrb5support": "mit-krb5-libs",
+            "libldap": "libldap",
+            "liblber": "libldap",
         }
         for soname, void_name in expected.items():
             with self.subTest(soname=soname):
@@ -3423,6 +3571,20 @@ class TestConvertXbps(unittest.TestCase):
             "nss": "nss",
             "nspr": "nspr",
             "libsoup3": "libsoup3",
+            "acl": "acl",
+            "attr": "attr",
+            "audit": "audit",
+            "libaudit": "audit",
+            "libauparse": "audit",
+            "libcap-ng": "libcap-ng",
+            "libyaml": "libyaml",
+            "gnutls": "gnutls",
+            "libtasn1": "libtasn1",
+            "libidn2": "libidn2",
+            "nghttp2": "libnghttp2",
+            "libssh2": "libssh2",
+            "mit-krb5-libs": "krb5",
+            "libldap": "libldap",
         }
         for void_name, arch_name in expected.items():
             with self.subTest(void_name=void_name):
@@ -3478,6 +3640,32 @@ class TestConvertXbps(unittest.TestCase):
             "libplc4.so": "nspr",
             "libplds4.so": "nspr",
             "libsoup-3.0.so.0": "libsoup3",
+            "libacl.so.1": "acl",
+            "libattr.so.1": "attr",
+            "libaudit.so.1": "audit",
+            "libauparse.so.0": "audit",
+            "libcap-ng.so.0": "libcap-ng",
+            "libdrop_ambient.so.0": "libcap-ng",
+            "libyaml-0.so.2": "libyaml",
+            "libgnutls.so.30": "gnutls",
+            "libgnutls-openssl.so.27": "gnutls",
+            "libgnutlsxx.so.30": "gnutls",
+            "libtasn1.so.6": "libtasn1",
+            "libidn2.so.0": "libidn2",
+            "libnghttp2.so.14": "libnghttp2",
+            "libssh2.so.1": "libssh2",
+            "libkrb5.so.3": "krb5",
+            "libgssapi_krb5.so.2": "krb5",
+            "libgssrpc.so.4": "krb5",
+            "libk5crypto.so.3": "krb5",
+            "libkadm5clnt_mit.so.12": "krb5",
+            "libkadm5srv_mit.so.12": "krb5",
+            "libkdb5.so.10": "krb5",
+            "libkdb_ldap.so.1": "krb5",
+            "libkrad.so.0": "krb5",
+            "libkrb5support.so.0": "krb5",
+            "libldap.so.2": "libldap",
+            "liblber.so.2": "libldap",
         }
         for soname, arch_name in expected.items():
             with self.subTest(soname=soname):

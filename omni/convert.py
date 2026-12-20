@@ -4168,6 +4168,32 @@ _RPM_SONAME_DEP = {
     "libplc4": "nspr",
     "libplds4": "nspr",
     "libsoup-3.0": "libsoup3",
+    "libacl": "acl",
+    "libattr": "attr",
+    "libaudit": "audit",
+    "libauparse": "audit",
+    "libcap-ng": "libcap-ng",
+    "libdrop_ambient": "libcap-ng",
+    "libyaml-0": "libyaml",
+    "libgnutls": "gnutls",
+    "libgnutls-openssl": "gnutls",
+    "libgnutlsxx": "gnutls",
+    "libtasn1": "libtasn1",
+    "libidn2": "libidn2",
+    "libnghttp2": "libnghttp2",
+    "libssh2": "libssh2",
+    "libkrb5": "krb5",
+    "libgssapi_krb5": "krb5",
+    "libgssrpc": "krb5",
+    "libk5crypto": "krb5",
+    "libkadm5clnt_mit": "krb5",
+    "libkadm5srv_mit": "krb5",
+    "libkdb5": "krb5",
+    "libkdb_ldap": "krb5",
+    "libkrad": "krb5",
+    "libkrb5support": "krb5",
+    "libldap": "libldap",
+    "liblber": "libldap",
 }
 
 
@@ -5139,6 +5165,18 @@ ARCH_TO_DEB_DEP = {
     "nss": "libnss3",
     "nspr": "libnspr4",
     "libsoup3": "libsoup-3.0-0",
+    "acl": "libacl1",
+    "attr": "libattr1",
+    "audit": "libaudit1",
+    "libcap-ng": "libcap-ng0",
+    "libyaml": "libyaml-0-2",
+    "gnutls": "libgnutls30",
+    "libtasn1": "libtasn1-6",
+    "libidn2": "libidn2-0",
+    "libnghttp2": "libnghttp2-14",
+    "libssh2": "libssh2-1",
+    "krb5": "libkrb5-3",
+    "libldap": "libldap2",
 }
 
 # Debian splits some Arch sonames into separate packages. This map overrides
@@ -5146,6 +5184,18 @@ ARCH_TO_DEB_DEP = {
 _ARCH_SONAME_TO_DEB_OVERRIDE = {
     "libgstgl-1.0": "libgstreamer-gl1.0-0",
     "libatopology": "libatopology2",
+    "libauparse": "libauparse0",
+    "libgnutls-openssl": "libgnutls-openssl27",
+    "libgnutlsxx": "libgnutlsxx30",
+    "libgssapi_krb5": "libgssapi-krb5-2",
+    "libgssrpc": "libgssrpc4",
+    "libk5crypto": "libk5crypto3",
+    "libkadm5clnt_mit": "libkadm5clnt-mit12",
+    "libkadm5srv_mit": "libkadm5srv-mit12",
+    "libkdb5": "libkdb5-10",
+    "libkdb_ldap": "krb5-kdc-ldap",
+    "libkrad": "libkrad0",
+    "libkrb5support": "libkrb5support0",
 }
 
 _ARCH_SONAME_RE = re.compile(r"^(.+?)\.so(?:\.[0-9][0-9.]*)?$", re.IGNORECASE)
@@ -5688,6 +5738,24 @@ ARCH_TO_RPM_DEP = {
     "nss": "nss",
     "nspr": "nspr",
     "libsoup3": "libsoup3",
+    "acl": "libacl",
+    "attr": "libattr",
+    "audit": "audit-libs",
+    "libcap-ng": "libcap-ng",
+    "libyaml": "libyaml",
+    "gnutls": "gnutls",
+    "libtasn1": "libtasn1",
+    "libidn2": "libidn2",
+    "libnghttp2": "libnghttp2",
+    "libssh2": "libssh2",
+    "krb5": "krb5-libs",
+    "libldap": "openldap",
+}
+
+# Fedora splits some Arch sonames into separate packages. This map overrides
+# the ARCH_TO_RPM_DEP lookup for those sonames.
+_ARCH_SONAME_TO_RPM_OVERRIDE = {
+    "libgnutlsxx": "gnutls-c++",
 }
 
 _ARCH_TO_RPM_ARCH = {
@@ -5770,8 +5838,10 @@ def _map_arch_to_rpm_dep(dep: str, mappings) -> Tuple[str, int, str]:
     flags = {">=": 12, "<=": 10, "=": 8, ">": 4, "<": 2}.get(op, 0)
     libbase = _arch_soname_libbase(base)
     if libbase is not None:
+        rpm_name = _ARCH_SONAME_TO_RPM_OVERRIDE.get(libbase)
         arch_pkg = _RPM_SONAME_DEP.get(libbase)
-        rpm_name = ARCH_TO_RPM_DEP.get(arch_pkg) if arch_pkg else None
+        if rpm_name is None:
+            rpm_name = ARCH_TO_RPM_DEP.get(arch_pkg) if arch_pkg else None
         if rpm_name is None and mappings:
             try:
                 from .mappings import translate_with_mappings
@@ -6337,6 +6407,20 @@ VOID_TO_ARCH_DEP = {
     "nss": "nss",
     "nspr": "nspr",
     "libsoup3": "libsoup3",
+    "acl": "acl",
+    "attr": "attr",
+    "audit": "audit",
+    "libaudit": "audit",
+    "libauparse": "audit",
+    "libcap-ng": "libcap-ng",
+    "libyaml": "libyaml",
+    "gnutls": "gnutls",
+    "libtasn1": "libtasn1",
+    "libidn2": "libidn2",
+    "nghttp2": "libnghttp2",
+    "libssh2": "libssh2",
+    "mit-krb5-libs": "krb5",
+    "libldap": "libldap",
 }
 
 ARCH_TO_VOID_DEP = {
@@ -6422,6 +6506,18 @@ ARCH_TO_VOID_DEP = {
     "nss": "nss",
     "nspr": "nspr",
     "libsoup3": "libsoup3",
+    "acl": "acl",
+    "attr": "attr",
+    "audit": "libaudit",
+    "libcap-ng": "libcap-ng",
+    "libyaml": "libyaml",
+    "gnutls": "gnutls",
+    "libtasn1": "libtasn1",
+    "libidn2": "libidn2",
+    "libnghttp2": "nghttp2",
+    "libssh2": "libssh2",
+    "krb5": "mit-krb5-libs",
+    "libldap": "libldap",
 }
 
 
@@ -6523,6 +6619,32 @@ SONAME_TO_VOID_DEP = {
     "libplc4": "nspr",
     "libplds4": "nspr",
     "libsoup-3.0": "libsoup3",
+    "libacl": "acl",
+    "libattr": "attr",
+    "libaudit": "libaudit",
+    "libauparse": "libauparse",
+    "libcap-ng": "libcap-ng",
+    "libdrop_ambient": "libcap-ng",
+    "libyaml-0": "libyaml",
+    "libgnutls": "gnutls",
+    "libgnutls-openssl": "gnutls",
+    "libgnutlsxx": "gnutls",
+    "libtasn1": "libtasn1",
+    "libidn2": "libidn2",
+    "libnghttp2": "nghttp2",
+    "libssh2": "libssh2",
+    "libkrb5": "mit-krb5-libs",
+    "libgssapi_krb5": "mit-krb5-libs",
+    "libgssrpc": "mit-krb5-libs",
+    "libk5crypto": "mit-krb5-libs",
+    "libkadm5clnt_mit": "mit-krb5-libs",
+    "libkadm5srv_mit": "mit-krb5-libs",
+    "libkdb5": "mit-krb5-libs",
+    "libkdb_ldap": "mit-krb5-libs",
+    "libkrad": "mit-krb5-libs",
+    "libkrb5support": "mit-krb5-libs",
+    "libldap": "libldap",
+    "liblber": "libldap",
 }
 
 
@@ -6599,6 +6721,32 @@ VOID_SONAME_TO_ARCH_DEP = {
     "libplc4": "nspr",
     "libplds4": "nspr",
     "libsoup-3.0": "libsoup3",
+    "libacl": "acl",
+    "libattr": "attr",
+    "libaudit": "audit",
+    "libauparse": "audit",
+    "libcap-ng": "libcap-ng",
+    "libdrop_ambient": "libcap-ng",
+    "libyaml-0": "libyaml",
+    "libgnutls": "gnutls",
+    "libgnutls-openssl": "gnutls",
+    "libgnutlsxx": "gnutls",
+    "libtasn1": "libtasn1",
+    "libidn2": "libidn2",
+    "libnghttp2": "libnghttp2",
+    "libssh2": "libssh2",
+    "libkrb5": "krb5",
+    "libgssapi_krb5": "krb5",
+    "libgssrpc": "krb5",
+    "libk5crypto": "krb5",
+    "libkadm5clnt_mit": "krb5",
+    "libkadm5srv_mit": "krb5",
+    "libkdb5": "krb5",
+    "libkdb_ldap": "krb5",
+    "libkrad": "krb5",
+    "libkrb5support": "krb5",
+    "libldap": "libldap",
+    "liblber": "libldap",
 }
 
 
@@ -7296,12 +7444,14 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
                 base, op, ver = dep_str, "", ""
             libbase = _arch_soname_libbase(base)
             if libbase is not None:
-                arch_pkg = _RPM_SONAME_DEP.get(libbase)
-                void_name = (
-                    _mapped_name(arch_pkg, mappings, "arch", "void", ARCH_TO_VOID_DEP)
-                    if arch_pkg
-                    else None
-                )
+                void_name = SONAME_TO_VOID_DEP.get(libbase)
+                if not void_name:
+                    arch_pkg = _RPM_SONAME_DEP.get(libbase)
+                    void_name = (
+                        _mapped_name(arch_pkg, mappings, "arch", "void", ARCH_TO_VOID_DEP)
+                        if arch_pkg
+                        else None
+                    )
                 if not void_name:
                     continue
                 if any(re.split(r"[<>=]", rd, maxsplit=1)[0] == void_name for rd in run_depends):
