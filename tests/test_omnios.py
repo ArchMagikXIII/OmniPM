@@ -141,6 +141,15 @@ def test_seeded_base_entry_upgrades(tmp_path):
     assert db["libx"]["version"] == "2.0"
 
 
+def test_newest_version_wins(tmp_path):
+    root = _root_with_repo(tmp_path)
+    repo = Path((root / "etc/omni/repos.conf").read_text().strip())
+    _make_pkg(repo, "liby", "1.0", files={"usr/lib/liby.so": b"old"})
+    _make_pkg(repo, "liby", "2.0", files={"usr/lib/liby.so": b"new"})
+    assert omnios.install_packages(["liby"], root=root) == 0
+    assert (root / "usr/lib/liby.so").read_bytes() == b"new"
+
+
 def test_detect_omnios(monkeypatch):
     from omni import detect
     info = detect._family_from("omnios", ["arch"], ["omni"])

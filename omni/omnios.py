@@ -223,12 +223,23 @@ def is_installed_omnios(package: str, root: Path = Path("/")) -> Optional[bool]:
 # dependency resolution / install / remove
 # --------------------------------------------------------------------------
 
+def _ver_key(version: object) -> tuple:
+    """Rough version ordering key: numeric components, newest wins."""
+    import re as _re
+    parts = [int(x) for x in _re.findall(r"\d+", str(version or ""))]
+    return tuple(parts) + (0,) * (6 - len(parts)) if len(parts) < 6 else tuple(parts)
+
+
 def resolve(names: List[str], root: Path = Path("/")) -> List[Dict[str, object]]:
     """Topologically ordered install plan (deps first). Raises KeyError."""
     db = load_db(root)
     by_name: Dict[str, Dict[str, object]] = {}
     for info in _iter_repo_packages(root):
-        by_name[str(info["pkgname"])] = info
+        # Repos can accumulate old builds; the newest version wins so a
+        # rebuilt/downgraded package is not shadowed by a stale .omni.
+        existing = by_name.get(str(info["pkgname"]))
+        if existing is None or _ver_key(info.get("pkgver")) >= _ver_key(existing.get("pkgver")):
+            by_name[str(info["pkgname"])] = info
         for prov in info.get("provides") or []:
             by_name.setdefault(str(prov), info)
 
