@@ -3148,6 +3148,36 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+# Expected SHA256 values registered by find_* lookups, keyed by download URL.
+_EXPECTED_SHA256: Dict[str, str] = {}
+
+
+def _verify_sha256(path: str, expected: Optional[str], label: Optional[str] = None) -> None:
+    """Verify a downloaded file against an expected SHA256 hex digest."""
+    if not expected:
+        return
+    actual = _sha256_file(path)
+    if actual.lower() != expected.strip().lower():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"Checksum mismatch for {label or os.path.basename(path)}: "
+            f"expected SHA256 {expected.strip()}, got {actual}. Download rejected."
+        )
+
+
+def _require_https_url(url: str) -> str:
+    """Reject plain http:// URLs (downloads must use https://)."""
+    u = (url or "").strip()
+    if u.lower().startswith("http://"):
+        raise ValueError(f"Refusing insecure http:// URL: {u}")
+    if u and not u.lower().startswith("https://"):
+        raise ValueError(f"Unsupported URL scheme: {u}")
+    return u
+
+
 def _deb_version_key(version: str) -> tuple:
     v = (version or "").strip()
     if ":" in v and v.split(":", 1)[0].isdigit():
@@ -3262,6 +3292,9 @@ def find_debian_package(
                 filename = (chosen.get("Filename") or "").strip().lstrip("/")
                 url = f"https://deb.debian.org/debian/{filename}"
                 version = (chosen.get("Version") or "").strip()
+                sha = (chosen.get("SHA256") or "").strip()
+                if sha:
+                    _EXPECTED_SHA256[url] = sha
                 return url, version, binary_name.strip().lower()
     return None
 
@@ -3423,17 +3456,23 @@ def _load_fedora_index(release: str, arch: str) -> Tuple[str, Dict[str, Dict[str
                     if name and pkg_arch in {arch, "noarch"}:
                         ver_elem = None
                         loc_href = ""
+                        checksum = ""
+                        checksum_type = ""
                         for child in elem:
                             lname = _local(child.tag)
                             if lname == "version":
                                 ver_elem = child
                             elif lname == "location":
                                 loc_href = child.get("href", "")
+                            elif lname == "checksum":
+                                checksum = (child.text or "").strip()
+                                checksum_type = (child.get("type") or "").strip().lower()
                         if ver_elem is not None and loc_href:
                             packages[f"{name}|{pkg_arch}"] = {
                                 "version": ver_elem.get("ver", ""),
                                 "release": ver_elem.get("rel", ""),
                                 "location": loc_href,
+                                "checksum": checksum if checksum_type in ("", "sha256") else "",
                             }
                     elem.clear()
                     if root is not None:
@@ -3489,6 +3528,9 @@ def find_fedora_package(
             entry, _entry_arch = chosen
             url = f"{base.rstrip('/')}/{entry['location'].lstrip('/')}"
             version_release = f"{entry.get('version', '')}-{entry.get('release', '')}"
+            sha = str(entry.get("checksum") or "").strip()
+            if sha:
+                _EXPECTED_SHA256[url] = sha
             return url, version_release, binary_name.strip().lower(), release
     return None
 
@@ -3560,8 +3602,12 @@ def _arch_repo_db_url(repo: str, arch: str) -> Optional[str]:
     return f"{base}/{repo}{suffix}"
 
 
-def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, str]:
-    """Load (and cache for 24h) an Arch repo index: {pkgname: filename}."""
+def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
+    """Load (and cache for 24h) an Arch repo index.
+
+    Maps pkgname to {"filename": ..., "sha256": ...} (older caches may map
+    pkgname to the filename string only).
+    """
     import io
     import tarfile
 
@@ -3584,7 +3630,7 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, str]:
         shutil.copyfileobj(resp, f)
     os.replace(db_path + ".tmp", db_path)
 
-    index: Dict[str, str] = {}
+    index: Dict[str, object] = {}
     if is_zstd:
         try:
             from compression import zstd
@@ -3611,8 +3657,9 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, str]:
             fields = _parse_arch_desc(fh.read().decode("utf-8", "ignore"))
             name = (fields.get("NAME") or "").strip().lower()
             filename = (fields.get("FILENAME") or "").strip()
+            sha256 = (fields.get("SHA256SUM") or "").strip()
             if name and filename:
-                index[name] = filename
+                index[name] = {"filename": filename, "sha256": sha256}
     with open(cache_path, "w", encoding="utf-8") as f:
         json.dump(index, f)
     return index
@@ -3635,12 +3682,22 @@ def fetch_arch_package_by_name(
             index = _load_arch_repo_index(repo, arch)
         except Exception:
             continue
-        filename = index.get((name or "").strip().lower())
-        if filename:
+        entry = index.get((name or "").strip().lower())
+        if entry:
+            if isinstance(entry, dict):
+                filename = str(entry.get("filename") or "").strip()
+                sha256 = str(entry.get("sha256") or "").strip()
+            else:
+                filename = str(entry).strip()
+                sha256 = ""
+            if not filename:
+                continue
             base = _arch_repo_base_url(repo, arch)
             if not base:
                 continue
             url = f"{base}/{filename}"
+            if sha256:
+                _EXPECTED_SHA256[url] = sha256
             return _download_file(url, out_dir), url, (name or "").strip().lower()
     return None
 
@@ -3707,6 +3764,7 @@ def _load_void_repo_index(arch: str) -> Dict[str, object]:
                     slim[str(key)] = {
                         "pkgver": str(entry.get("pkgver") or ""),
                         "architecture": str(entry.get("architecture") or ""),
+                        "checksum": str(entry.get("checksum") or ""),
                     }
             index = slim
     with open(cache_path, "w", encoding="utf-8") as f:
@@ -3737,6 +3795,9 @@ def find_xbps_package(
     used = (name or "").strip().lower()
     version_field = pkgver[len(used) + 1 :] if pkgver.lower().startswith(f"{used}-") else pkgver
     url = f"https://repo-default.voidlinux.org/current/{filename}"
+    sha = str(entry.get("checksum") or "").strip()
+    if sha:
+        _EXPECTED_SHA256[url] = sha
     return url, version_field, used
 
 
@@ -3754,7 +3815,8 @@ def fetch_xbps_package_by_name(
     return _download_file(url, out_dir), url, used
 
 
-def _download_file(url: str, out_dir: str) -> str:
+def _download_file(url: str, out_dir: str, expected_sha256: Optional[str] = None) -> str:
+    url = _require_https_url(url)
     name = os.path.basename(urllib.parse.urlparse(url).path) or "package.pkg"
     if not (
         name.endswith(".deb")
@@ -3768,6 +3830,8 @@ def _download_file(url: str, out_dir: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
     with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as f:
         shutil.copyfileobj(resp, f)
+    expected = expected_sha256 or _EXPECTED_SHA256.get(url)
+    _verify_sha256(dest, expected, name)
     return dest
 
 
@@ -3803,6 +3867,8 @@ def convert_deb_to_arch_package(
     out_dir: Optional[str] = None,
 ) -> ConvertResult:
     """Convert a local .deb path or http(s) .deb URL into an Arch package file."""
+    if source.lower().startswith("http://"):
+        return ConvertResult(ok=False, source=source, error="Refusing insecure http:// URL; use https://")
     is_url = source.startswith(("http://", "https://"))
     out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
     os.makedirs(out_dir, exist_ok=True)
@@ -4478,6 +4544,8 @@ def _map_rpm_arch(rpm_arch: str) -> Tuple[str, bool]:
 
 def convert_rpm_to_arch_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:
     """Convert a local .rpm path or http(s) .rpm URL into an Arch package file."""
+    if source.lower().startswith("http://"):
+        return ConvertResult(ok=False, source=source, source_kind="rpm", error="Refusing insecure http:// URL; use https://")
     is_url = source.startswith(("http://", "https://"))
     out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
     os.makedirs(out_dir, exist_ok=True)
@@ -5431,6 +5499,8 @@ def _map_arch_dependency_field(
 
 def convert_arch_to_deb_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:
     """Convert a local .pkg.tar.zst/.pkg.tar path or URL into a Debian .deb package."""
+    if source.lower().startswith("http://"):
+        return ConvertResult(ok=False, source=source, source_kind="arch", error="Refusing insecure http:// URL; use https://")
     is_url = source.startswith(("http://", "https://"))
     out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
     os.makedirs(out_dir, exist_ok=True)
@@ -5951,6 +6021,8 @@ def _map_arch_to_rpm_dep(dep: str, mappings) -> Tuple[str, int, str]:
 
 def convert_arch_to_rpm_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:
     """Convert a local .pkg.tar.zst/.pkg.tar path or URL into a binary .rpm package."""
+    if source.lower().startswith("http://"):
+        return ConvertResult(ok=False, source=source, source_kind="arch", error="Refusing insecure http:// URL; use https://")
     is_url = source.startswith(("http://", "https://"))
     out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
     os.makedirs(out_dir, exist_ok=True)
@@ -6959,6 +7031,8 @@ def _xbps_shlib_to_arch(raw: str, mappings) -> Optional[str]:
 
 def convert_xbps_to_arch_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:
     """Convert a local .xbps path or http(s) .xbps URL into an Arch package file."""
+    if source.lower().startswith("http://"):
+        return ConvertResult(ok=False, source=source, source_kind="xbps", error="Refusing insecure http:// URL; use https://")
     is_url = source.startswith(("http://", "https://"))
     out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
     os.makedirs(out_dir, exist_ok=True)
@@ -7450,6 +7524,8 @@ def _elf_soname(path: str) -> Optional[str]:
 
 def convert_arch_to_xbps_package(source: str, out_dir: Optional[str] = None) -> ConvertResult:
     """Convert a local .pkg.tar.zst/.pkg.tar path or URL into a binary .xbps package."""
+    if source.lower().startswith("http://"):
+        return ConvertResult(ok=False, source=source, source_kind="arch", error="Refusing insecure http:// URL; use https://")
     is_url = source.startswith(("http://", "https://"))
     out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
     os.makedirs(out_dir, exist_ok=True)

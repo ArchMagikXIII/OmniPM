@@ -4405,5 +4405,164 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         self.assertIn("echo fresh 2.0-1", postin)
 
 
+class DownloadVerificationTests(unittest.TestCase):
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+            return False
+
+    def _urlopen(self, payload):
+        return mock.patch(
+            "omni.convert.urllib.request.urlopen",
+            side_effect=lambda req, timeout=None: self._FakeResp(payload),
+        )
+
+    def test_download_file_checks_sha256_and_removes_tampered(self):
+        payload = b"good-package-bytes"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            with self._urlopen(payload):
+                path = convert_module._download_file(
+                    "https://example.invalid/sl.deb", td, expected_sha256=good_sha
+                )
+            self.assertTrue(os.path.exists(path))
+            with self._urlopen(payload + b"X"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    convert_module._download_file(
+                        "https://example.invalid/sl.deb", td, expected_sha256=good_sha
+                    )
+            self.assertIn("Checksum mismatch", str(ctx.exception))
+            self.assertFalse(os.path.exists(os.path.join(td, "sl.deb")))
+
+    def test_download_file_rejects_http(self):
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                convert_module._download_file("http://example.invalid/sl.deb", td)
+
+    def test_arch_fetch_verifies_sha256(self):
+        payload = b"arch-package-bytes"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            def fake_index(repo, arch):
+                if repo == "extra":
+                    return {"sl": {"filename": "sl-5.05-6-x86_64.pkg.tar.zst", "sha256": "0" * 64}}
+                return {}
+            with (
+                mock.patch.object(convert_module, "_load_arch_repo_index", side_effect=fake_index),
+                self._urlopen(payload),
+            ):
+                with self.assertRaises(RuntimeError):
+                    fetch_arch_package_by_name("sl", out_dir=td, host_arch="x86_64")
+            def good_index(repo, arch):
+                if repo == "extra":
+                    return {"sl": {"filename": "sl-5.05-6-x86_64.pkg.tar.zst", "sha256": good_sha}}
+                return {}
+            with (
+                mock.patch.object(convert_module, "_load_arch_repo_index", side_effect=good_index),
+                self._urlopen(payload),
+            ):
+                fetched = fetch_arch_package_by_name("sl", out_dir=td, host_arch="x86_64")
+            self.assertIsNotNone(fetched)
+
+    def test_debian_fetch_verifies_sha256(self):
+        payload = b"debian-package-bytes"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        entry = {
+            "Package": "sl",
+            "Version": "5.05-1",
+            "Architecture": "amd64",
+            "Filename": "pool/main/s/sl/sl_5.05-1_amd64.deb",
+            "SHA256": "1" * 64,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            convert_module._EXPECTED_SHA256.clear()
+            with (
+                mock.patch.object(convert_module, "_debian_index_map", return_value={"sl": [entry]}),
+                self._urlopen(payload),
+            ):
+                with self.assertRaises(RuntimeError):
+                    convert_module.fetch_debian_package_by_name("sl", td, host_arch="x86_64")
+            entry["SHA256"] = good_sha
+            convert_module._EXPECTED_SHA256.clear()
+            with (
+                mock.patch.object(convert_module, "_debian_index_map", return_value={"sl": [entry]}),
+                self._urlopen(payload),
+            ):
+                fetched = convert_module.fetch_debian_package_by_name("sl", td, host_arch="x86_64")
+            self.assertIsNotNone(fetched)
+
+    def test_fedora_fetch_verifies_sha256(self):
+        payload = b"fedora-rpm-bytes"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        packages = {
+            "sl|x86_64": {
+                "version": "5.05",
+                "release": "1.fc42",
+                "location": "Packages/s/sl-5.05-1.fc42.x86_64.rpm",
+                "checksum": "2" * 64,
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            convert_module._EXPECTED_SHA256.clear()
+            with (
+                mock.patch.object(
+                    convert_module, "_load_fedora_index", return_value=("https://example.invalid/os", packages)
+                ),
+                self._urlopen(payload),
+            ):
+                with self.assertRaises(RuntimeError):
+                    convert_module.fetch_fedora_package_by_name("sl", td, host_arch="x86_64")
+            packages["sl|x86_64"]["checksum"] = good_sha
+            convert_module._EXPECTED_SHA256.clear()
+            with (
+                mock.patch.object(
+                    convert_module, "_load_fedora_index", return_value=("https://example.invalid/os", packages)
+                ),
+                self._urlopen(payload),
+            ):
+                fetched = convert_module.fetch_fedora_package_by_name("sl", td, host_arch="x86_64")
+            self.assertIsNotNone(fetched)
+
+    def test_void_fetch_verifies_sha256(self):
+        payload = b"void-xbps-bytes"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        index = {"sl": {"pkgver": "sl-5.05_1", "architecture": "x86_64", "checksum": "3" * 64}}
+        with tempfile.TemporaryDirectory() as td:
+            convert_module._EXPECTED_SHA256.clear()
+            with (
+                mock.patch.object(convert_module, "_load_void_repo_index", return_value=index),
+                self._urlopen(payload),
+            ):
+                with self.assertRaises(RuntimeError):
+                    fetch_xbps_package_by_name("sl", out_dir=td, host_arch="x86_64")
+            index["sl"]["checksum"] = good_sha
+            convert_module._EXPECTED_SHA256.clear()
+            with (
+                mock.patch.object(convert_module, "_load_void_repo_index", return_value=index),
+                self._urlopen(payload),
+            ):
+                fetched = fetch_xbps_package_by_name("sl", out_dir=td, host_arch="x86_64")
+            self.assertIsNotNone(fetched)
+
+    def test_all_converters_reject_http_urls(self):
+        cases = [
+            (convert_deb_to_arch_package, "http://example.invalid/x.deb"),
+            (convert_rpm_to_arch_package, "http://example.invalid/x.rpm"),
+            (convert_xbps_to_arch_package, "http://example.invalid/x.xbps"),
+            (convert_arch_to_deb_package, "http://example.invalid/x.pkg.tar.zst"),
+            (convert_arch_to_rpm_package, "http://example.invalid/x.pkg.tar.zst"),
+            (convert_arch_to_xbps_package, "http://example.invalid/x.pkg.tar.zst"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for fn, url in cases:
+                with self.subTest(fn=fn.__name__):
+                    res = fn(url, out_dir=td)
+                    self.assertFalse(res.ok)
+                    self.assertIn("insecure http", res.error)
+
+
 if __name__ == "__main__":
     unittest.main()

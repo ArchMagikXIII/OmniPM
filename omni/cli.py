@@ -1303,8 +1303,8 @@ def _is_newer_version(latest: str, current: str) -> bool:
     return a > b
 
 
-def _latest_github_release() -> Optional[Tuple[str, str]]:
-    """(version, wheel_url) of the newest GitHub release, or None."""
+def _latest_github_release() -> Optional[Tuple[str, str, str]]:
+    """(version, wheel_url, sha256_hex) of the newest GitHub release, or None."""
     req = urllib.request.Request(
         "https://api.github.com/repos/ArchMagikXIII/OmniPM/releases/latest",
         headers={
@@ -1324,22 +1324,65 @@ def _latest_github_release() -> Optional[Tuple[str, str]]:
     for asset in data.get("assets") or []:
         name = str(asset.get("name") or "")
         url = str(asset.get("browser_download_url") or "")
-        if name.endswith(".whl") and url:
-            return version, url
+        if not (name.endswith(".whl") and url):
+            continue
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname not in (
+            "github.com",
+            "objects.githubusercontent.com",
+            "github-releases.githubusercontent.com",
+        ):
+            return None
+        digest = str(asset.get("digest") or "").strip()
+        sha = ""
+        if digest.lower().startswith("sha256:"):
+            sha = digest.split(":", 1)[1].strip().lower()
+        if sha and (len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha)):
+            return None
+        return version, url, sha
     return None
 
 
-def _download_github_wheel(url: str) -> Optional[str]:
-    """Download a release wheel to a temp file; return its path or None."""
+def _download_github_wheel(url: str, expected_sha256: Optional[str] = None) -> Optional[str]:
+    """Download a release wheel to a temp file and verify its SHA256 digest."""
+    import hashlib
     import tempfile
 
+    parsed = urllib.parse.urlparse(url or "")
+    if parsed.scheme != "https" or parsed.hostname not in (
+        "github.com",
+        "objects.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    ):
+        print(f"Refusing release wheel from untrusted host: {url}")
+        return None
+    if not expected_sha256:
+        print("Release asset has no SHA256 digest; refusing unverified wheel.")
+        return None
+    path = None
     try:
         req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
         fd, path = tempfile.mkstemp(suffix=".whl", prefix="omnipkg-")
         with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=120) as resp:
             shutil.copyfileobj(resp, out)
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        actual = h.hexdigest()
+        if actual.lower() != expected_sha256.strip().lower():
+            print(
+                f"Checksum mismatch for release wheel: expected {expected_sha256}, got {actual}."
+            )
+            os.remove(path)
+            return None
         return path
     except Exception:
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
         return None
 
 
@@ -1604,12 +1647,15 @@ def cmd_self_update(args: argparse.Namespace) -> int:
     if latest is None:
         print("Could not check for the latest Omni release on GitHub.")
         return 1
-    version, wheel_url = latest
+    version, wheel_url, wheel_sha = latest
     if not _is_newer_version(version, __version__):
         print(f"Omni is up to date ({__version__}).")
         return 0
+    if not wheel_sha:
+        print("Release asset has no SHA256 digest; refusing unverified wheel.")
+        return 1
     print(f"[omni] Updating to {version} from GitHub release...")
-    wheel_path = _download_github_wheel(wheel_url)
+    wheel_path = _download_github_wheel(wheel_url, wheel_sha)
     if wheel_path is None:
         print("Failed to download the Omni release wheel from GitHub.")
         return 1

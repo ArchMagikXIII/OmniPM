@@ -220,10 +220,11 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         self.assertFalse(_is_newer_version("0.9.0", "0.30.0"))
 
     def test_latest_github_release_parsing(self):
+        sha = "a" * 64
         payload = (
             b'{"tag_name": "v9.9.9", "assets": ['
-            b'{"name": "omnipkg-9.9.9.tar.gz", "browser_download_url": "https://example.invalid/src.tar.gz"}, '
-            b'{"name": "omnipkg-9.9.9-py3-none-any.whl", "browser_download_url": "https://example.invalid/omnipkg-9.9.9-py3-none-any.whl"}]}'
+            b'{"name": "omnipkg-9.9.9.tar.gz", "browser_download_url": "https://github.com/x/src.tar.gz"}, '
+            b'{"name": "omnipkg-9.9.9-py3-none-any.whl", "browser_download_url": "https://github.com/x/omnipkg-9.9.9-py3-none-any.whl", "digest": "sha256:' + sha.encode() + b'"}]}'
         )
         with mock.patch(
             "omni.cli.urllib.request.urlopen", return_value=io.BytesIO(payload)
@@ -231,8 +232,17 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             result = _latest_github_release()
         self.assertEqual(
             result,
-            ("9.9.9", "https://example.invalid/omnipkg-9.9.9-py3-none-any.whl"),
+            ("9.9.9", "https://github.com/x/omnipkg-9.9.9-py3-none-any.whl", sha),
         )
+        # Untrusted hosts are rejected.
+        payload2 = (
+            b'{"tag_name": "v9.9.9", "assets": ['
+            b'{"name": "omnipkg-9.9.9-py3-none-any.whl", "browser_download_url": "https://example.invalid/x.whl", "digest": "sha256:' + sha.encode() + b'"}]}'
+        )
+        with mock.patch(
+            "omni.cli.urllib.request.urlopen", return_value=io.BytesIO(payload2)
+        ):
+            self.assertIsNone(_latest_github_release())
 
     def test_self_update_git_checkout(self):
         calls = []
@@ -264,7 +274,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             "omni.cli._pipx_manages_omnipkg", return_value=True
         ), mock.patch(
             "omni.cli._latest_github_release",
-            return_value=("99.0.0", "https://example.invalid/omnipkg-99.0.0.whl"),
+            return_value=("99.0.0", "https://github.com/x/omnipkg-99.0.0.whl", "b" * 64),
         ), mock.patch(
             "omni.cli._download_github_wheel",
             return_value="/tmp/omnipkg-fake-test.whl",
@@ -284,7 +294,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             "omni.cli._pipx_manages_omnipkg", return_value=True
         ), mock.patch(
             "omni.cli._latest_github_release",
-            return_value=("0.0.1", "https://example.invalid/old.whl"),
+            return_value=("0.0.1", "https://github.com/x/old.whl", "c" * 64),
         ), mock.patch(
             "omni.cli._download_github_wheel",
             side_effect=AssertionError("must not download when up to date"),
