@@ -10,6 +10,7 @@ from unittest import mock
 
 import omni.mappings as mappings_module
 from omni import backend
+from omni import bridge as bridge_module
 from omni.cli import (
     _fetch_aur_git_url,
     _fetch_aur_pkgbuild,
@@ -604,6 +605,65 @@ class AURHelpersTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("Aborted.", buf.getvalue())
         run.assert_not_called()
+
+
+class ToolchainVersionTests(unittest.TestCase):
+    def test_parse_tool_version_formats(self):
+        self.assertEqual(bridge_module._parse_tool_version("cargo 1.85.0 (abc 2025-01-01)"), (1, 85, 0))
+        self.assertEqual(bridge_module._parse_tool_version("v20.11.0"), (20, 11, 0))
+        self.assertEqual(bridge_module._parse_tool_version("go1.22.3"), (1, 22, 3))
+        self.assertIsNone(bridge_module._parse_tool_version("no version"))
+
+    def test_ensure_tool_reports_old_cargo_and_tries_rustup(self):
+        buf = io.StringIO()
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ["cargo", "--version"]:
+                return 0, "cargo 1.85.0 (abc)", ""
+            return 0, "", ""
+
+        with (
+            mock.patch.object(bridge_module, "_which", side_effect=lambda n: n in ("cargo", "rustup")),
+            mock.patch.object(bridge_module, "_run", side_effect=fake_run),
+            mock.patch.object(bridge_module, "_detect_manager", return_value="apt"),
+            contextlib.redirect_stdout(buf),
+        ):
+            ok, msg = bridge_module._ensure_tool("cargo")
+        self.assertFalse(ok)
+        self.assertIn("cargo 1.85 present, need >=1.95", msg)
+        self.assertIn("~/.cargo/bin", msg)
+        self.assertIn(["rustup", "default", "stable"], calls)
+
+    def test_ensure_tool_accepts_new_enough_tool(self):
+        with (
+            mock.patch.object(bridge_module, "_which", return_value=True),
+            mock.patch.object(bridge_module, "_tool_version", return_value=(1, 95, 1)),
+        ):
+            ok, msg = bridge_module._ensure_tool("cargo")
+        self.assertTrue(ok)
+        self.assertIn("1.95.1", msg)
+
+    def test_ensure_tool_installs_old_go_via_manager_and_rechecks(self):
+        calls = []
+        versions = [(1, 20, 0), (1, 22, 5)]
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            return 0, "", ""
+
+        with (
+            mock.patch.object(bridge_module, "_which", return_value=True),
+            mock.patch.object(bridge_module, "_tool_version", side_effect=lambda t: versions.pop(0)),
+            mock.patch.object(bridge_module, "_detect_manager", return_value="apt"),
+            mock.patch.object(bridge_module, "_run", side_effect=fake_run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ok, msg = bridge_module._ensure_tool("go")
+        self.assertTrue(ok)
+        self.assertIn("go 1.20 present, need >=1.22", msg)
+        self.assertIn(["sudo", "apt", "install", "-y", "golang-go"], calls)
 
 
 if __name__ == "__main__":

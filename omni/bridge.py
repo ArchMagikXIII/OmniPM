@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import urllib.parse
@@ -41,41 +42,133 @@ def _detect_manager() -> Optional[str]:
     return None
 
 
+# Minimum tool versions checked by _ensure_tool (tool -> (major, minor)).
+_TOOL_MIN_VERSIONS = {
+    "rustc": (1, 95),
+    "cargo": (1, 95),
+    "go": (1, 22),
+    "node": (18, 0),
+}
+
+
+def _parse_tool_version(text: str) -> Optional[tuple[int, int, int]]:
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def _format_tool_version(ver: tuple[int, int, int]) -> str:
+    if ver[2]:
+        return f"{ver[0]}.{ver[1]}.{ver[2]}"
+    return f"{ver[0]}.{ver[1]}"
+
+
+def _tool_version(tool: str) -> Optional[tuple[int, int, int]]:
+    cmd = ["go", "version"] if tool == "go" else [tool, "--version"]
+    try:
+        code, out, err = _run(cmd, timeout=15)
+    except Exception:
+        return None
+    if code != 0:
+        return None
+    text = (out or err or "").strip().splitlines()[0] if (out or err or "").strip() else ""
+    if tool == "go":
+        m = re.search(r"go(\d+\.\d+(?:\.\d+)?)", text)
+        if m:
+            return _parse_tool_version(m.group(1))
+    return _parse_tool_version(text)
+
+
+def _mgr_install_cmd(mgr: str, pkg: str) -> Optional[List[str]]:
+    if mgr == "pacman":
+        return ["sudo", "pacman", "-S", "--needed", "--noconfirm", pkg]
+    if mgr == "apt":
+        return ["sudo", "apt", "install", "-y", pkg]
+    if mgr == "dnf":
+        return ["sudo", "dnf", "install", "-y", pkg]
+    if mgr == "xbps-install":
+        return ["sudo", "xbps-install", "-Sy", pkg]
+    return None
+
+
+def _install_rustup_stable(mgr: str) -> tuple[bool, str]:
+    if not _which("rustup"):
+        cmd = _mgr_install_cmd(mgr, "rustup")
+        if cmd:
+            print("[omni] Installing rustup...")
+            _run(cmd, timeout=900, stream=True)
+    if _which("rustup"):
+        print("[omni] Setting Rust toolchain: rustup default stable")
+        _run(["rustup", "toolchain", "install", "stable", "--profile", "minimal"], timeout=1200, stream=True)
+        code, _, _ = _run(["rustup", "default", "stable"], timeout=300, stream=True)
+        if code == 0:
+            return True, "rustup stable toolchain ready"
+    return False, "could not install rustup stable toolchain"
+
+
 def _ensure_tool(tool: str) -> tuple[bool, str]:
+    min_ver = _TOOL_MIN_VERSIONS.get(tool)
     if _which(tool):
-        return True, f"{tool} already present"
+        if not min_ver:
+            return True, f"{tool} already present"
+        ver = _tool_version(tool)
+        if ver is None:
+            return True, f"{tool} already present (could not read version)"
+        if ver >= (min_ver[0], min_ver[1], 0):
+            return True, f"{tool} already present ({_format_tool_version(ver)})"
+        old_msg = (
+            f"{tool} {_format_tool_version(ver)} present, "
+            f"need >={_format_tool_version((min_ver[0], min_ver[1], 0))}"
+        )
+        print(f"[omni] {old_msg}; trying to update...")
+        mgr = _detect_manager()
+        if not mgr:
+            return False, f"{old_msg} and no supported package manager found"
+        if tool in ("rustc", "cargo"):
+            ok, msg = _install_rustup_stable(mgr)
+            if ok:
+                new_ver = _tool_version(tool)
+                if new_ver and new_ver >= (min_ver[0], min_ver[1], 0):
+                    return True, f"{old_msg}; {msg} ({_format_tool_version(new_ver)})"
+                return False, (
+                    f"{old_msg}; {msg}, but `{tool}` on PATH is still "
+                    f"{_format_tool_version(new_ver) if new_ver else 'unknown'}. "
+                    "Put ~/.cargo/bin before /usr/bin in PATH."
+                )
+            return False, f"{old_msg}; {msg}"
+        # Other tools: try the host package manager, then re-check the version.
+        pkg = {
+            "go": {"apt": "golang-go", "dnf": "golang", "pacman": "go", "xbps-install": "go"}.get(mgr, "go"),
+            "node": {"apt": "nodejs", "dnf": "nodejs", "pacman": "nodejs", "xbps-install": "nodejs"}.get(mgr, "nodejs"),
+        }.get(tool, tool)
+        cmd = _mgr_install_cmd(mgr, pkg)
+        if not cmd:
+            return False, f"{old_msg}; unsupported manager {mgr}"
+        print(f"[omni] Upgrading build tool: {pkg}")
+        code, _out, _err = _run(cmd, timeout=900, stream=True)
+        new_ver = _tool_version(tool) if _which(tool) else None
+        if code == 0 and new_ver and new_ver >= (min_ver[0], min_ver[1], 0):
+            return True, f"{old_msg}; installed {pkg} via {mgr} ({_format_tool_version(new_ver)})"
+        return False, f"{old_msg}; could not upgrade it via {mgr}"
+
     mgr = _detect_manager()
     if not mgr:
         return False, f"{tool} missing and no supported package manager found"
 
     # Prefer rustup for Rust toolchain when cargo is missing
     if tool == "cargo":
-        if not _which("rustup"):
-            rustup_pkg = {
-                "pacman": "rustup",
-                "apt": "rustup",
-                "dnf": "rustup",
-                "xbps-install": "rustup",
-            }.get(mgr, "rustup")
-            if mgr == "pacman":
-                cmd = ["sudo", "pacman", "-S", "--needed", "--noconfirm", rustup_pkg]
-            elif mgr == "apt":
-                cmd = ["sudo", "apt", "install", "-y", rustup_pkg]
-            elif mgr == "dnf":
-                cmd = ["sudo", "dnf", "install", "-y", rustup_pkg]
-            elif mgr == "xbps-install":
-                cmd = ["sudo", "xbps-install", "-Sy", rustup_pkg]
-            else:
-                cmd = None
-            if cmd:
-                print("[omni] Installing rustup...")
-                _run(cmd, timeout=900, stream=True)
-        if _which("rustup"):
-            print("[omni] Setting Rust toolchain: rustup default stable")
-            _run(["rustup", "toolchain", "install", "stable", "--profile", "minimal"], timeout=1200, stream=True)
-            code, _, _ = _run(["rustup", "default", "stable"], timeout=300, stream=True)
-            if _which("cargo") or code == 0:
-                return True, "rustup stable toolchain ready"
+        ok, msg = _install_rustup_stable(mgr)
+        if ok and _which("cargo"):
+            ver = _tool_version("cargo")
+            if min_ver and (ver is None or ver >= (min_ver[0], min_ver[1], 0)):
+                return True, msg
+            if min_ver:
+                return False, (
+                    f"cargo {_format_tool_version(ver) if ver else 'unknown'} present, "
+                    f"need >={_format_tool_version((min_ver[0], min_ver[1], 0))}"
+                )
+            return True, msg
         pkg = {"apt": "cargo", "dnf": "cargo", "xbps-install": "cargo", "pacman": "rust"}.get(mgr, "cargo")
     else:
         pkg = {
@@ -105,15 +198,8 @@ def _ensure_tool(tool: str) -> tuple[bool, str]:
         }
         pkg = pkg_map.get((mgr, pkg), pkg)
 
-    if mgr == "pacman":
-        cmd = ["sudo", "pacman", "-S", "--needed", "--noconfirm", pkg]
-    elif mgr == "apt":
-        cmd = ["sudo", "apt", "install", "-y", pkg]
-    elif mgr == "dnf":
-        cmd = ["sudo", "dnf", "install", "-y", pkg]
-    elif mgr == "xbps-install":
-        cmd = ["sudo", "xbps-install", "-Sy", pkg]
-    else:
+    cmd = _mgr_install_cmd(mgr, pkg)
+    if not cmd:
         return False, f"Unsupported manager for auto-install: {mgr}"
     print(f"[omni] Installing build tool: {pkg}")
     code, out, err = _run(cmd, timeout=900, stream=True)
@@ -719,12 +805,15 @@ def build_from_source(
         needed += ["python3"]
     if os.path.exists(os.path.join(src_dir, "Makefile")) or os.path.exists(os.path.join(src_dir, "configure")):
         needed += ["make"]
+    tool_errors: List[str] = []
     for tool in dict.fromkeys(needed):
         ok, msg = _ensure_tool(tool)
         result.steps.append(f"[deps] {tool}: {msg}")
-        if not ok and tool in ("cmake", "meson", "cargo", "go", "python3", "make"):
-            # continue; detect may still fail with clear error
-            pass
+        if not ok:
+            tool_errors.append(msg)
+    if tool_errors:
+        result.error = "Required build tool unavailable: " + "; ".join(tool_errors)
+        return result
 
     cmds = _detect_build_commands(src_dir, prefix=prefix, system_install=system_install)
     if not cmds:
