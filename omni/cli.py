@@ -775,6 +775,17 @@ def cmd_install(args: argparse.Namespace) -> int:
         if clone.returncode != 0:
             print(f"Failed to clone AUR repository: {git_url}")
             return clone.returncode or 1
+        try:
+            with open(
+                os.path.join(build_dir, "PKGBUILD"), "r", encoding="utf-8", errors="replace"
+            ) as f:
+                cloned_pkgbuild = f.read()
+        except OSError as e:
+            print(f"Could not read the cloned PKGBUILD: {e}")
+            return 1
+        if cloned_pkgbuild != pkgbuild:
+            print("The cloned PKGBUILD differs from the reviewed PKGBUILD; refusing to build.")
+            return 1
         print(f"[omni] Building AUR package {base} with makepkg...")
         built = subprocess.run(["makepkg", "-si"], cwd=build_dir)
         if built.returncode != 0:
@@ -1566,7 +1577,7 @@ def _upgrade_converted_installs(failures: Optional[List[str]] = None) -> List[st
                 dl_dir = os.path.expanduser("~/.cache/omnipkg/xbps-downloads")
                 os.makedirs(dl_dir, exist_ok=True)
                 try:
-                    x_path = _download_file(x_url, dl_dir)
+                    x_path = _download_file(x_url, dl_dir, require_sha256=True)
                     rc = _convert_and_maybe_install(
                         x_path,
                         out_dir=dl_dir,
@@ -1602,7 +1613,7 @@ def _upgrade_converted_installs(failures: Optional[List[str]] = None) -> List[st
                 dl_dir = os.path.expanduser("~/.cache/omnipkg/rpm-downloads")
                 os.makedirs(dl_dir, exist_ok=True)
                 try:
-                    rpm_path = _download_file(url, dl_dir)
+                    rpm_path = _download_file(url, dl_dir, require_sha256=True)
                     rc = _convert_and_maybe_install(
                         rpm_path,
                         out_dir=dl_dir,
@@ -1640,7 +1651,7 @@ def _upgrade_converted_installs(failures: Optional[List[str]] = None) -> List[st
             dl_dir = os.path.expanduser("~/.cache/omnipkg/deb-downloads")
             os.makedirs(dl_dir, exist_ok=True)
             try:
-                deb_path = _download_deb(url, dl_dir)
+                deb_path = _download_deb(url, dl_dir, require_sha256=True)
                 rc = _convert_and_maybe_install(
                     deb_path,
                     out_dir=dl_dir,
@@ -1904,13 +1915,22 @@ def _omni_native_host() -> bool:
         return False
 
 
+def _omni_package_parent() -> str:
+    """Return the directory that contains the importable ``omni`` package."""
+    import omni as _omni_pkg
+
+    return os.path.dirname(os.path.dirname(os.path.abspath(_omni_pkg.__file__)))
+
+
 def _install_omni_native(pkg_path: str, *, root: str = "/", db: Optional[str] = None) -> int:
     """Install an Omni package with the native database (uses sudo if needed)."""
     from . import native
 
     if root != "/" or os.geteuid() == 0:
         try:
-            files = native.install_omni_package(pkg_path, root=root, db=db)
+            files = native.install_omni_package(
+                pkg_path, root=root, db=db, execute_scriptlets=True
+            )
         except Exception as e:
             print(f"Omni-native install failed: {e}")
             return 1
@@ -1921,13 +1941,74 @@ def _install_omni_native(pkg_path: str, *, root: str = "/", db: Optional[str] = 
         return 1
     code = (
         "import sys\n"
+        "sys.path.insert(0, sys.argv[4])\n"
         "from omni.native import install_omni_package\n"
-        "files = install_omni_package(sys.argv[1], root=sys.argv[2], db=sys.argv[3] or None)\n"
+        "files = install_omni_package(sys.argv[1], root=sys.argv[2], "
+        "db=sys.argv[3] or None, execute_scriptlets=True)\n"
         "print(f'Installed {len(files)} file(s) with the Omni-native database.')\n"
     )
     print(f"Installing {os.path.basename(pkg_path)} with sudo (Omni-native mode)...")
-    p = subprocess.run(["sudo", sys.executable, "-c", code, pkg_path, root, db or ""])
+    p = subprocess.run(
+        ["sudo", sys.executable, "-c", code, pkg_path, root, db or "", _omni_package_parent()]
+    )
     return p.returncode
+
+
+def _remove_omni_native_package(name: str) -> Optional[int]:
+    """Remove an Omni-native package from the user or system database."""
+    from . import native
+
+    for db_file in dict.fromkeys([native.db_path(), native.system_db_path()]):
+        is_system = db_file == native.system_db_path()
+        found = False
+        try:
+            data = native.load_db(db_file)
+            found = name in (data.get("packages") or {})
+        except PermissionError:
+            if not is_system:
+                continue
+            found = True
+        except Exception:
+            continue
+        if not found:
+            continue
+        if os.geteuid() == 0 or not is_system:
+            try:
+                removed = native.remove_omni_package(
+                    name, db=db_file, execute_scriptlets=True
+                )
+            except Exception as e:
+                print(f"Failed to remove Omni-native package {name}: {e}")
+                return 1
+            print(f"Removed Omni-native package {name} ({len(removed)} path(s)).")
+            return 0
+        if shutil.which("sudo") is None:
+            print("Root privileges or sudo are needed to remove a system Omni package.")
+            return 1
+        code = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[4])\n"
+            "from omni.native import load_db, remove_omni_package\n"
+            "data = load_db(sys.argv[2])\n"
+            "if sys.argv[1] not in (data.get('packages') or {}):\n"
+            "    print('NOTFOUND'); sys.exit(1)\n"
+            "removed = remove_omni_package(sys.argv[1], db=sys.argv[2], execute_scriptlets=True)\n"
+            "print(f'Removed Omni-native package {sys.argv[1]} ({len(removed)} path(s)).')\n"
+        )
+        p = subprocess.run(
+            [
+                "sudo",
+                sys.executable,
+                "-c",
+                code,
+                name,
+                db_file,
+                "",
+                _omni_package_parent(),
+            ]
+        )
+        return p.returncode
+    return None
 
 
 def _convert_to_omni_and_maybe_install(
@@ -2101,8 +2182,11 @@ def _convert_and_maybe_install(
             xbps_url=xbps_url,
         )
         print("Recorded converted install for `omni remove`.")
-    except Exception:
-        pass
+    except Exception as e:
+        print(
+            f"[omni] Warning: installed package was not recorded for `omni remove`: {e}",
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -2413,8 +2497,11 @@ def _convert_arch_input(
                 arch_url=arch_url,
             )
             print("Recorded converted install for `omni remove`.")
-        except Exception:
-            pass
+        except Exception as e:
+            print(
+                f"[omni] Warning: installed package was not recorded for `omni remove`: {e}",
+                file=sys.stderr,
+            )
     return rc
 
 
@@ -2597,8 +2684,11 @@ def cmd_convert(args: argparse.Namespace) -> int:
                         package_name=out.pkgname,
                     )
                     print("Recorded converted install for `omni remove`.")
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(
+                        f"[omni] Warning: installed package was not recorded for `omni remove`: {e}",
+                        file=sys.stderr,
+                    )
             return rc
         return 0
     return _convert_and_maybe_install(
@@ -2624,7 +2714,17 @@ def cmd_remove(args: argparse.Namespace) -> int:
     if not target and not recent:
         # show tracked installs
         installs = list_installs()
-        if not installs:
+        from . import native as native_module
+
+        native_pkgs: List[tuple[str, str]] = []
+        for db_file in dict.fromkeys([native_module.db_path(), native_module.system_db_path()]):
+            try:
+                data = native_module.load_db(db_file)
+            except Exception:
+                continue
+            for pkg_name, rec in (data.get("packages") or {}).items():
+                native_pkgs.append((str(pkg_name), str(rec.get("version") or "")))
+        if not installs and not native_pkgs:
             print("No tracked source installs.")
             return 1
         print("Tracked installs:")
@@ -2632,8 +2732,15 @@ def cmd_remove(args: argparse.Namespace) -> int:
             label = e.get("pacman_name") or e.get("project")
             kind = e.get("type") or "source"
             print(f"- {label} [{kind}]  ({e.get('source_url')})")
+        for pkg_name, version in native_pkgs:
+            print(f"- {pkg_name} {version} [omni-native]")
         print("\nUse: omni remove <name>  or  omni remove -U recent")
         return 0
+
+    if target and not recent:
+        native_rc = _remove_omni_native_package(target)
+        if native_rc is not None:
+            return native_rc
 
     try:
         ok, msg = remove_install(target or "", recent=recent)
@@ -2948,3 +3055,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 130
     except BrokenPipeError:
         return 0
+    except RuntimeError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1

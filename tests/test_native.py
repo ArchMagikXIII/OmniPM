@@ -111,6 +111,172 @@ class NativeFormatTests(unittest.TestCase):
             self.assertFalse((dest_root / "usr/bin/hello").exists())
             self.assertEqual(native.load_db(db)["packages"], {})
 
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
+    def test_install_refuses_unowned_existing_file_and_force_overrides(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            self._stage(stage)
+            pkg = native.build_omni_package(
+                str(stage), str(root / "out"), name="hello", version="1.0-1"
+            )
+            dest_root = root / "system"
+            (dest_root / "usr/bin").mkdir(parents=True)
+            existing = dest_root / "usr/bin/hello"
+            existing.write_text("base-system-file\n")
+            db = str(root / "db.json")
+            with self.assertRaises(RuntimeError) as ctx:
+                native.install_omni_package(pkg, root=str(dest_root), db=db)
+            self.assertIn("unowned", str(ctx.exception))
+            self.assertEqual(existing.read_text(), "base-system-file\n")
+            files = native.install_omni_package(pkg, root=str(dest_root), db=db, force=True)
+            self.assertIn("/usr/bin/hello", files)
+            self.assertNotEqual(existing.read_text(), "base-system-file\n")
+
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
+    def test_install_rejects_tampered_payload_before_writing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            self._stage(stage)
+            pkg = native.build_omni_package(
+                str(stage), str(root / "out"), name="hello", version="1.0-1"
+            )
+            tamper = root / "tamper"
+            tamper.mkdir()
+            subprocess.run(["bsdtar", "-xf", pkg, "-C", str(tamper)], check=True)
+            (tamper / "usr/bin/hello").write_text("evil\n")
+            bad = root / "bad.omni.tar.zst"
+            subprocess.run(
+                ["bsdtar", "--zstd", "-cf", str(bad), "-C", str(tamper), "."], check=True
+            )
+            dest_root = root / "system"
+            dest_root.mkdir()
+            db = str(root / "db.json")
+            with self.assertRaises(RuntimeError) as ctx:
+                native.install_omni_package(str(bad), root=str(dest_root), db=db)
+            self.assertIn("hash mismatch", str(ctx.exception).lower())
+            self.assertFalse((dest_root / "usr/bin/hello").exists())
+            self.assertEqual(native.load_db(db)["packages"], {})
+
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
+    def test_install_refuses_destination_escaping_through_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            self._stage(stage)
+            pkg = native.build_omni_package(
+                str(stage), str(root / "out"), name="hello", version="1.0-1"
+            )
+            dest_root = root / "system"
+            outside = root / "outside"
+            dest_root.mkdir()
+            outside.mkdir()
+            (dest_root / "usr").symlink_to(outside)
+            db = str(root / "db.json")
+            with self.assertRaises(RuntimeError) as ctx:
+                native.install_omni_package(pkg, root=str(dest_root), db=db)
+            self.assertIn("symlink", str(ctx.exception).lower())
+            self.assertFalse((outside / "bin/hello").exists())
+            self.assertEqual(native.load_db(db)["packages"], {})
+
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
+    def test_remove_keeps_modified_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            self._stage(stage)
+            pkg = native.build_omni_package(
+                str(stage), str(root / "out"), name="hello", version="1.0-1"
+            )
+            dest_root = root / "system"
+            dest_root.mkdir()
+            db = str(root / "db.json")
+            native.install_omni_package(pkg, root=str(dest_root), db=db)
+            (dest_root / "usr/bin/hello").write_text("user change\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                removed = native.remove_omni_package("hello", root=str(dest_root), db=db)
+            self.assertNotIn("/usr/bin/hello", removed)
+            self.assertTrue((dest_root / "usr/bin/hello").exists())
+            self.assertIn("modified file", err.getvalue())
+            self.assertEqual(native.load_db(db)["packages"], {})
+
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
+    def test_upgrade_removes_orphaned_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage1 = root / "stage1"
+            (stage1 / "usr/bin").mkdir(parents=True)
+            (stage1 / "usr/bin/hello").write_text("one\n")
+            (stage1 / "usr/bin/old-tool").write_text("old\n")
+            pkg1 = native.build_omni_package(
+                str(stage1), str(root / "out"), name="hello", version="1.0-1"
+            )
+            dest_root = root / "system"
+            dest_root.mkdir()
+            db = str(root / "db.json")
+            native.install_omni_package(pkg1, root=str(dest_root), db=db)
+            self.assertTrue((dest_root / "usr/bin/old-tool").exists())
+            stage2 = root / "stage2"
+            (stage2 / "usr/bin").mkdir(parents=True)
+            (stage2 / "usr/bin/hello").write_text("two\n")
+            pkg2 = native.build_omni_package(
+                str(stage2), str(root / "out"), name="hello", version="2.0-1"
+            )
+            native.install_omni_package(pkg2, root=str(dest_root), db=db)
+            self.assertFalse((dest_root / "usr/bin/old-tool").exists())
+            self.assertEqual((dest_root / "usr/bin/hello").read_text(), "two\n")
+            self.assertEqual(native.load_db(db)["packages"]["hello"]["version"], "2.0-1")
+
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
+    def test_empty_directory_recorded_installed_and_removed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            (stage / "var/empty").mkdir(parents=True)
+            pkg = native.build_omni_package(
+                str(stage), str(root / "out"), name="dirs", version="1.0-1"
+            )
+            meta = native.read_omni_package(pkg)
+            dir_paths = {e["path"] for e in meta["files"] if e.get("type") == "directory"}
+            self.assertIn("/var/empty", dir_paths)
+            dest_root = root / "system"
+            dest_root.mkdir()
+            db = str(root / "db.json")
+            native.install_omni_package(pkg, root=str(dest_root), db=db)
+            self.assertTrue((dest_root / "var/empty").is_dir())
+            removed = native.remove_omni_package("dirs", root=str(dest_root), db=db)
+            self.assertIn("/var/empty", removed)
+            self.assertFalse((dest_root / "var/empty").exists())
+
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
+    def test_cli_remove_uses_native_database(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            (stage / "usr/bin").mkdir(parents=True)
+            (stage / "usr/bin/hello").write_text("hi\n")
+            pkg = native.build_omni_package(
+                str(stage), str(root / "out"), name="hello", version="1.0-1"
+            )
+            dest_root = root / "system"
+            dest_root.mkdir()
+            db = str(root / "db.json")
+            native.install_omni_package(pkg, root=str(dest_root), db=db)
+            buf = io.StringIO()
+            with (
+                mock.patch.object(native, "db_path", return_value=db),
+                mock.patch.object(
+                    native, "system_db_path", return_value=str(root / "system-db.json")
+                ),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = cli_module.main(["remove", "hello"])
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertFalse((dest_root / "usr/bin/hello").exists())
+            self.assertEqual(native.load_db(db)["packages"], {})
+
     def test_invalid_metadata_rejected(self):
         with self.assertRaises(ValueError):
             native.build_omni_package("/nonexistent", "/tmp", name="", version="1")
@@ -147,8 +313,11 @@ class OmniConversionTests(unittest.TestCase):
             self.assertEqual(meta["conflicts"], ["old-hello"])
             self.assertIn("post_install", meta["scriptlets"])
             self.assertEqual(meta["source"]["kind"], "arch")
-            paths = {e["path"] for e in meta["files"]}
+            paths = {e["path"] for e in meta["files"] if e.get("type") != "directory"}
             self.assertEqual(paths, {"/usr/bin/hello"})
+            types = {e["path"]: e.get("type") for e in meta["files"]}
+            self.assertEqual(types["/usr"], "directory")
+            self.assertEqual(types["/usr/bin"], "directory")
 
             dest = root / "system"
             dest.mkdir()

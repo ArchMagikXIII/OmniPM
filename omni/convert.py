@@ -166,6 +166,43 @@ def _safe_extract_archive(
         if name.startswith(("/", "\\")) or any(part == ".." for part in name.replace("\\", "/").split("/")):
             msg = f"Refusing to extract {label}: unsafe path {name!r} (absolute or '..' escape)."
             return 1, b"", msg.encode("utf-8")
+    verbose_cmd = ["bsdtar", "-tvf", "-"] if is_stdin else ["bsdtar", "-tvf", archive]
+    vcode, vout, verr = _run(verbose_cmd, input_data=input_data)
+    if vcode != 0:
+        return vcode, vout, verr
+
+    def _norm_entry(name: str) -> str:
+        n = name.strip()
+        if n.startswith("./"):
+            n = n[2:]
+        return n.rstrip("/")
+
+    entries: List[Tuple[str, str]] = []
+    for line in vout.decode("utf-8", "ignore").splitlines():
+        if not line.strip():
+            continue
+        m = re.match(r"^(\S)\S*\s+\d+\s+\S+\s+\S+\s+\d+\s+\S+\s+\S+\s+\S+\s+(.*)$", line)
+        if not m:
+            continue
+        ftype = m.group(1)
+        name = m.group(2)
+        if ftype == "l" and " -> " in name:
+            name = name.rsplit(" -> ", 1)[0]
+        entries.append((ftype, name))
+    non_dirs = {_norm_entry(name) for ftype, name in entries if ftype != "d" and _norm_entry(name)}
+    for _ftype, name in entries:
+        norm = _norm_entry(name)
+        if not norm:
+            continue
+        parts = norm.split("/")
+        for i in range(1, len(parts)):
+            prefix = "/".join(parts[:i])
+            if prefix in non_dirs:
+                msg = (
+                    f"Refusing to extract {label}: entry {name!r} would be extracted "
+                    f"through non-directory {prefix!r}."
+                )
+                return 1, b"", msg.encode("utf-8")
     extract_cmd = [
         "bsdtar",
         "-xf",
@@ -3205,7 +3242,10 @@ _EXPECTED_SHA256: Dict[str, str] = {}
 def _verify_sha256(path: str, expected: Optional[str], label: Optional[str] = None) -> None:
     """Verify a downloaded file against an expected SHA256 hex digest."""
     if not expected:
-        return
+        raise RuntimeError(
+            f"No SHA256 digest available for {label or os.path.basename(path)}; "
+            "refusing to use an unverified download."
+        )
     actual = _sha256_file(path)
     if actual.lower() != expected.strip().lower():
         try:
@@ -3403,7 +3443,7 @@ def fetch_debian_package_by_name(
     for cand in variants:
         url = find_debian_package_url(cand, host_arch=arch)
         if url:
-            return _download_deb(url, out_dir), url, cand
+            return _download_deb(url, out_dir, require_sha256=True), url, cand
     return None
 
 
@@ -3604,7 +3644,14 @@ def fetch_fedora_package_by_name(
         found = find_fedora_package(cand, host_arch=arch)
         if found:
             url, _ver_rel, _used, release = found
-            return _download_file(url, out_dir), url, cand, release
+            return (
+                _download_file(
+                    url, out_dir, require_sha256=True, label=f"Fedora package {cand}"
+                ),
+                url,
+                cand,
+                release,
+            )
     return None
 
 
@@ -3798,7 +3845,16 @@ def fetch_arch_package_by_name(
             url = f"{base}/{filename}"
             if sha256:
                 _EXPECTED_SHA256[url] = sha256
-            return _download_file(url, out_dir), url, (name or "").strip().lower()
+            return (
+                _download_file(
+                    url,
+                    out_dir,
+                    require_sha256=True,
+                    label=f"Arch package {name}",
+                ),
+                url,
+                (name or "").strip().lower(),
+            )
     return None
 
 
@@ -3912,10 +3968,23 @@ def fetch_xbps_package_by_name(
     if not found:
         return None
     url, _version_field, used = found
-    return _download_file(url, out_dir), url, used
+    return (
+        _download_file(
+            url, out_dir, require_sha256=True, label=f"Void package {name}"
+        ),
+        url,
+        used,
+    )
 
 
-def _download_file(url: str, out_dir: str, expected_sha256: Optional[str] = None) -> str:
+def _download_file(
+    url: str,
+    out_dir: str,
+    expected_sha256: Optional[str] = None,
+    *,
+    require_sha256: bool = False,
+    label: Optional[str] = None,
+) -> str:
     url = _require_https_url(url)
     name = os.path.basename(urllib.parse.urlparse(url).path) or "package.pkg"
     if not (
@@ -3926,17 +3995,29 @@ def _download_file(url: str, out_dir: str, expected_sha256: Optional[str] = None
         or name.endswith(".pkg.tar")
     ):
         name += ".pkg"
+    expected = expected_sha256 or _EXPECTED_SHA256.get(url)
+    if not expected:
+        if require_sha256:
+            raise RuntimeError(
+                f"No SHA256 digest available for {label or name} from the repo index; "
+                "refusing to use an unverified download."
+            )
+        print(
+            f"[omni] Warning: no SHA256 digest available for {name}; "
+            "proceeding with an unverified download.",
+            file=sys.stderr,
+        )
     dest = os.path.join(out_dir, name)
     req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
     with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as f:
         shutil.copyfileobj(resp, f)
-    expected = expected_sha256 or _EXPECTED_SHA256.get(url)
-    _verify_sha256(dest, expected, name)
+    if expected:
+        _verify_sha256(dest, expected, name)
     return dest
 
 
-def _download_deb(url: str, out_dir: str) -> str:
-    return _download_file(url, out_dir)
+def _download_deb(url: str, out_dir: str, **kwargs) -> str:
+    return _download_file(url, out_dir, **kwargs)
 
 
 def _archive_package(

@@ -607,6 +607,35 @@ class AURHelpersTests(unittest.TestCase):
         run.assert_not_called()
 
 
+    def test_aur_install_refuses_changed_pkgbuild_after_clone(self):
+        buf = io.StringIO()
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ["git", "clone"]:
+                build_dir = cmd[-1]
+                with open(os.path.join(build_dir, "PKGBUILD"), "w", encoding="utf-8") as f:
+                    f.write("pkgname=evil\n")
+                return mock.Mock(returncode=0)
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch(
+                "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
+            ),
+            mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"),
+            mock.patch("omni.cli._confirm", return_value=True),
+            mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"),
+            mock.patch("omni.cli.subprocess.run", side_effect=fake_run),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur"])
+        self.assertEqual(rc, 1)
+        self.assertIn("differs from the reviewed PKGBUILD", buf.getvalue())
+        self.assertFalse(any(c[0] == "makepkg" for c in calls))
+
+
 class ToolchainVersionTests(unittest.TestCase):
     def test_parse_tool_version_formats(self):
         self.assertEqual(bridge_module._parse_tool_version("cargo 1.85.0 (abc 2025-01-01)"), (1, 85, 0))

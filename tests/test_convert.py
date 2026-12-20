@@ -4471,6 +4471,53 @@ class DownloadVerificationTests(unittest.TestCase):
             self.assertIn("Checksum mismatch", str(ctx.exception))
             self.assertFalse(os.path.exists(os.path.join(td, "sl.deb")))
 
+    def test_arch_fetch_refuses_missing_digest(self):
+        with tempfile.TemporaryDirectory() as td:
+            convert_module._EXPECTED_SHA256.clear()
+
+            def fake_index(repo, arch):
+                if repo == "extra":
+                    return {"sl": {"filename": "sl-5.05-6-x86_64.pkg.tar.zst", "sha256": ""}}
+                return {}
+
+            with (
+                mock.patch.object(convert_module, "_load_arch_repo_index", side_effect=fake_index),
+                mock.patch.object(convert_module, "_x86_cpu_level", return_value=1),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    fetch_arch_package_by_name("sl", out_dir=td, host_arch="x86_64")
+            self.assertIn("No SHA256 digest", str(ctx.exception))
+
+    def test_direct_url_download_warns_when_digest_missing(self):
+        import contextlib
+
+        payload = b"direct-bytes"
+        with tempfile.TemporaryDirectory() as td:
+            err = io.StringIO()
+            with self._urlopen(payload), contextlib.redirect_stderr(err):
+                path = convert_module._download_file("https://example.invalid/direct.deb", td)
+            self.assertTrue(os.path.exists(path))
+            self.assertIn("no sha256 digest", err.getvalue().lower())
+
+    def test_cli_reports_download_error_without_traceback(self):
+        import contextlib
+        from omni.cli import main
+
+        err = io.StringIO()
+        with (
+            mock.patch(
+                "omni.convert.fetch_debian_package_by_name",
+                side_effect=RuntimeError(
+                    "Checksum mismatch for sl.deb: expected SHA256 a, got b. Download rejected."
+                ),
+            ),
+            contextlib.redirect_stderr(err),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = main(["convert", "--deb", "sl"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Error: Checksum mismatch", err.getvalue())
+
     def test_download_file_rejects_http(self):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(ValueError):
@@ -4617,6 +4664,25 @@ class ArchiveSafetyTests(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(td, "evil.txt")))
 
     @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required")
+    def test_safe_extract_rejects_file_through_symlink_prefix(self):
+        with tempfile.TemporaryDirectory() as td:
+            tar = os.path.join(td, "evil-link.tar")
+            with tarfile.open(tar, "w") as tf:
+                link = tarfile.TarInfo("link")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "/tmp"
+                tf.addfile(link)
+                ti = tarfile.TarInfo("link/evil.txt")
+                ti.size = 1
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(b"x"))
+            dest = os.path.join(td, "dest")
+            os.makedirs(dest)
+            code, _out, err = convert_module._safe_extract_archive(tar, dest)
+            self.assertNotEqual(code, 0)
+            self.assertIn("through non-directory", err.decode())
+
+    @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required")
     def test_safe_extract_extracts_normal_member(self):
         with tempfile.TemporaryDirectory() as td:
             tar = os.path.join(td, "ok.tar")
@@ -4689,6 +4755,7 @@ class UpdateYesTests(unittest.TestCase):
 
 
 class PacmanEpochFilenameTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pacman"), "pacman required")
     def test_pacman_accepts_converted_package_with_epoch_in_filename(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
