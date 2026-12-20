@@ -4598,6 +4598,23 @@ class DownloadVerificationTests(unittest.TestCase):
                     self.assertIn("insecure http", res.error)
 
 
+@unittest.skipUnless(shutil.which("pacman") and shutil.which("bsdtar"), "pacman and bsdtar required")
+class PacmanEpochFilenameTests(unittest.TestCase):
+    def test_pacman_accepts_converted_package_with_epoch_in_filename(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            deb = root / "test-hello_1.2-3_all.deb"
+            _make_deb(deb)
+            res = convert_deb_to_arch_package(str(deb), out_dir=str(root / "out"))
+            self.assertTrue(res.ok, res.error)
+            self.assertIn(":", Path(res.target_package).name)
+            p = subprocess.run(
+                ["pacman", "-Qip", res.target_package], capture_output=True, text=True
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("Version", p.stdout)
+
+
 class LoudFailureTests(unittest.TestCase):
     def test_pinned_soname_mismatch_is_not_satisfied(self):
         notes = []

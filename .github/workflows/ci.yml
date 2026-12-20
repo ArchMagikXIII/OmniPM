@@ -23,3 +23,25 @@ jobs:
         run: python -m omni --help
       - name: Build wheel (verifies packaged data)
         run: python -m pip wheel . --no-deps -w dist
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Lint (ruff)
+        run: |
+          python -m pip install ruff
+          ruff check --select E9,F63,F7,F82 omni tests scripts
+
+  real-conversions:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm git python libarchive zstd dpkg rpm xbps
+      - uses: actions/checkout@v4
+      - name: Convert real packages in every direction
+        run: python3 scripts/real_conversions.py
