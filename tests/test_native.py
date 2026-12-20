@@ -419,6 +419,31 @@ class NativeFormatTests(unittest.TestCase):
                 {"glibc", "zlib"},
             )
 
+    def test_base_provides_root_xbps_keeps_hyphenated_version_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = mock.Mock(
+                returncode=0,
+                stdout="ii  foo-1.0-beta_1  example package\n",
+                stderr="",
+            )
+            with (
+                mock.patch.object(native, "_which", return_value=True),
+                mock.patch.object(native.subprocess, "run", return_value=fake),
+            ):
+                names = native._installed_packages_under_root(td, "xbps-install")
+            self.assertEqual(names, ["foo"])
+
+    def test_base_provides_root_warns_on_query_failure(self):
+        err = io.StringIO()
+        with (
+            mock.patch.object(native, "_which", return_value=True),
+            mock.patch.object(native.subprocess, "run", side_effect=OSError("boom")),
+            contextlib.redirect_stderr(err),
+        ):
+            names = native._installed_packages_under_root("/tmp", "dnf")
+        self.assertEqual(names, [])
+        self.assertIn("could not fully read package databases", err.getvalue())
+
     @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
     def test_missing_dependencies_refuse_install_unless_force(self):
         with tempfile.TemporaryDirectory() as td:

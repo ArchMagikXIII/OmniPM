@@ -1684,16 +1684,42 @@ def _upgrade_converted_installs(failures: Optional[List[str]] = None) -> List[st
     return upgraded
 
 
+def _native_installed_packages() -> List[Tuple[str, str]]:
+    """Return (name, version) pairs from Omni-native installed databases."""
+    from . import native
+
+    found: Dict[str, str] = {}
+    paths: List[str] = []
+    for path in (native.db_path(), native.system_db_path()):
+        if path not in paths:
+            paths.append(path)
+    for path in paths:
+        try:
+            data = native.load_db(path)
+        except (OSError, RuntimeError, ValueError) as e:
+            if os.path.exists(path):
+                print(
+                    f"Warning: could not read native database {path}: {e}",
+                    file=sys.stderr,
+                )
+            continue
+        for name, meta in (data.get("packages") or {}).items():
+            version = str((meta or {}).get("version") or "")
+            found[str(name)] = version
+    return sorted(found.items())
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     """Whole-system update, topgrade-style: self, system, config, Flatpak,
-    Snap, pipx, npm globals, tldr, Ollama models, converted packages —
-    then a summary of every step."""
+    Snap, pipx, npm globals, tldr, Ollama models, converted packages, and
+    Omni-native package listing — then a summary of every step."""
     info = detect_system()
     steps = _update_steps(info, yes=bool(args.yes))
     self_available = _self_update_available()
     has_converted = _has_converted_installs()
+    native_packages = _native_installed_packages()
 
-    if not steps and not self_available and not has_converted:
+    if not steps and not self_available and not has_converted and not native_packages:
         print("No supported package managers detected to update.")
         return 1
 
@@ -1745,9 +1771,18 @@ def cmd_update(args: argparse.Namespace) -> int:
             print(f"Failed converted package upgrades: {', '.join(converted_failures)}")
         results.append(("Converted packages", converted_ok))
 
+    if native_packages:
+        print("\n[Omni-native packages]")
+        for pkg_name, version in native_packages:
+            print(f"  {pkg_name} {version}".rstrip())
+        print("Omni-native packages are listed here; omni update cannot upgrade them yet.")
+
     print("\nSummary")
     for name, ok in results:
         print(f"{name}: {'OK' if ok else 'FAILED'}")
+    if native_packages:
+        listed = ", ".join(f"{n} {v}".rstrip() for n, v in native_packages)
+        print(f"Omni-native packages (not upgraded): {listed}")
     return 0 if all(ok for _name, ok in results) else 1
 
 

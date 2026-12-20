@@ -484,6 +484,8 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
             "omni.cli._has_converted_installs", return_value=False
         ), mock.patch(
+            "omni.cli._native_installed_packages", return_value=[]
+        ), mock.patch(
             "omni.cli.subprocess.run", side_effect=fake_run
         ), contextlib.redirect_stdout(
             buf
@@ -510,6 +512,8 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
             "omni.cli._has_converted_installs", return_value=False
         ), mock.patch(
+            "omni.cli._native_installed_packages", return_value=[]
+        ), mock.patch(
             "omni.cli.subprocess.run", side_effect=fake_run
         ), contextlib.redirect_stdout(
             buf
@@ -519,6 +523,23 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("System update: FAILED", out)
         self.assertIn("pipx: OK", out)
+
+    def test_cmd_update_lists_native_packages(self):
+        buf = io.StringIO()
+        with mock.patch("omni.cli.detect_system", return_value=object()), mock.patch(
+            "omni.cli._update_steps", return_value=[]
+        ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
+            "omni.cli._has_converted_installs", return_value=False
+        ), mock.patch(
+            "omni.cli._native_installed_packages",
+            return_value=[("hello", "1.0-1")],
+        ), contextlib.redirect_stdout(buf):
+            rc = cmd_update(types.SimpleNamespace(yes=True))
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("[Omni-native packages]", out)
+        self.assertIn("hello 1.0-1", out)
+        self.assertIn("Omni-native packages (not upgraded): hello 1.0-1", out)
 
     def test_simple_alias_syntax(self):
         self.assertEqual(_normalize_argv(["ripgrep"]), ["search", "ripgrep"])

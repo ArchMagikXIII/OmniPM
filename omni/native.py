@@ -313,6 +313,13 @@ def _provide_name(prov: str) -> str:
     return str(prov).strip().split("=", 1)[0].strip()
 
 
+def _pkg_name_from_pkgver(pkgver: str, revision_pattern: str = r"_\d+$") -> str:
+    """Return the package name from a pkgver string, keeping hyphenated versions."""
+    stem = re.sub(revision_pattern, "", str(pkgver).strip())
+    m = re.match(r"^(.+)-(\d.*)$", stem)
+    return m.group(1) if m else stem.rsplit("-", 1)[0]
+
+
 _HOST_MANAGER_AUTO = object()
 
 
@@ -351,7 +358,7 @@ def _host_satisfies(dep: str, manager: Optional[str]) -> bool:
                 parts = line.split(None, 2)
                 if len(parts) < 2:
                     continue
-                if parts[1].rsplit("-", 1)[0] == want:
+                if _pkg_name_from_pkgver(parts[1], r"_\d+$") == want:
                     return True
             return False
         if manager == "apk":
@@ -441,6 +448,9 @@ def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> 
     def wants(*mgrs: str) -> bool:
         return manager is None or manager in mgrs
 
+    def warn(msg: str) -> None:
+        print(f"[omni] Warning: {msg}", file=sys.stderr)
+
     try:
         if wants("apt", "apt-get", "debian"):
             status = os.path.join(root_real, "var", "lib", "dpkg", "status")
@@ -456,7 +466,9 @@ def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> 
                 capture_output=True,
                 text=True,
             )
-            if p.returncode == 0:
+            if p.returncode != 0:
+                warn(f"rpm query under {root_real} failed; base-provides may be incomplete.")
+            else:
                 names.extend((p.stdout or "").splitlines())
         if wants("xbps-install", "xbps", "void") and _which("xbps-query"):
             p = subprocess.run(
@@ -464,13 +476,15 @@ def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> 
                 capture_output=True,
                 text=True,
             )
-            if p.returncode == 0:
+            if p.returncode != 0:
+                warn(f"xbps query under {root_real} failed; base-provides may be incomplete.")
+            else:
                 for line in (p.stdout or "").splitlines():
                     parts = line.split(None, 2)
                     if len(parts) >= 2:
-                        names.append(parts[1].rsplit("-", 1)[0])
-    except Exception:
-        return sorted({str(n).strip() for n in names if str(n).strip()})
+                        names.append(_pkg_name_from_pkgver(parts[1], r"_\d+$"))
+    except Exception as e:
+        warn(f"could not fully read package databases under {root_real}: {e}")
     return sorted({str(n).strip() for n in names if str(n).strip()})
 
 
@@ -525,7 +539,7 @@ def _host_installed_packages(
                 for line in (p.stdout or "").splitlines():
                     parts = line.split(None, 2)
                     if len(parts) >= 2:
-                        names.append(parts[1].rsplit("-", 1)[0])
+                        names.append(_pkg_name_from_pkgver(parts[1], r"_\d+$"))
         elif manager == "apk":
             if not _which("apk"):
                 return []
@@ -535,8 +549,7 @@ def _host_installed_packages(
                 for line in (p.stdout or "").splitlines():
                     parts = line.split(None, 1)
                     if parts:
-                        pkgver = re.sub(r"-r\d+$", "", parts[0])
-                        names.append(pkgver.rsplit("-", 1)[0])
+                        names.append(_pkg_name_from_pkgver(parts[0], r"-r\d+$"))
         else:
             return []
     except Exception:
