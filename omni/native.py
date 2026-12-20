@@ -446,7 +446,10 @@ def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> 
     def wants(*mgrs: str) -> bool:
         return manager is None or manager in mgrs
 
+    reported: List[bool] = [False]
+
     def warn(msg: str) -> None:
+        reported[0] = True
         print(f"[omni] Warning: {msg}", file=sys.stderr)
 
     if not os.path.isdir(root_real):
@@ -472,22 +475,28 @@ def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> 
         if wants("apt", "apt-get", "debian"):
             status = os.path.join(root_real, "var", "lib", "dpkg", "status")
             if os.path.isfile(status):
-                saw_source = True
-                names.extend(_dpkg_status_packages(status))
+                found = _dpkg_status_packages(status)
+                if found:
+                    saw_source = True
+                    names.extend(found)
             elif manager is not None:
                 warn(f"dpkg status file not found under {root_real}; base-provides may be incomplete.")
         if wants("pacman", "yay", "paru", "arch"):
             local = os.path.join(root_real, "var", "lib", "pacman", "local")
             if os.path.isdir(local):
-                saw_source = True
-                names.extend(_pacman_local_packages(root_real))
+                found = _pacman_local_packages(root_real)
+                if found:
+                    saw_source = True
+                    names.extend(found)
             elif manager is not None:
                 warn(f"pacman local database not found under {root_real}; base-provides may be incomplete.")
         if wants("apk", "alpine"):
             apk_db = os.path.join(root_real, "lib", "apk", "db", "installed")
             if os.path.isfile(apk_db):
-                saw_source = True
-                names.extend(_apk_installed_packages(root_real))
+                found = _apk_installed_packages(root_real)
+                if found:
+                    saw_source = True
+                    names.extend(found)
             elif manager is not None:
                 warn(f"apk installed database not found under {root_real}; base-provides may be incomplete.")
         if wants("dnf", "yum", "zypper", "rpm", "fedora"):
@@ -505,8 +514,10 @@ def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> 
                 if p.returncode != 0:
                     warn(f"rpm query under {root_real} failed; base-provides may be incomplete.")
                 else:
-                    saw_source = True
-                    names.extend((p.stdout or "").splitlines())
+                    found = [n for n in (p.stdout or "").splitlines() if n.strip()]
+                    if found:
+                        saw_source = True
+                        names.extend(found)
         if wants("xbps-install", "xbps", "void"):
             if not _which("xbps-query"):
                 if manager is not None or xbps_db_present():
@@ -522,15 +533,18 @@ def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> 
                 if p.returncode != 0:
                     warn(f"xbps query under {root_real} failed; base-provides may be incomplete.")
                 else:
-                    saw_source = True
+                    found: List[str] = []
                     for line in (p.stdout or "").splitlines():
                         parts = line.split(None, 2)
                         if len(parts) >= 2:
-                            names.append(_pkg_name_from_pkgver(parts[1], r"_\d+$"))
+                            found.append(_pkg_name_from_pkgver(parts[1], r"_\d+$"))
+                    if found:
+                        saw_source = True
+                        names.extend(found)
     except Exception as e:
         warn(f"could not fully read package databases under {root_real}: {e}")
-    if not saw_source and manager is None:
-        warn(f"no supported package database found under {root_real}; base-provides may be incomplete.")
+    if not saw_source and not reported[0]:
+        warn(f"no installed packages found under {root_real}; base-provides may be incomplete.")
     return sorted({str(n).strip() for n in names if str(n).strip()})
 
 

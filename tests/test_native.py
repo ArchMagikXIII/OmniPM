@@ -467,7 +467,30 @@ class NativeFormatTests(unittest.TestCase):
         ), contextlib.redirect_stderr(err):
             names = native._installed_packages_under_root(td, None)
         self.assertEqual(names, [])
-        self.assertIn("no supported package database found", err.getvalue())
+        self.assertIn("no installed packages found", err.getvalue())
+
+    def test_base_provides_root_warns_on_empty_existing_database(self):
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stderr(err):
+            root = Path(td)
+            status = root / "var/lib/dpkg/status"
+            status.parent.mkdir(parents=True)
+            status.write_text("")
+            names = native._installed_packages_under_root(td, "apt")
+        self.assertEqual(names, [])
+        self.assertIn("no installed packages found", err.getvalue())
+
+    def test_base_provides_root_warns_on_empty_rpm_result(self):
+        err = io.StringIO()
+        fake = mock.Mock(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            native, "_which", return_value=True
+        ), mock.patch.object(
+            native.subprocess, "run", return_value=fake
+        ), contextlib.redirect_stderr(err):
+            names = native._installed_packages_under_root(td, "dnf")
+        self.assertEqual(names, [])
+        self.assertIn("no installed packages found", err.getvalue())
 
     @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
     def test_missing_dependencies_refuse_install_unless_force(self):
