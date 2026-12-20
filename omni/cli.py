@@ -629,6 +629,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             yes=bool(args.yes or direct_source_mode),
             dry_run=bool(getattr(args, "dry_run", False)),
             json_out=bool(getattr(args, "json", False)),
+            force=bool(getattr(args, "force", False)),
         )
 
     if _is_arch_input(source_url) or _is_arch_input(args.package):
@@ -646,6 +647,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 dry_run=bool(getattr(args, "dry_run", False)),
                 json_out=bool(getattr(args, "json", False)),
                 auto=False,
+                force=bool(getattr(args, "force", False)),
             )
             or 0
         )
@@ -660,6 +662,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 dry_run=bool(getattr(args, "dry_run", False)),
                 json_out=bool(getattr(args, "json", False)),
                 auto=False,
+                force=bool(getattr(args, "force", False)),
             )
             or 0
         )
@@ -674,6 +677,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 dry_run=bool(getattr(args, "dry_run", False)),
                 json_out=bool(getattr(args, "json", False)),
                 auto=False,
+                force=bool(getattr(args, "force", False)),
             )
             or 0
         )
@@ -714,6 +718,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             arch_name=args.package,
             arch_url=arch_url,
             record_source=arch_url,
+            force=bool(getattr(args, "force", False)),
         )
 
     if getattr(args, "aur", False):
@@ -967,6 +972,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 dry_run=bool(getattr(args, "dry_run", False)),
                 json_out=False,
                 auto=True,
+                force=bool(getattr(args, "force", False)),
             )
             if rc is None:
                 print("Trying Fedora RPM conversion...")
@@ -978,6 +984,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                     dry_run=bool(getattr(args, "dry_run", False)),
                     json_out=False,
                     auto=True,
+                    force=bool(getattr(args, "force", False)),
                 )
             if rc is None and res.repology_project:
                 # Void repo index is large; only consult it when Repology
@@ -991,6 +998,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                     dry_run=bool(getattr(args, "dry_run", False)),
                     json_out=False,
                     auto=True,
+                    force=bool(getattr(args, "force", False)),
                 )
             if rc is not None:
                 return rc
@@ -1922,14 +1930,16 @@ def _omni_package_parent() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(_omni_pkg.__file__)))
 
 
-def _install_omni_native(pkg_path: str, *, root: str = "/", db: Optional[str] = None) -> int:
+def _install_omni_native(
+    pkg_path: str, *, root: str = "/", db: Optional[str] = None, force: bool = False
+) -> int:
     """Install an Omni package with the native database (uses sudo if needed)."""
     from . import native
 
     if root != "/" or os.geteuid() == 0:
         try:
             files = native.install_omni_package(
-                pkg_path, root=root, db=db, execute_scriptlets=True
+                pkg_path, root=root, db=db, force=force, execute_scriptlets=True
             )
         except Exception as e:
             print(f"Omni-native install failed: {e}")
@@ -1944,12 +1954,22 @@ def _install_omni_native(pkg_path: str, *, root: str = "/", db: Optional[str] = 
         "sys.path.insert(0, sys.argv[4])\n"
         "from omni.native import install_omni_package\n"
         "files = install_omni_package(sys.argv[1], root=sys.argv[2], "
-        "db=sys.argv[3] or None, execute_scriptlets=True)\n"
+        "db=sys.argv[3] or None, force=sys.argv[5] == '1', execute_scriptlets=True)\n"
         "print(f'Installed {len(files)} file(s) with the Omni-native database.')\n"
     )
     print(f"Installing {os.path.basename(pkg_path)} with sudo (Omni-native mode)...")
     p = subprocess.run(
-        ["sudo", sys.executable, "-c", code, pkg_path, root, db or "", _omni_package_parent()]
+        [
+            "sudo",
+            sys.executable,
+            "-c",
+            code,
+            pkg_path,
+            root,
+            db or "",
+            _omni_package_parent(),
+            "1" if force else "0",
+        ]
     )
     return p.returncode
 
@@ -2023,6 +2043,7 @@ def _convert_to_omni_and_maybe_install(
     yes: bool,
     dry_run: bool = False,
     json_out: bool = False,
+    force: bool = False,
 ) -> int:
     """Convert a foreign package to the Omni-native format and optionally install it."""
     from .convert import convert_to_omni
@@ -2070,7 +2091,7 @@ def _convert_to_omni_and_maybe_install(
         if not _confirm("Install Omni-native package? [y/N] "):
             print("Aborted.")
             return 0
-    rc = _install_omni_native(out.target_package)
+    rc = _install_omni_native(out.target_package, force=force)
     if rc == 0:
         payload["installed"] = True
     if json_out:
@@ -2094,6 +2115,7 @@ def _convert_and_maybe_install(
     fedora_release: Optional[str] = None,
     xbps_name: Optional[str] = None,
     xbps_url: Optional[str] = None,
+    force: bool = False,
 ) -> int:
     from .convert import (
         convert_deb_to_arch_package,
@@ -2103,7 +2125,7 @@ def _convert_and_maybe_install(
 
     if install and not json_out and not dry_run and _omni_native_host():
         return _convert_to_omni_and_maybe_install(
-            src, out_dir=out_dir, install=True, yes=yes
+            src, out_dir=out_dir, install=True, yes=yes, force=force
         )
 
     if _is_xbps_input(src):
@@ -2204,6 +2226,7 @@ def _fetch_and_convert_deb(
     json_out: bool = False,
     auto: bool = False,
     target: str = "arch",
+    force: bool = False,
 ) -> Optional[int]:
     """Fetch a Debian package by name, convert it, and optionally install it.
 
@@ -2245,6 +2268,7 @@ def _fetch_and_convert_deb(
             yes=yes,
             dry_run=dry_run,
             json_out=json_out,
+            force=force,
         )
     return _convert_and_maybe_install(
         deb_path,
@@ -2256,6 +2280,7 @@ def _fetch_and_convert_deb(
         record_source=deb_url,
         debian_name=used_name,
         debian_url=deb_url,
+        force=force,
     )
 
 
@@ -2269,6 +2294,7 @@ def _fetch_and_convert_rpm(
     json_out: bool = False,
     auto: bool = False,
     target: str = "arch",
+    force: bool = False,
 ) -> Optional[int]:
     """Fetch a Fedora RPM by name, convert it, and optionally install it.
 
@@ -2310,6 +2336,7 @@ def _fetch_and_convert_rpm(
             yes=yes,
             dry_run=dry_run,
             json_out=json_out,
+            force=force,
         )
     return _convert_and_maybe_install(
         rpm_path,
@@ -2322,6 +2349,7 @@ def _fetch_and_convert_rpm(
         fedora_name=used_name,
         fedora_url=rpm_url,
         fedora_release=fedora_release,
+        force=force,
     )
 
 
@@ -2335,6 +2363,7 @@ def _fetch_and_convert_xbps(
     json_out: bool = False,
     auto: bool = False,
     target: str = "arch",
+    force: bool = False,
 ) -> Optional[int]:
     """Fetch a Void package by name, convert it to Arch, and optionally install it."""
     from .convert import fetch_xbps_package_by_name
@@ -2373,6 +2402,7 @@ def _fetch_and_convert_xbps(
             yes=yes,
             dry_run=dry_run,
             json_out=json_out,
+            force=force,
         )
     return _convert_and_maybe_install(
         xbps_path,
@@ -2384,6 +2414,7 @@ def _fetch_and_convert_xbps(
         record_source=xbps_url,
         xbps_name=used_name,
         xbps_url=xbps_url,
+        force=force,
     )
 
 
@@ -2399,6 +2430,7 @@ def _convert_arch_input(
     arch_name: Optional[str] = None,
     arch_url: Optional[str] = None,
     record_source: Optional[str] = None,
+    force: bool = False,
 ) -> int:
     """Convert an Arch package file to .deb/.rpm/.xbps (target=deb|rpm|xbps)."""
     from .convert import (
@@ -2415,10 +2447,11 @@ def _convert_arch_input(
             yes=yes,
             dry_run=dry_run,
             json_out=json_out,
+            force=force,
         )
     if install and not json_out and not dry_run and _omni_native_host():
         return _convert_to_omni_and_maybe_install(
-            src, out_dir=out_dir, install=True, yes=yes
+            src, out_dir=out_dir, install=True, yes=yes, force=force
         )
 
     if target == "rpm":
@@ -2522,6 +2555,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 yes=bool(args.yes),
                 auto=False,
                 target=getattr(args, "target", None) or "arch",
+                force=bool(getattr(args, "force", False)),
             )
             or 0
         )
@@ -2534,6 +2568,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 yes=bool(args.yes),
                 auto=False,
                 target=getattr(args, "target", None) or "arch",
+                force=bool(getattr(args, "force", False)),
             )
             or 0
         )
@@ -2546,6 +2581,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 yes=bool(args.yes),
                 auto=False,
                 target=getattr(args, "target", None) or "arch",
+                force=bool(getattr(args, "force", False)),
             )
             or 0
         )
@@ -2573,6 +2609,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
             arch_name=src,
             arch_url=arch_url,
             record_source=arch_url,
+            force=bool(getattr(args, "force", False)),
         )
     # File/URL input: dispatch by source kind and requested target format.
     # Defaults: Arch inputs -> deb, Deb/RPM inputs -> arch. Cross conversions
@@ -2607,6 +2644,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 out_dir=args.out,
                 install=bool(args.install),
                 yes=bool(getattr(args, "yes", False)),
+                force=bool(getattr(args, "force", False)),
             )
         if bool(args.install) and _omni_native_host():
             return _convert_to_omni_and_maybe_install(
@@ -2614,6 +2652,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 out_dir=args.out,
                 install=True,
                 yes=bool(getattr(args, "yes", False)),
+                force=bool(getattr(args, "force", False)),
             )
         if target == "arch":
             return _convert_and_maybe_install(
@@ -2623,6 +2662,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 yes=bool(args.yes),
                 dry_run=False,
                 json_out=False,
+                force=bool(getattr(args, "force", False)),
             )
         if kind == "arch":
             return _convert_arch_input(
@@ -2631,6 +2671,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 target=target,
                 install=bool(args.install),
                 yes=bool(getattr(args, "yes", False)),
+                force=bool(getattr(args, "force", False)),
             )
         from .convert import convert_package
 
@@ -2702,6 +2743,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
         yes=bool(args.yes),
         dry_run=False,
         json_out=False,
+        force=bool(getattr(args, "force", False)),
     )
 
 
@@ -2904,6 +2946,32 @@ def cmd_versions(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_base_provides(args: argparse.Namespace) -> int:
+    """Show or write base-system package names for native dependency checks."""
+    from . import native
+
+    names = native._host_installed_packages(getattr(args, "manager", None) or None)
+    if not names:
+        print(
+            "No installed host packages found (is a supported package manager available?).",
+            file=sys.stderr,
+        )
+        return 1
+    target = getattr(args, "output", None)
+    if not target and getattr(args, "db", None):
+        target = native.base_provides_path(args.db)
+    if target:
+        try:
+            native.write_base_provides(names, target)
+        except OSError as e:
+            print(f"Could not write base-provides file: {e}", file=sys.stderr)
+            return 1
+        print(f"Wrote {len(names)} base package name(s) to {target}.")
+        return 0
+    _emit_json({"provides": names})
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="omni",
@@ -2955,6 +3023,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--json", action="store_true", help="Output JSON (does not execute install)")
     i.add_argument("--dry-run", action="store_true", help="Show what would be installed without executing")
     i.add_argument("-y", "--yes", action="store_true", help="Do not prompt before installing")
+    i.add_argument("--force", action="store_true", help="Install Omni-native packages even when dependencies are missing")
     i.set_defaults(func=cmd_install)
 
     info = sub.add_parser("info", help="Show cross-distro package info for a project")
@@ -2998,6 +3067,7 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--target", choices=["arch", "deb", "rpm", "xbps", "omni"], default=None, help="Target format (default: arch for .deb/.rpm/.xbps inputs, deb for Arch inputs; omni builds an Omni-native package)")
     cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman, or Omni-native when the host has no native manager)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
+    cv.add_argument("--force", action="store_true", help="Install Omni-native packages even when dependencies are missing")
     cv.set_defaults(func=cmd_convert)
 
     ver = sub.add_parser("version", help="Show Omni version")
@@ -3007,6 +3077,12 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("package", nargs="?", help="Package/project name")
     v.add_argument("--json", action="store_true", help="Output JSON")
     v.set_defaults(func=cmd_versions)
+
+    bp = sub.add_parser("base-provides", help="Seed base-system package names for Omni-native dependency checks")
+    bp.add_argument("--manager", help="Host package manager to query (default: detected)")
+    bp.add_argument("--output", help="Write the base-provides JSON file to this path")
+    bp.add_argument("--db", help="Write base-provides.json beside this installed database")
+    bp.set_defaults(func=cmd_base_provides)
 
     return p
 
@@ -3045,6 +3121,7 @@ def _normalize_argv(argv: List[str]) -> List[str]:
         "self-update": "self-update",
         "selfupdate": "self-update",
         "convert": "convert",
+        "base-provides": "base-provides",
     }
     # normalize first positional token if it's a command/alias
     first = args[0].lower()

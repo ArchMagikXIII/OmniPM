@@ -4,7 +4,7 @@ _omni_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmds="search install translate detect info versions mappings update remove setup self-update version convert"
+  cmds="search install translate detect info versions mappings update remove setup self-update version convert base-provides"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
     return 0
@@ -12,10 +12,13 @@ _omni_completions() {
   sub="${COMP_WORDS[1]}"
   case "${sub}" in
     install)
-      COMPREPLY=( $(compgen -W "--from --to --manager --profile --deb --rpm --xbps --arch --aur --out --prefix --system --json --dry-run --yes -y -U --source-url" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--from --to --manager --profile --deb --rpm --xbps --arch --aur --out --prefix --system --json --dry-run --yes -y -U --source-url --force" -- "${cur}") )
       ;;
     convert)
-      COMPREPLY=( $(compgen -W "--out --deb --rpm --xbps --arch --target --install --yes -y" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--out --deb --rpm --xbps --arch --target --install --yes -y --force" -- "${cur}") )
+      ;;
+    base-provides)
+      COMPREPLY=( $(compgen -W "--manager --output --db" -- "${cur}") )
       ;;
     translate)
       COMPREPLY=( $(compgen -W "--from --to --profile --offline --verify --json" -- "${cur}") )

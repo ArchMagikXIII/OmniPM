@@ -1,6 +1,6 @@
 # fish completion for omni
 complete -c omni -f
-complete -c omni -n "__fish_use_subcommand" -a "search install translate detect info versions mappings update remove setup self-update version convert" -d "omni command"
+complete -c omni -n "__fish_use_subcommand" -a "search install translate detect info versions mappings update remove setup self-update version convert base-provides" -d "omni command"
 complete -c omni -n "__fish_seen_subcommand_from search" -l local -d "Search local/native package manager"
 complete -c omni -n "__fish_seen_subcommand_from search" -l native -d "Filter to detected native distro"
 complete -c omni -n "__fish_seen_subcommand_from search" -l to -d "Target family"
@@ -22,3 +22,7 @@ complete -c omni -n "__fish_seen_subcommand_from convert" -l arch -d "Arch packa
 complete -c omni -n "__fish_seen_subcommand_from convert" -l target -a "arch deb rpm xbps omni" -d "Target format"
 complete -c omni -n "__fish_seen_subcommand_from convert" -l install -d "Install converted package"
 complete -c omni -n "__fish_seen_subcommand_from convert" -s y -l yes -d "Auto confirm"
+complete -c omni -n "__fish_seen_subcommand_from install convert" -l force -d "Install despite missing dependencies"
+complete -c omni -n "__fish_seen_subcommand_from base-provides" -l manager -d "Host package manager"
+complete -c omni -n "__fish_seen_subcommand_from base-provides" -l output -d "Write base-provides JSON file"
+complete -c omni -n "__fish_seen_subcommand_from base-provides" -l db -d "Write sidecar beside installed database"

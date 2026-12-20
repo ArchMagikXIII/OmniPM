@@ -346,10 +346,17 @@ def _host_satisfies(dep: str, manager: Optional[str]) -> bool:
         if manager == "xbps-install":
             if not _which("xbps-query"):
                 return False
-            p = subprocess.run(
-                ["xbps-query", "-S", _dep_name(dep)], capture_output=True, text=True
-            )
-            return p.returncode == 0
+            p = subprocess.run(["xbps-query", "-l"], capture_output=True, text=True)
+            if p.returncode != 0:
+                return False
+            want = _dep_name(dep)
+            for line in (p.stdout or "").splitlines():
+                parts = line.split(None, 2)
+                if len(parts) < 2:
+                    continue
+                if parts[1].rsplit("-", 1)[0] == want:
+                    return True
+            return False
         if manager == "apk":
             if not _which("apk"):
                 return False
@@ -358,6 +365,83 @@ def _host_satisfies(dep: str, manager: Optional[str]) -> bool:
     except Exception:
         return False
     return False
+
+
+def _host_installed_packages(manager: Optional[str] = None) -> List[str]:
+    """Return installed package names from the host package manager."""
+    if manager is None:
+        try:
+            from .detect import detect_system
+
+            manager = detect_system().primary_manager
+        except Exception:
+            manager = None
+    if not manager:
+        return []
+    try:
+        if manager in ("pacman", "yay", "paru"):
+            if not _which("pacman"):
+                return []
+            p = subprocess.run(["pacman", "-Qq"], capture_output=True, text=True)
+            names = (p.stdout or "").splitlines() if p.returncode == 0 else []
+        elif manager in ("apt", "apt-get"):
+            if not _which("dpkg-query"):
+                return []
+            p = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Package}\\n"], capture_output=True, text=True
+            )
+            names = (p.stdout or "").splitlines() if p.returncode == 0 else []
+        elif manager in ("dnf", "yum", "zypper"):
+            if not _which("rpm"):
+                return []
+            p = subprocess.run(
+                ["rpm", "-qa", "--qf", "%{NAME}\\n"], capture_output=True, text=True
+            )
+            names = (p.stdout or "").splitlines() if p.returncode == 0 else []
+        elif manager == "xbps-install":
+            if not _which("xbps-query"):
+                return []
+            p = subprocess.run(["xbps-query", "-l"], capture_output=True, text=True)
+            names = []
+            if p.returncode == 0:
+                for line in (p.stdout or "").splitlines():
+                    parts = line.split(None, 2)
+                    if len(parts) >= 2:
+                        names.append(parts[1].rsplit("-", 1)[0])
+        elif manager == "apk":
+            if not _which("apk"):
+                return []
+            p = subprocess.run(["apk", "info"], capture_output=True, text=True)
+            names = []
+            if p.returncode == 0:
+                for line in (p.stdout or "").splitlines():
+                    parts = line.split(None, 1)
+                    if parts:
+                        pkgver = re.sub(r"-r\d+$", "", parts[0])
+                        names.append(pkgver.rsplit("-", 1)[0])
+        else:
+            return []
+    except Exception:
+        return []
+    return sorted({str(n).strip() for n in names if str(n).strip()})
+
+
+def base_provides_path(db_file: Optional[str] = None) -> str:
+    """Return the base-provides sidecar path beside an installed database."""
+    db = os.path.abspath(db_file or system_db_path())
+    return os.path.join(os.path.dirname(db), "base-provides.json")
+
+
+def write_base_provides(names: List[str], path: str) -> str:
+    """Write a base-provides JSON sidecar and return its path."""
+    out_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(out_dir, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"provides": sorted({str(n).strip() for n in names if str(n).strip()})}, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+    return path
 
 
 def _load_base_provides(db_file: str, data: Dict[str, Any]) -> set:
@@ -667,9 +751,14 @@ def install_omni_package(
     base_provides = _load_base_provides(db_file, data)
     missing_deps = check_dependencies(meta, data, base_provides=base_provides)
     if missing_deps:
+        if not force:
+            raise RuntimeError(
+                "Refusing to install Omni package: missing dependencies: "
+                + ", ".join(missing_deps)
+                + " (use --force to install anyway)"
+            )
         print(
-            "[omni] Warning: dependencies not satisfied by installed Omni packages, "
-            "the host package manager, or base-system provides: "
+            "[omni] Warning: installing with --force despite missing dependencies: "
             + ", ".join(missing_deps),
             file=sys.stderr,
         )
@@ -832,13 +921,12 @@ def remove_omni_package(
     data["packages"].pop(name, None)
     save_db(data, db_file)
     if can_run_scriptlets:
-        if not _run_scriptlet(
+        _run_scriptlet(
             scriptlets.get("post_remove"),
             cwd=root_real,
             args=_scriptlet_args("post_remove", old_version, old_version),
             name="post_remove",
-        ):
-            raise RuntimeError("Omni post_remove scriptlet failed.")
+        )
     return removed
 
 

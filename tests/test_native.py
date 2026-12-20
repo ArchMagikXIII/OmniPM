@@ -334,6 +334,101 @@ class NativeFormatTests(unittest.TestCase):
             )
             self.assertEqual(provided, {"libc", "glibc", "zlib"})
 
+    def test_host_satisfies_xbps_uses_installed_list(self):
+        called = []
+
+        def fake_run(cmd, capture_output=True, text=True):
+            called.append(cmd)
+            if cmd == ["xbps-query", "-l"]:
+                return mock.Mock(returncode=0, stdout="ii  glibc-2.39_1  GNU C library\n", stderr="")
+            return mock.Mock(returncode=1, stdout="", stderr="")
+
+        with (
+            mock.patch.object(native, "_which", return_value=True),
+            mock.patch.object(native.subprocess, "run", side_effect=fake_run),
+        ):
+            self.assertTrue(native._host_satisfies("glibc>=2.0", "xbps-install"))
+            self.assertFalse(native._host_satisfies("zlib", "xbps-install"))
+        self.assertNotIn(["xbps-query", "-S", "glibc"], called)
+
+    def test_base_provides_seed_from_host(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "installed-db.json")
+            fake = mock.Mock(returncode=0, stdout="glibc\nzlib\n", stderr="")
+            with (
+                mock.patch.object(native, "_which", return_value=True),
+                mock.patch.object(native.subprocess, "run", return_value=fake),
+            ):
+                names = native._host_installed_packages("pacman")
+            self.assertEqual(names, ["glibc", "zlib"])
+            path = native.base_provides_path(db)
+            native.write_base_provides(names, path)
+            self.assertEqual(path, str(Path(td) / "base-provides.json"))
+            self.assertEqual(
+                native._load_base_provides(db, {"packages": {}}), {"glibc", "zlib"}
+            )
+
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
+    def test_missing_dependencies_refuse_install_unless_force(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            (stage / "usr/bin").mkdir(parents=True)
+            (stage / "usr/bin/app").write_text("x\n")
+            pkg = native.build_omni_package(
+                str(stage),
+                str(root / "out"),
+                name="app",
+                version="1.0-1",
+                deps=["omni-missing-dependency-xyz"],
+            )
+            dest = root / "system"
+            dest.mkdir()
+            db = str(root / "db.json")
+            with self.assertRaises(RuntimeError) as ctx:
+                native.install_omni_package(pkg, root=str(dest), db=db)
+            self.assertIn("missing dependencies", str(ctx.exception))
+            self.assertFalse((dest / "usr/bin/app").exists())
+            native.write_base_provides(
+                ["omni-missing-dependency-xyz"],
+                native.base_provides_path(db),
+            )
+            native.install_omni_package(pkg, root=str(dest), db=db)
+            self.assertTrue((dest / "usr/bin/app").exists())
+
+            stage2 = root / "stage2"
+            (stage2 / "usr/bin").mkdir(parents=True)
+            (stage2 / "usr/bin/app2").write_text("y\n")
+            pkg2 = native.build_omni_package(
+                str(stage2),
+                str(root / "out"),
+                name="app2",
+                version="1.0-1",
+                deps=["omni-other-missing-dep-xyz"],
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                native.install_omni_package(pkg2, root=str(dest), db=db, force=True)
+            self.assertTrue((dest / "usr/bin/app2").exists())
+            self.assertIn("installing with --force despite missing dependencies", err.getvalue())
+
+    def test_cli_base_provides_writes_sidecar(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = str(Path(td) / "base-provides.json")
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    native, "_host_installed_packages", return_value=["glibc", "zlib"]
+                ),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = cli_module.main(["base-provides", "--output", out])
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertEqual(
+                native._load_base_provides(str(Path(td) / "db.json"), {"packages": {}}),
+                {"glibc", "zlib"},
+            )
+
     def test_cli_remove_falls_back_when_system_db_unreadable(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -499,11 +594,11 @@ class OmniConversionTests(unittest.TestCase):
             installed = []
             orig_install = cli_module._install_omni_native
 
-            def fake_install(pkg_path):
+            def fake_install(pkg_path, **kwargs):
                 installed.append(pkg_path)
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    return orig_install(pkg_path, root=str(dest), db=db)
+                    return orig_install(pkg_path, root=str(dest), db=db, **kwargs)
 
             parser = build_parser()
             args = parser.parse_args(
@@ -543,11 +638,11 @@ class OmniConversionTests(unittest.TestCase):
             seen = []
             orig_install = cli_module._install_omni_native
 
-            def fake_install(pkg_path):
+            def fake_install(pkg_path, **kwargs):
                 seen.append(pkg_path)
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    return orig_install(pkg_path, root=str(dest), db=db)
+                    return orig_install(pkg_path, root=str(dest), db=db, **kwargs)
 
             buf = io.StringIO()
             with (
