@@ -82,6 +82,32 @@ def test_remove(tmp_path):
     assert omnios.is_installed_omnios("tiny", root) is False
 
 
+def test_zstd_package_readable(tmp_path):
+    """OmniOS ships Python 3.13 (no native tarfile zstd): .omni packages
+    packed with zstd must still be readable via the zstd-binary fallback."""
+    import shutil as _sh
+    import subprocess
+    if not _sh.which("zstd"):
+        import pytest
+        pytest.skip("zstd binary not available")
+    root = _root_with_repo(tmp_path)
+    repo = Path((root / "etc/omni/repos.conf").read_text().strip())
+    # Build a zstd tarball by hand (tarfile w:zstd may not exist on 3.13).
+    staging = tmp_path / "staging"
+    (staging / "usr/bin").mkdir(parents=True)
+    (staging / ".PKGINFO").write_text("pkgname=zt\npkgver=1\n")
+    (staging / "usr/bin/zt").write_bytes(b"x")
+    with tarfile.open(repo / "zt-1.omni", "w") as tf:
+        tf.add(str(staging / ".PKGINFO"), arcname=".PKGINFO")
+        tf.add(str(staging / "usr/bin/zt"), arcname="usr/bin/zt")
+    # Re-compress to zstd on disk.
+    subprocess.run(["zstd", "-q", "-f", str(repo / "zt-1.omni"), "-o", str(repo / "ztz.omni")], check=True)
+    (repo / "zt-1.omni").unlink()
+    (repo / "ztz.omni").rename(repo / "zt-1.omni")
+    assert omnios.install_packages(["zt"], root=root) == 0
+    assert (root / "usr/bin/zt").exists()
+
+
 def test_detect_omnios(monkeypatch):
     from omni import detect
     info = detect._family_from("omnios", ["arch"], ["omni"])
