@@ -205,6 +205,10 @@ omni install fortunes-debian-hints  # auto: no Arch equivalent -> fetch Debian .
 5. **Source-build fallback** when no verified native equivalent exists, or directly with `omni install -U <url>`.
 6. **Heuristic result** for display/translation output when nothing is confirmed; install treats this as unresolved rather than passing a guessed name to the host manager.
 
+## Omni-native package groundwork
+
+`omni/native.py` defines an Omni-native package format (`.omni.tar.zst` with `.omni-meta.json` recording name, version, arch, dependencies, provides/conflicts, scriptlets, source provenance and the owned file list) plus an installed-package database (`~/.local/share/omnipkg/installed-db.json`) for file ownership, conflict checks, install and remove. When the host has no native package manager, `install_mode()` returns `omni-native` instead of guessing a host manager; the rest of the CLI still uses the native-manager flow.
+
 ## Configuration
 
 You can add your own mappings without modifying source code:
@@ -243,7 +247,7 @@ Advanced profile-aware schema (optional):
 ## Project layout
 
 ```text
-omni/                 # Python package (CLI, detection, repology client, translation)
+omni/                 # Python package (CLI, detection, repology client, translation, native format)
 omni/data/            # Bundled mapping data (included in wheels/sdists)
 scripts/omni          # Source-checkout wrapper script
 omni/data/completions/  # bundled fish/bash completions
