@@ -3080,6 +3080,7 @@ class TestConvertArchToRpm(unittest.TestCase):
 
             with (
                 mock.patch.object(convert_module, "_load_arch_repo_index", side_effect=fake_index),
+                mock.patch.object(convert_module, "_x86_cpu_level", return_value=1),
                 mock.patch.object(convert_module, "_download_file", return_value="/tmp/sl.pkg.tar.zst") as dl,
             ):
                 fetched = fetch_arch_package_by_name("sl", out_dir=td, host_arch="x86_64")
@@ -3118,6 +3119,7 @@ class TestConvertArchToRpm(unittest.TestCase):
 
             with (
                 mock.patch.object(convert_module, "_load_arch_repo_index", side_effect=fake_index),
+                mock.patch.object(convert_module, "_x86_cpu_level", return_value=1),
                 mock.patch.object(convert_module, "_download_file", return_value="/tmp/cachyos-tool.pkg.tar.zst") as dl,
             ):
                 fetched = fetch_arch_package_by_name("cachyos-tool", out_dir=td, host_arch="x86_64")
@@ -3130,6 +3132,36 @@ class TestConvertArchToRpm(unittest.TestCase):
             )
             self.assertEqual(calls, [("cachyos", "x86_64")])
             dl.assert_called_once()
+
+    def test_cachyos_repo_order_follows_cpu_level(self):
+        with mock.patch.object(convert_module, "_x86_cpu_level", return_value=4):
+            order = convert_module._arch_repo_search_order("x86_64")
+        self.assertEqual(
+            order,
+            [
+                "cachyos-v4", "cachyos-core-v4", "cachyos-extra-v4",
+                "cachyos-v3", "cachyos-core-v3", "cachyos-extra-v3",
+                "cachyos", "extra", "core",
+            ],
+        )
+        with mock.patch.object(convert_module, "_x86_cpu_level", return_value=3):
+            order = convert_module._arch_repo_search_order("x86_64")
+        self.assertNotIn("cachyos-v4", order)
+        self.assertEqual(order[0], "cachyos-v3")
+        self.assertEqual(order[-3:], ["cachyos", "extra", "core"])
+        with mock.patch.object(convert_module, "_x86_cpu_level", return_value=1):
+            order = convert_module._arch_repo_search_order("x86_64")
+        self.assertEqual(order, ["cachyos", "extra", "core"])
+        self.assertEqual(convert_module._arch_repo_search_order("aarch64"), ["extra", "core"])
+
+    def test_coordinate_cpu_level_flags(self):
+        # v3 flags only: no AVX-512.
+        flags = "flags\t\t: fpu vme avx avx2 bmi1 bmi2 fma movbe f16c sse4_1 sse4_2 ssse3 cx16 lahf_lm popcnt pni\n"
+        with mock.patch("builtins.open", mock.mock_open(read_data=flags)):
+            self.assertEqual(convert_module._x86_cpu_level(), 3)
+        flags4 = flags.replace("avx2", "avx2 avx512f avx512bw avx512cd avx512dq avx512vl")
+        with mock.patch("builtins.open", mock.mock_open(read_data=flags4)):
+            self.assertEqual(convert_module._x86_cpu_level(), 4)
 
     def test_cli_arch_and_target_flags(self):
         parser = build_parser()

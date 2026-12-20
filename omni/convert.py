@@ -10,6 +10,7 @@ import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -3582,6 +3583,50 @@ _CACHYOS_REPOS = {
     "cachyos-core-v4": "x86_64_v4",
     "cachyos-extra-v4": "x86_64_v4",
 }
+_CACHYOS_LEVEL_REPOS = {
+    4: ("cachyos-v4", "cachyos-core-v4", "cachyos-extra-v4"),
+    3: ("cachyos-v3", "cachyos-core-v3", "cachyos-extra-v3"),
+}
+
+
+def _x86_cpu_level() -> int:
+    """Best-effort x86-64 microarchitecture level (1-4) from CPU flags."""
+    flags: set[str] = set()
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.lower().startswith("flags"):
+                    flags = set(line.split(":", 1)[1].split())
+                    break
+    except OSError:
+        return 1
+    if not flags:
+        return 1
+    if {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"} <= flags:
+        return 4
+    if {"avx2", "bmi1", "bmi2", "fma", "avx", "movbe", "f16c"} <= flags:
+        return 3
+    if {"cx16", "lahf_lm", "popcnt", "pni", "sse4_1", "sse4_2", "ssse3"} <= flags:
+        return 2
+    return 1
+
+
+def _arch_repo_search_order(arch: str) -> List[str]:
+    """Repos to search for a package, in order.
+
+    CachyOS optimized repos come first only for CPU levels the host supports
+    (v4, then v3); the generic CachyOS repo is last among CachyOS repos.
+    Official Arch repos come last. CachyOS is searched before official Arch
+    because downloaded packages are now checksum-verified.
+    """
+    repos: List[str] = []
+    if (arch or "").strip().lower() == "x86_64":
+        level = _x86_cpu_level()
+        for lvl in range(level, 2, -1):
+            repos.extend(_CACHYOS_LEVEL_REPOS.get(lvl, ()))
+        repos.append("cachyos")
+    repos.extend(_ARCH_REPOS)
+    return repos
 
 
 def _arch_repo_base_url(repo: str, arch: str) -> Optional[str]:
@@ -3638,6 +3683,11 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
             with zstd.open(db_path, "rb") as raw:
                 raw_bytes = raw.read()
         except ImportError:
+            if not _which("zstd"):
+                raise RuntimeError(
+                    f"Cannot read CachyOS repo {db_name}: Python zstd support and the "
+                    "zstd tool are both missing. Install zstd and try again."
+                )
             proc = subprocess.run(["zstd", "-dc", db_path], capture_output=True)
             if proc.returncode != 0:
                 raise RuntimeError(
@@ -3675,12 +3725,13 @@ def fetch_arch_package_by_name(
 
     arch = (host_arch or platform.machine() or "x86_64").strip().lower()
     os.makedirs(out_dir, exist_ok=True)
-    repos = list(_CACHYOS_REPOS) if arch == "x86_64" else []
-    repos.extend(_ARCH_REPOS)
+    repos = _arch_repo_search_order(arch)
     for repo in repos:
         try:
             index = _load_arch_repo_index(repo, arch)
-        except Exception:
+        except Exception as e:
+            if repo in _CACHYOS_REPOS:
+                print(f"[omni] Warning: could not load CachyOS repo {repo}: {e}", file=sys.stderr)
             continue
         entry = index.get((name or "").strip().lower())
         if entry:
