@@ -50,7 +50,7 @@ def _infer_project_from_url(url: str) -> str:
 
 
 def _fetch_aur_git_url(name: str) -> Optional[str]:
-    """Query the AUR RPC API for a package's Git clone URL."""
+    """Query the AUR RPC API and return the package's AUR Git clone URL."""
     encoded = urllib.parse.quote(name.strip())
     url = f"https://aur.archlinux.org/rpc/?v=5&type=info&arg={encoded}"
     try:
@@ -62,11 +62,33 @@ def _fetch_aur_git_url(name: str) -> Optional[str]:
     results = data.get("results") or []
     if not results:
         return None
+    chosen = None
     for entry in results:
-        if str(entry.get("PackageBase") or "").strip().lower() == name.strip().lower():
-            return entry.get("URL") or entry.get("URLPath") or None
-    entry = results[0]
-    return entry.get("URL") or entry.get("URLPath") or None
+        base = str(entry.get("PackageBase") or "")
+        if base.strip().lower() == name.strip().lower():
+            chosen = entry
+            break
+        if str(entry.get("Name") or "").strip().lower() == name.strip().lower():
+            chosen = entry
+            break
+    if chosen is None:
+        chosen = results[0]
+    base = str(chosen.get("PackageBase") or chosen.get("Name") or name).strip()
+    if not base or "/" in base or base in (".", ".."):
+        return None
+    return f"https://aur.archlinux.org/{urllib.parse.quote(base)}.git"
+
+
+def _fetch_aur_pkgbuild(base: str) -> Optional[str]:
+    """Fetch the PKGBUILD text from the AUR web interface."""
+    encoded = urllib.parse.quote(base.strip(), safe="")
+    url = f"https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h={encoded}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
 
 
 def _emit_json(data: Any) -> None:
@@ -692,7 +714,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         )
 
     if getattr(args, "aur", False):
-        from .bridge import build_from_source
+        import tempfile
 
         git_url = _fetch_aur_git_url(args.package)
         if not git_url:
@@ -710,11 +732,53 @@ def cmd_install(args: argparse.Namespace) -> int:
             else:
                 print(f"AUR package not found: {args.package}")
             return 1
+        base = git_url.rsplit("/", 1)[-1]
+        if base.endswith(".git"):
+            base = base[:-4]
+        pkgbuild = _fetch_aur_pkgbuild(base)
         if not getattr(args, "json", False):
             print(f"[omni] Found AUR package: {args.package} -> {git_url}")
-        source_url = git_url
-        direct_source_mode = True
-        args.package = _infer_project_from_url(source_url)
+            print("--- PKGBUILD ---")
+            print(pkgbuild if pkgbuild else "(could not fetch PKGBUILD)")
+            print("--- end PKGBUILD ---")
+        if getattr(args, "dry_run", False) or getattr(args, "json", False):
+            data = {
+                "mode": "aur",
+                "source_kind": "aur",
+                "source": args.package,
+                "git_url": git_url,
+                "pkgbuild": pkgbuild,
+                "ok": pkgbuild is not None,
+                "error": None if pkgbuild is not None else "Could not fetch PKGBUILD",
+                "dry_run": bool(getattr(args, "dry_run", False)),
+                "installed": False,
+            }
+            if getattr(args, "json", False):
+                _emit_json(data)
+            else:
+                print("Dry run: no changes made.")
+            return 0 if pkgbuild is not None else 1
+        if pkgbuild is None:
+            print("Could not fetch the PKGBUILD; refusing to build an unverified AUR package.")
+            return 1
+        if not args.yes and not _confirm("Review the PKGBUILD above. Build and install this AUR package? [y/N] "):
+            print("Aborted.")
+            return 1
+        if shutil.which("makepkg") is None:
+            print("makepkg is required to build AUR packages; install pacman's base-devel tools.")
+            return 1
+        build_dir = tempfile.mkdtemp(prefix=f"omni-aur-{base}-")
+        clone = subprocess.run(["git", "clone", "--depth", "1", git_url, build_dir])
+        if clone.returncode != 0:
+            print(f"Failed to clone AUR repository: {git_url}")
+            return clone.returncode or 1
+        print(f"[omni] Building AUR package {base} with makepkg...")
+        built = subprocess.run(["makepkg", "-si"], cwd=build_dir)
+        if built.returncode != 0:
+            print(f"makepkg failed for {base} (exit {built.returncode}).")
+            return built.returncode or 1
+        print(f"AUR package {base} installed.")
+        return 0
 
     # Direct source URL mode: skip package-manager resolution and go straight to build/install.
     if direct_source_mode:

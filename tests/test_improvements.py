@@ -11,6 +11,8 @@ from unittest import mock
 import omni.mappings as mappings_module
 from omni import backend
 from omni.cli import (
+    _fetch_aur_git_url,
+    _fetch_aur_pkgbuild,
     _is_newer_version,
     _latest_github_release,
     _pipx_editable_repo,
@@ -531,6 +533,77 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             main(["install", "-U", "https://github.com/user/repo", "--dry-run"]),
             0,
         )
+
+
+class AURHelpersTests(unittest.TestCase):
+    class _Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self.data
+
+    def test_fetch_aur_git_url_returns_git_clone_url(self):
+        payload = b'{"results": [{"Name": "foo", "PackageBase": "foo-bin", "URL": "https://example.com/homepage"}]}'
+        with mock.patch(
+            "omni.cli.urllib.request.urlopen", return_value=self._Resp(payload)
+        ):
+            url = _fetch_aur_git_url("foo")
+        self.assertEqual(url, "https://aur.archlinux.org/foo-bin.git")
+
+    def test_fetch_aur_git_url_none_when_missing(self):
+        with mock.patch(
+            "omni.cli.urllib.request.urlopen", return_value=self._Resp(b'{"results": []}')
+        ):
+            self.assertIsNone(_fetch_aur_git_url("nope"))
+
+    def test_fetch_aur_pkgbuild(self):
+        captured = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            return self._Resp(b"pkgname=foo\n")
+
+        with mock.patch("omni.cli.urllib.request.urlopen", side_effect=fake_urlopen):
+            text = _fetch_aur_pkgbuild("foo-bin")
+        self.assertEqual(text, "pkgname=foo\n")
+        self.assertEqual(
+            captured["url"],
+            "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=foo-bin",
+        )
+
+    def test_aur_install_dry_run_shows_pkgbuild(self):
+        buf = io.StringIO()
+        with mock.patch(
+            "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
+        ), mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"):
+            with contextlib.redirect_stdout(buf):
+                rc = main(["install", "foo", "--aur", "--dry-run"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("pkgname=foo", out)
+        self.assertIn("Dry run: no changes made.", out)
+
+    def test_aur_install_refuses_without_confirmation(self):
+        buf = io.StringIO()
+        with mock.patch(
+            "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
+        ), mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"), mock.patch(
+            "omni.cli._confirm", return_value=False
+        ), mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"), mock.patch(
+            "omni.cli.subprocess.run"
+        ) as run:
+            with contextlib.redirect_stdout(buf):
+                rc = main(["install", "foo", "--aur"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Aborted.", buf.getvalue())
+        run.assert_not_called()
 
 
 if __name__ == "__main__":
