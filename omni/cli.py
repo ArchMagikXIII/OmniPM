@@ -95,6 +95,80 @@ def _emit_json(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
+_AUR_REQUIRED_TOOLS = ("makepkg", "git")
+_AUR_INSTALL_CMD = "sudo pacman -S --needed base-devel git"
+
+
+def _aur_error(args: argparse.Namespace, message: str, git_url: Optional[str] = None) -> int:
+    if getattr(args, "json", False):
+        data = {
+            "mode": "aur",
+            "source_kind": "aur",
+            "source": args.package,
+            "ok": False,
+            "error": message,
+            "installed": False,
+        }
+        if git_url:
+            data["git_url"] = git_url
+        _emit_json(data)
+    else:
+        print(message)
+    return 1
+
+
+def _ensure_aur_prerequisites(args: argparse.Namespace) -> int:
+    """Check (and offer to install) the tools needed to build AUR packages."""
+    if shutil.which("pacman") is None:
+        return _aur_error(
+            args,
+            "AUR builds need an Arch/pacman host; this system has no pacman. "
+            "Use `omni install <pkg> --arch` to convert, or a source build.",
+        )
+    if os.geteuid() == 0:
+        return _aur_error(
+            args,
+            "makepkg refuses to run as root; re-run as your normal user "
+            "(it will sudo for the install step).",
+        )
+    missing = [tool for tool in _AUR_REQUIRED_TOOLS if shutil.which(tool) is None]
+    if not missing:
+        return 0
+    missing_text = ", ".join(missing)
+    if getattr(args, "json", False):
+        return _aur_error(
+            args,
+            f"Missing AUR build tools: {missing_text}. Install them with: {_AUR_INSTALL_CMD}",
+        )
+    if getattr(args, "yes", False):
+        proceed = True
+    else:
+        proceed = _confirm(
+            f"Missing AUR build tools ({missing_text}). "
+            f"Install them with `{_AUR_INSTALL_CMD}`? [y/N] "
+        )
+    if not proceed:
+        return _aur_error(
+            args,
+            f"Missing AUR build tools: {missing_text}. Install them with: {_AUR_INSTALL_CMD}",
+        )
+    print(f"[omni] Installing AUR build tools: {_AUR_INSTALL_CMD}")
+    installed = subprocess.run(["sudo", "pacman", "-S", "--needed", "base-devel", "git"])
+    if installed.returncode != 0:
+        return _aur_error(
+            args,
+            f"Could not install AUR build tools. Run: {_AUR_INSTALL_CMD}",
+        )
+    still_missing = [tool for tool in _AUR_REQUIRED_TOOLS if shutil.which(tool) is None]
+    if still_missing:
+        return _aur_error(
+            args,
+            f"Missing AUR build tools after install: {', '.join(still_missing)}. "
+            f"Run: {_AUR_INSTALL_CMD}",
+        )
+    return 0
+
+
 def cmd_detect(args: argparse.Namespace) -> int:
     info = detect_system()
     data = {
@@ -741,6 +815,9 @@ def cmd_install(args: argparse.Namespace) -> int:
     if getattr(args, "aur", False):
         import tempfile
 
+        prereq_rc = _ensure_aur_prerequisites(args)
+        if prereq_rc:
+            return prereq_rc
         git_url = _fetch_aur_git_url(args.package)
         if not git_url:
             if getattr(args, "json", False):
@@ -789,9 +866,6 @@ def cmd_install(args: argparse.Namespace) -> int:
         if not args.yes and not _confirm("Review the PKGBUILD above. Build and install this AUR package? [y/N] "):
             print("Aborted.")
             return 1
-        if shutil.which("makepkg") is None:
-            print("makepkg is required to build AUR packages; install pacman's base-devel tools.")
-            return 1
         build_dir = tempfile.mkdtemp(prefix=f"omni-aur-{base}-")
         clone = subprocess.run(["git", "clone", "--depth", "1", git_url, build_dir])
         if clone.returncode != 0:
@@ -809,7 +883,10 @@ def cmd_install(args: argparse.Namespace) -> int:
             print("The cloned PKGBUILD differs from the reviewed PKGBUILD; refusing to build.")
             return 1
         print(f"[omni] Building AUR package {base} with makepkg...")
-        built = subprocess.run(["makepkg", "-si"], cwd=build_dir)
+        makepkg_cmd = ["makepkg", "-si"]
+        if args.yes:
+            makepkg_cmd.append("--noconfirm")
+        built = subprocess.run(makepkg_cmd, cwd=build_dir)
         if built.returncode != 0:
             print(f"makepkg failed for {base} (exit {built.returncode}).")
             return built.returncode or 1
@@ -1901,7 +1978,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     # map package names per family
     pkgs = {
         "debian": ["git","cmake","meson","ninja-build","make","gcc","g++","cargo","golang-go","python3-pip","patch","pkg-config","nodejs","npm","libasound2-dev","libmpg123-dev","libflac-dev","libogg-dev","libvorbis-dev","libglib2.0-dev","libgtk-4-dev","libadwaita-1-dev","libudev-dev","libdrm-dev","libgbm-dev","libdbus-1-dev","gettext","desktop-file-utils","appstream"],
-        "arch":   ["git","cmake","meson","ninja","make","gcc","rust","go","python-pip","patch","pkgconf","nodejs","npm","alsa-lib","mpg123","flac","libogg","libvorbis","glib2","gtk4","libadwaita","systemd-libs","libdrm","mesa","dbus","gettext","desktop-file-utils","appstream"],
+        "arch":   ["base-devel","git","cmake","meson","ninja","make","gcc","rust","go","python-pip","patch","pkgconf","nodejs","npm","alsa-lib","mpg123","flac","libogg","libvorbis","glib2","gtk4","libadwaita","systemd-libs","libdrm","mesa","dbus","gettext","desktop-file-utils","appstream"],
         "fedora": ["git","cmake","meson","ninja-build","make","gcc","gcc-c++","cargo","golang","python3-pip","patch","pkgconf-pkg-config","nodejs","npm","alsa-lib-devel","mpg123-devel","flac-devel","libogg-devel","libvorbis-devel","glib2-devel","gtk4-devel","libadwaita-devel","libudev-devel","libdrm-devel","mesa-libgbm-devel","dbus-devel","gettext-devel","desktop-file-utils","appstream"],
         "void":   ["git","cmake","meson","ninja","make","gcc","cargo","go","python3-pip","patch","pkg-config","nodejs","alsa-lib-devel","mpg123-devel","flac","libogg-devel","libvorbis-devel","glib-devel","gtk4-devel","libadwaita-devel","eudev-libudev-devel","libdrm-devel","libgbm-devel","dbus-devel","gettext-devel","desktop-file-utils","AppStream-devel"],
     }.get(info.distro_family, common)

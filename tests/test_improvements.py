@@ -395,6 +395,21 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         self.assertIn(["pipx", "uninstall", "omnipkg"], calls)
         self.assertIn(["pipx", "install", "-e", "/fake/repo"], calls)
 
+    def test_setup_arch_includes_base_devel(self):
+        info = types.SimpleNamespace(distro_family="arch", primary_manager="pacman")
+        captured = {}
+
+        def fake_run(cmd, **_kwargs):
+            captured["cmd"] = cmd
+            return types.SimpleNamespace(returncode=0)
+
+        with mock.patch("omni.cli.detect_system", return_value=info), mock.patch(
+            "omni.cli.subprocess.run", side_effect=fake_run
+        ):
+            rc = cmd_setup(types.SimpleNamespace(yes=True))
+        self.assertEqual(rc, 0)
+        self.assertIn("base-devel", captured["cmd"])
+
     def test_setup_void_packages_verified_names(self):
         info = types.SimpleNamespace(
             distro_family="void", primary_manager="xbps-install"
@@ -639,7 +654,9 @@ class AURHelpersTests(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch(
             "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
-        ), mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"):
+        ), mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"), mock.patch(
+            "omni.cli.shutil.which", return_value="/usr/bin/makepkg"
+        ), mock.patch("omni.cli.os.geteuid", return_value=1000):
             with contextlib.redirect_stdout(buf):
                 rc = main(["install", "foo", "--aur", "--dry-run"])
         self.assertEqual(rc, 0)
@@ -654,6 +671,8 @@ class AURHelpersTests(unittest.TestCase):
         ), mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"), mock.patch(
             "omni.cli._confirm", return_value=False
         ), mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"), mock.patch(
+            "omni.cli.os.geteuid", return_value=1000
+        ), mock.patch(
             "omni.cli.subprocess.run"
         ) as run:
             with contextlib.redirect_stdout(buf):
@@ -661,7 +680,6 @@ class AURHelpersTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("Aborted.", buf.getvalue())
         run.assert_not_called()
-
 
     def test_aur_install_refuses_changed_pkgbuild_after_clone(self):
         buf = io.StringIO()
@@ -683,6 +701,7 @@ class AURHelpersTests(unittest.TestCase):
             mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"),
             mock.patch("omni.cli._confirm", return_value=True),
             mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"),
+            mock.patch("omni.cli.os.geteuid", return_value=1000),
             mock.patch("omni.cli.subprocess.run", side_effect=fake_run),
             contextlib.redirect_stdout(buf),
         ):
@@ -690,6 +709,142 @@ class AURHelpersTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("differs from the reviewed PKGBUILD", buf.getvalue())
         self.assertFalse(any(c[0] == "makepkg" for c in calls))
+
+    def test_aur_refuses_without_pacman_before_pkgbuild_fetch(self):
+        buf = io.StringIO()
+        with (
+            mock.patch(
+                "omni.cli.shutil.which",
+                side_effect=lambda name: None if name == "pacman" else f"/usr/bin/{name}",
+            ),
+            mock.patch("omni.cli.os.geteuid", return_value=1000),
+            mock.patch("omni.cli._fetch_aur_git_url") as fetch_url,
+            mock.patch("omni.cli._fetch_aur_pkgbuild") as fetch_pkgbuild,
+            mock.patch("omni.cli.subprocess.run") as run,
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur"])
+        self.assertEqual(rc, 1)
+        out = buf.getvalue()
+        self.assertIn("no pacman", out)
+        self.assertIn("omni install <pkg> --arch", out)
+        fetch_url.assert_not_called()
+        fetch_pkgbuild.assert_not_called()
+        run.assert_not_called()
+
+    def test_aur_offers_install_when_makepkg_missing_and_rechecks(self):
+        buf = io.StringIO()
+        calls = []
+        prompts = []
+        state = {"makepkg": False}
+
+        def fake_which(name):
+            if name == "makepkg":
+                return "/usr/bin/makepkg" if state["makepkg"] else None
+            if name in ("pacman", "git", "sudo"):
+                return f"/usr/bin/{name}"
+            return None
+
+        def fake_confirm(prompt):
+            prompts.append(prompt)
+            return True
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ["sudo", "pacman"]:
+                state["makepkg"] = True
+                return mock.Mock(returncode=0)
+            if cmd[:2] == ["git", "clone"]:
+                with open(os.path.join(cmd[-1], "PKGBUILD"), "w", encoding="utf-8") as f:
+                    f.write("pkgname=foo\n")
+                return mock.Mock(returncode=0)
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch("omni.cli.shutil.which", side_effect=fake_which),
+            mock.patch("omni.cli.os.geteuid", return_value=1000),
+            mock.patch("omni.cli._confirm", side_effect=fake_confirm),
+            mock.patch(
+                "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
+            ),
+            mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"),
+            mock.patch("omni.cli.subprocess.run", side_effect=fake_run),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur"])
+        self.assertEqual(rc, 0)
+        self.assertIn("sudo pacman -S --needed base-devel git", prompts[0])
+        self.assertIn(
+            ["sudo", "pacman", "-S", "--needed", "base-devel", "git"], calls
+        )
+        self.assertIn(["makepkg", "-si"], calls)
+
+    def test_aur_missing_tools_refusal_names_install_command(self):
+        buf = io.StringIO()
+        with (
+            mock.patch(
+                "omni.cli.shutil.which",
+                side_effect=lambda name: None if name == "makepkg" else f"/usr/bin/{name}",
+            ),
+            mock.patch("omni.cli.os.geteuid", return_value=1000),
+            mock.patch("omni.cli._confirm", return_value=False),
+            mock.patch("omni.cli._fetch_aur_git_url") as fetch_url,
+            mock.patch("omni.cli.subprocess.run") as run,
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur"])
+        self.assertEqual(rc, 1)
+        self.assertIn("sudo pacman -S --needed base-devel git", buf.getvalue())
+        fetch_url.assert_not_called()
+        run.assert_not_called()
+
+    def test_aur_refuses_as_root_before_clone(self):
+        buf = io.StringIO()
+        with (
+            mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"),
+            mock.patch("omni.cli.os.geteuid", return_value=0),
+            mock.patch("omni.cli._fetch_aur_git_url") as fetch_url,
+            mock.patch("omni.cli.subprocess.run") as run,
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur"])
+        self.assertEqual(rc, 1)
+        self.assertIn("makepkg refuses to run as root", buf.getvalue())
+        fetch_url.assert_not_called()
+        run.assert_not_called()
+
+    def test_aur_yes_passes_noconfirm_to_makepkg(self):
+        buf = io.StringIO()
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ["git", "clone"]:
+                with open(os.path.join(cmd[-1], "PKGBUILD"), "w", encoding="utf-8") as f:
+                    f.write("pkgname=foo\n")
+                return mock.Mock(returncode=0)
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch(
+                "omni.cli.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}"
+                if name in ("pacman", "makepkg", "git", "sudo")
+                else None,
+            ),
+            mock.patch("omni.cli.os.geteuid", return_value=1000),
+            mock.patch("omni.cli._confirm") as confirm,
+            mock.patch(
+                "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
+            ),
+            mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"),
+            mock.patch("omni.cli.subprocess.run", side_effect=fake_run),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur", "-y"])
+        self.assertEqual(rc, 0)
+        confirm.assert_not_called()
+        self.assertIn(["makepkg", "-si", "--noconfirm"], calls)
 
 
 class ToolchainVersionTests(unittest.TestCase):
