@@ -177,7 +177,7 @@ def _parse_control(text: str) -> Dict[str, str]:
     return data
 
 
-def _map_arch(deb_arch: str) -> str:
+def _map_arch(deb_arch: str) -> Optional[str]:
     m = {
         "all": "any",
         "amd64": "x86_64",
@@ -189,7 +189,7 @@ def _map_arch(deb_arch: str) -> str:
         "s390x": "s390x",
         "riscv64": "riscv64",
     }
-    return m.get((deb_arch or "").strip().lower(), "x86_64")
+    return m.get((deb_arch or "").strip().lower())
 
 
 def _single_line(value: str) -> str:
@@ -471,6 +471,20 @@ def _script_body_is_trivial(body: str) -> bool:
             continue
         return False
     return True
+
+
+def _partial_port_notes(script_text: Optional[str], label: str) -> List[str]:
+    """Turn 'dropped' markers in generated scripts into visible notes."""
+    if not script_text:
+        return []
+    seen: List[str] = []
+    for line in script_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#") and "dropped" in stripped.lower():
+            msg = stripped.lstrip("#").strip()
+            if msg and msg not in seen:
+                seen.append(msg)
+    return [f"Partial scriptlet port ({label}): {msg}" for msg in seen]
 
 
 def _strip_shebang(body: str) -> str:
@@ -3990,6 +4004,9 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
         raw_version = control.get("Version", "").strip()
         deb_arch = control.get("Architecture", "all").strip()
         arch = _map_arch(deb_arch)
+        if arch is None:
+            res.error = f"Unknown Debian architecture {deb_arch!r}; cannot convert."
+            return res
         epoch, version_rest = _split_arch_epoch(raw_version)
         version = _sanitize_version(version_rest)
         pkgver = f"{epoch}:{version}-1" if epoch and int(epoch) != 0 else f"{version}-1"
@@ -4042,6 +4059,7 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
             with open(os.path.join(pkgroot, ".INSTALL"), "w", encoding="utf-8") as f:
                 f.write(install_text)
             res.notes.append(f"Translated maintainer scripts to .INSTALL: {', '.join(kept_scripts)}")
+            res.notes.extend(_partial_port_notes(install_text, ".INSTALL"))
         if skipped_scripts:
             res.notes.append(
                 f"Skipped non-trivial Debian maintainer scripts (need manual Arch port): {', '.join(skipped_scripts)}"
@@ -4645,6 +4663,9 @@ def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] 
     if rpm_arch_raw.lower() == "src" or (src_name and rpm_path.lower().endswith(".src.rpm")):
         res.error = "Source RPMs are not supported (binary RPM required)."
         return res
+    if not arch_ok:
+        res.error = f"Unknown RPM architecture {rpm_arch_raw!r}; cannot convert."
+        return res
 
     pkgver_core = _sanitize_version(version)
     if release:
@@ -4655,8 +4676,6 @@ def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] 
     res.pkgname = pkgname
     res.pkgver = pkgver
     res.arch = arch
-    if not arch_ok:
-        res.notes.append(f"Unknown RPM architecture {rpm_arch_raw!r}; assuming x86_64.")
 
     try:
         from .mappings import load_mappings
@@ -4700,6 +4719,7 @@ def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] 
             with open(os.path.join(pkgroot, ".INSTALL"), "w", encoding="utf-8") as f:
                 f.write(install_text)
             res.notes.append(f"Translated RPM scriptlets to .INSTALL: {', '.join(kept_scripts)}")
+            res.notes.extend(_partial_port_notes(install_text, ".INSTALL"))
         if skipped_scripts:
             res.notes.append(
                 f"Skipped RPM scriptlets (need manual Arch port): {', '.join(skipped_scripts)}"
@@ -4960,18 +4980,6 @@ def _subst_dollar1_expansions(text: str, new_version: str) -> Optional[str]:
     return text
 
 
-_VERCMP_SUBST_RE = re.compile(r'(?<!")\$\(vercmp\b[^()\n]*\)')
-
-
-def _quote_vercmp_tests(text: str) -> str:
-    """Quote $(vercmp ...) inside test expressions to prevent word splitting."""
-    lines: List[str] = []
-    for line in text.splitlines():
-        if re.search(r"\bvercmp\b", line) and re.match(r"\s*(?:if|elif|while|until|test|\[)", line):
-            line = _VERCMP_SUBST_RE.sub(lambda match: f'"{match.group(0)}"', line)
-        lines.append(line)
-    result = "\n".join(lines)
-    return result + ("\n" if text.endswith("\n") else "")
 
 
 def _deb_transform_body(
@@ -5009,7 +5017,7 @@ def _deb_transform_body(
             return None
         if _DOLLAR2_EXP_RE.search(text):
             return None
-    return _quote_vercmp_tests(text)
+    return text
 
 
 _HEREDOC_START_RE = re.compile(
@@ -5407,6 +5415,46 @@ def read_arch_package_pkgver(pkg_path: str) -> Optional[str]:
     return ver or None
 
 
+# Known Arch soname majors provided by the mapped provider packages.
+_ARCH_SONAME_MAJOR = {
+    "libcrypto": "3",
+    "libssl": "3",
+    "libarchive": "13",
+    "libpcap": "1",
+    "libseccomp": "2",
+    "libevent-2.1": "7",
+    "libevent_core-2.1": "7",
+    "libevent_extra-2.1": "7",
+    "libevent_openssl-2.1": "7",
+    "libevent_pthreads-2.1": "7",
+}
+
+
+def _arch_soname_pin_warning(base: str, ver: str) -> Optional[str]:
+    """Warn when a pinned Arch soname version differs from the provider's soname."""
+    libbase = _arch_soname_libbase(base)
+    if libbase is None:
+        return None
+    known = _ARCH_SONAME_MAJOR.get(libbase)
+    if not known:
+        return None
+    pin = ""
+    if ver:
+        m = re.match(r"^(\d+)", ver.strip())
+        if m:
+            pin = m.group(1)
+    if not pin:
+        m = re.search(r"\.so\.(\d+)", base)
+        if m:
+            pin = m.group(1)
+    if pin and pin != known:
+        return (
+            f"unresolved soname dependency {base}{('=' + ver) if ver else ''}: "
+            f"provider provides soname {known}, not {pin}"
+        )
+    return None
+
+
 def _parse_pkginfo(text: str) -> Dict[str, object]:
     """Parse pacman .PKGINFO (key = value per line; multi-value keys repeat).
 
@@ -5451,8 +5499,8 @@ def _parse_pkginfo(text: str) -> Dict[str, object]:
     return data
 
 
-def _arch_to_deb_arch(arch: str) -> str:
-    return _ARCH_TO_DEB_ARCH.get((arch or "x86_64").strip().lower(), "amd64")
+def _arch_to_deb_arch(arch: str) -> Optional[str]:
+    return _ARCH_TO_DEB_ARCH.get((arch or "x86_64").strip().lower())
 
 
 def _map_arch_to_deb_name(name: str, mappings) -> Optional[str]:
@@ -5472,6 +5520,8 @@ def _map_arch_to_deb_name(name: str, mappings) -> Optional[str]:
         ver = ""
     libbase = _arch_soname_libbase(base)
     if libbase is not None:
+        if _arch_soname_pin_warning(base, ver):
+            return None
         arch_pkg = _RPM_SONAME_DEP.get(libbase)
         deb = _ARCH_SONAME_TO_DEB_OVERRIDE.get(libbase)
         if deb is None:
@@ -5538,12 +5588,17 @@ def _map_arch_provides_to_deb(provides: List[str]) -> List[str]:
 
 
 def _map_arch_dependency_field(
-    deps: List[str], mappings, *, strip_description: bool = False
+    deps: List[str],
+    mappings,
+    *,
+    strip_description: bool = False,
+    notes: Optional[List[str]] = None,
 ) -> List[str]:
     """Map Arch depend/optdepend entries (may include version ops) to Debian names.
 
     With ``strip_description`` (for optdepends), a trailing ``: description``
     is dropped first so description words are not mistaken for packages.
+    Unresolved soname dependencies are reported through ``notes``.
     """
     out: List[str] = []
     for dep in deps or []:
@@ -5552,8 +5607,24 @@ def _map_arch_dependency_field(
             dep = re.split(r":\s", dep, maxsplit=1)[0].strip()
         if not dep:
             continue
+        m = re.match(r"^([^<>=]+?)\s*(>=|<=|=|>|<)\s*(\S.*)$", dep)
+        if m:
+            base, ver = m.group(1).strip(), (m.group(3) or "").strip()
+        else:
+            base, ver = dep, ""
+        libbase = _arch_soname_libbase(base)
+        if libbase is not None:
+            issue = _arch_soname_pin_warning(base, ver)
+            if issue and notes is not None:
+                notes.append(f"Dropped {issue}")
+            if issue:
+                continue
         mapped = _map_arch_to_deb_name(dep, mappings)
-        if mapped and mapped not in out:
+        if not mapped:
+            if libbase is not None and notes is not None:
+                notes.append(f"Dropped unresolved soname dependency (no Debian provider mapping): {dep}")
+            continue
+        if mapped not in out:
             out.append(mapped)
     return out
 
@@ -5609,7 +5680,11 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
         pkgname = (pkginfo.get("pkgname") or "").strip().lower()
         raw_version = (pkginfo.get("pkgver") or "").strip()
         # .PKGINFO uses `arch`; .BUILDINFO uses `pkgarch` -- accept either.
-        arch = _arch_to_deb_arch(pkginfo.get("arch") or pkginfo.get("pkgarch") or "x86_64")
+        arch_raw = str(pkginfo.get("arch") or pkginfo.get("pkgarch") or "x86_64").strip().lower()
+        arch = _arch_to_deb_arch(arch_raw)
+        if arch is None:
+            res.error = f"Unknown Arch architecture {arch_raw!r}; cannot convert."
+            return res
         desc = (pkginfo.get("pkgdesc") or pkgname).strip()
         url = (pkginfo.get("url") or "").strip()
         license_text = (pkginfo.get("license") or "unknown").strip()
@@ -5626,13 +5701,13 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
         res.pkgver = version
         res.arch = arch
 
-        depends = _map_arch_dependency_field(list(pkginfo.get("depend", [])), mappings)
+        depends = _map_arch_dependency_field(list(pkginfo.get("depend", [])), mappings, notes=res.notes)
         optdepends = _map_arch_dependency_field(
-            list(pkginfo.get("optdepend", [])), mappings, strip_description=True
+            list(pkginfo.get("optdepend", [])), mappings, strip_description=True, notes=res.notes
         )
         provides = _map_arch_provides_to_deb(list(pkginfo.get("provides", [])))
-        conflicts = _map_arch_dependency_field(list(pkginfo.get("conflict", [])), mappings)
-        replaces = _map_arch_dependency_field(list(pkginfo.get("replaces", [])), mappings)
+        conflicts = _map_arch_dependency_field(list(pkginfo.get("conflict", [])), mappings, notes=res.notes)
+        replaces = _map_arch_dependency_field(list(pkginfo.get("replaces", [])), mappings, notes=res.notes)
 
         res.depends = depends
         res.optdepends = optdepends
@@ -5651,6 +5726,8 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
                 res.notes.append(
                     f"Translated Arch .INSTALL functions to Debian scripts: {', '.join(sorted(deb_scripts))}"
                 )
+                for _name, _script in sorted(deb_scripts.items()):
+                    res.notes.extend(_partial_port_notes(_script, _name))
             if skipped_funcs:
                 res.notes.append(
                     f"Skipped Arch .INSTALL functions referencing $1/$2 (need manual port): {', '.join(sorted(skipped_funcs))}"
@@ -6043,6 +6120,8 @@ def _map_arch_to_rpm_dep(dep: str, mappings) -> Tuple[str, int, str]:
     flags = {">=": 12, "<=": 10, "=": 8, ">": 4, "<": 2}.get(op, 0)
     libbase = _arch_soname_libbase(base)
     if libbase is not None:
+        if _arch_soname_pin_warning(base, ver):
+            return "", 0, ""
         rpm_name = _ARCH_SONAME_TO_RPM_OVERRIDE.get(libbase)
         arch_pkg = _RPM_SONAME_DEP.get(libbase)
         if rpm_name is None:
@@ -6130,7 +6209,10 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
         pkgname = (pkginfo.get("pkgname") or "").strip().lower()
         raw_version = (pkginfo.get("pkgver") or "").strip()
         arch_raw = (pkginfo.get("arch") or pkginfo.get("pkgarch") or "x86_64").strip().lower()
-        rpm_arch = _ARCH_TO_RPM_ARCH.get(arch_raw, "x86_64")
+        if arch_raw not in _ARCH_TO_RPM_ARCH:
+            res.error = f"Unknown Arch architecture {arch_raw!r}; cannot convert."
+            return res
+        rpm_arch = _ARCH_TO_RPM_ARCH[arch_raw]
         desc = (pkginfo.get("pkgdesc") or pkgname).strip()
         url = (pkginfo.get("url") or "").strip()
         licenses = pkginfo.get("licenses") or ([pkginfo.get("license")] if pkginfo.get("license") else [])
@@ -6251,6 +6333,8 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
             )
             if rpm_scriptlets:
                 res.notes.append("Translated Arch .INSTALL functions to RPM scriptlets.")
+                for _tag, _script in sorted(rpm_scriptlets.items()):
+                    res.notes.extend(_partial_port_notes(_script, f"RPM tag {_tag}"))
             if skipped_funcs:
                 res.notes.append(
                     f"Skipped Arch .INSTALL functions referencing $1/$2 (need manual port): {', '.join(sorted(skipped_funcs))}"
@@ -6264,8 +6348,23 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
         req_versions: List[str] = []
         depends_out: List[str] = []
         for dep in list(pkginfo.get("depend", [])):
-            rpm_name, flags, ver = _map_arch_to_rpm_dep(str(dep), mappings)
-            if not rpm_name or rpm_name in req_names:
+            dep_str = str(dep).strip()
+            m = re.match(r"^([^<>=]+?)\s*(>=|<=|=|>|<)\s*(\S.*)$", dep_str)
+            dep_base, dep_ver = (m.group(1).strip(), (m.group(3) or "").strip()) if m else (dep_str, "")
+            dep_libbase = _arch_soname_libbase(dep_base)
+            if dep_libbase is not None:
+                issue = _arch_soname_pin_warning(dep_base, dep_ver)
+                if issue:
+                    res.notes.append(f"Dropped {issue}")
+                    continue
+            rpm_name, flags, ver = _map_arch_to_rpm_dep(dep_str, mappings)
+            if not rpm_name:
+                if dep_libbase is not None:
+                    res.notes.append(
+                        f"Dropped unresolved soname dependency (no RPM provider mapping): {dep_str}"
+                    )
+                continue
+            if rpm_name in req_names:
                 continue
             req_names.append(rpm_name)
             req_flags.append(flags)
@@ -7150,7 +7249,10 @@ def _convert_local_xbps_to_arch(xbps_path: str, out_dir: str, source_label: Opti
             "armv7l": "armv7h",
             "i686": "i686",
         }
-        arch = arch_map.get(arch_raw, "x86_64")
+        if arch_raw not in arch_map:
+            res.error = f"Unknown xbps architecture {arch_raw!r}; cannot convert."
+            return res
+        arch = arch_map[arch_raw]
         desc = str(props.get("short_desc") or props.get("desc") or pkgname).strip()
         url = str(props.get("homepage") or "").strip()
         maintainer = _single_line(str(props.get("maintainer") or ""))
@@ -7161,8 +7263,6 @@ def _convert_local_xbps_to_arch(xbps_path: str, out_dir: str, source_label: Opti
         if not version_field:
             res.error = "xbps props missing version."
             return res
-        if arch_raw not in arch_map:
-            res.notes.append(f"Unknown xbps architecture {arch_raw!r}; assuming x86_64.")
 
         if "_" in version_field and version_field.rsplit("_", 1)[1].isdigit():
             upstream, revision = version_field.rsplit("_", 1)
@@ -7173,14 +7273,18 @@ def _convert_local_xbps_to_arch(xbps_path: str, out_dir: str, source_label: Opti
         res.pkgver = pkgver
         res.arch = arch
 
-        for script_name in ("INSTALL", "REMOVE"):
+        for script_name in ("INSTALL", "REMOVE", "INSTALL.rshlibs", "REMOVE.rshlibs"):
             sp = os.path.join(extract, script_name)
             if os.path.exists(sp) and os.path.getsize(sp) > 0:
                 with open(sp, "r", encoding="utf-8", errors="ignore") as fh:
                     body = fh.read()
                 if not _script_body_is_trivial(body):
-                    res.notes.append(f"xbps {script_name} script not translated to Arch .INSTALL (dropped).")
-                break
+                    first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+                    detail = f" (starts with: {first[:80]})" if first else ""
+                    res.notes.append(
+                        f"Warning: xbps {script_name} script not translated to Arch .INSTALL "
+                        f"(dropped; needs manual port){detail}."
+                    )
 
         for meta in ("props.plist", "files.plist", "INSTALL", "REMOVE", "INSTALL.rshlibs", "REMOVE.rshlibs"):
             p = os.path.join(extract, meta)
@@ -7643,7 +7747,10 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
             "s390x": "s390x",
             "riscv64": "riscv64",
         }
-        void_arch = arch_map.get(arch_raw, "x86_64")
+        if arch_raw not in arch_map:
+            res.error = f"Unknown Arch architecture {arch_raw!r}; cannot convert."
+            return res
+        void_arch = arch_map[arch_raw]
         desc = (pkginfo.get("pkgdesc") or pkgname).strip()
         url = (pkginfo.get("url") or "").strip()
         licenses = pkginfo.get("licenses") or ([pkginfo.get("license")] if pkginfo.get("license") else [])
@@ -7666,8 +7773,6 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
         res.pkgname = pkgname
         res.pkgver = version_field
         res.arch = void_arch
-        if arch_raw not in arch_map:
-            res.notes.append(f"Unknown Arch architecture {arch_raw!r}; assuming x86_64.")
 
         control_top = {".PKGINFO", ".MTREE", ".BUILDINFO", ".INSTALL"}
         payload_entries: List[str] = []
@@ -7735,6 +7840,10 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
                 base, op, ver = dep_str, "", ""
             libbase = _arch_soname_libbase(base)
             if libbase is not None:
+                issue = _arch_soname_pin_warning(base, ver)
+                if issue:
+                    res.notes.append(f"Dropped {issue}")
+                    continue
                 void_name = SONAME_TO_VOID_DEP.get(libbase)
                 if not void_name:
                     arch_pkg = _RPM_SONAME_DEP.get(libbase)
@@ -7744,6 +7853,9 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
                         else None
                     )
                 if not void_name:
+                    res.notes.append(
+                        f"Dropped unresolved soname dependency (no xbps provider mapping): {dep_str}"
+                    )
                     continue
                 if any(re.split(r"[<>=]", rd, maxsplit=1)[0] == void_name for rd in run_depends):
                     continue
@@ -7833,6 +7945,8 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
             )
             if install_text or remove_text:
                 res.notes.append("Translated Arch .INSTALL functions to xbps INSTALL/REMOVE scripts.")
+                res.notes.extend(_partial_port_notes(install_text, "xbps INSTALL"))
+                res.notes.extend(_partial_port_notes(remove_text, "xbps REMOVE"))
             if skipped_funcs:
                 res.notes.append(
                     f"Skipped Arch .INSTALL functions referencing $1/$2 (need manual port): {', '.join(sorted(skipped_funcs))}"
