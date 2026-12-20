@@ -4209,6 +4209,15 @@ _RPM_SONAME_DEP = {
     "libe2p": "e2fsprogs",
     "libext2fs": "e2fsprogs",
     "liblmdb": "lmdb",
+    "libarchive": "libarchive",
+    "libpcap": "libpcap",
+    "libevent-2.1": "libevent",
+    "libevent_core-2.1": "libevent",
+    "libevent_extra-2.1": "libevent",
+    "libevent_pthreads-2.1": "libevent",
+    "libevent_openssl-2.1": "libevent",
+    "libuv": "libuv",
+    "libseccomp": "libseccomp",
 }
 
 
@@ -5203,6 +5212,11 @@ ARCH_TO_DEB_DEP = {
     "keyutils": "keyutils",
     "e2fsprogs": "e2fsprogs",
     "lmdb": "lmdb-utils",
+    "libarchive": "libarchive13",
+    "libpcap": "libpcap0.8",
+    "libevent": "libevent-2.1-7",
+    "libuv": "libuv1",
+    "libseccomp": "libseccomp2",
 }
 
 # Debian splits some Arch sonames into separate packages. This map overrides
@@ -5230,6 +5244,10 @@ _ARCH_SONAME_TO_DEB_OVERRIDE = {
     "libe2p": "libext2fs2",
     "libext2fs": "libext2fs2",
     "liblmdb": "liblmdb0",
+    "libevent_core-2.1": "libevent-core-2.1-7",
+    "libevent_extra-2.1": "libevent-extra-2.1-7",
+    "libevent_pthreads-2.1": "libevent-pthreads-2.1-7",
+    "libevent_openssl-2.1": "libevent-openssl-2.1-7",
 }
 
 _ARCH_SONAME_RE = re.compile(r"^(.+?)\.so(?:\.[0-9][0-9.]*)?$", re.IGNORECASE)
@@ -5795,6 +5813,11 @@ ARCH_TO_RPM_DEP = {
     "keyutils": "keyutils",
     "e2fsprogs": "e2fsprogs",
     "lmdb": "lmdb",
+    "libarchive": "libarchive",
+    "libpcap": "libpcap",
+    "libevent": "libevent",
+    "libuv": "libuv",
+    "libseccomp": "libseccomp",
 }
 
 # Fedora splits some Arch sonames into separate packages. This map overrides
@@ -6485,6 +6508,11 @@ VOID_TO_ARCH_DEP = {
     "e2fsprogs": "e2fsprogs",
     "e2fsprogs-libs": "e2fsprogs",
     "lmdb": "lmdb",
+    "libarchive": "libarchive",
+    "libpcap": "libpcap",
+    "libevent": "libevent",
+    "libuv": "libuv",
+    "libseccomp": "libseccomp",
 }
 
 ARCH_TO_VOID_DEP = {
@@ -6593,6 +6621,11 @@ ARCH_TO_VOID_DEP = {
     "keyutils": "keyutils",
     "e2fsprogs": "e2fsprogs",
     "lmdb": "lmdb",
+    "libarchive": "libarchive",
+    "libpcap": "libpcap",
+    "libevent": "libevent",
+    "libuv": "libuv",
+    "libseccomp": "libseccomp",
 }
 
 
@@ -6735,6 +6768,15 @@ SONAME_TO_VOID_DEP = {
     "libe2p": "e2fsprogs-libs",
     "libext2fs": "e2fsprogs-libs",
     "liblmdb": "lmdb",
+    "libarchive": "libarchive",
+    "libpcap": "libpcap",
+    "libevent-2.1": "libevent",
+    "libevent_core-2.1": "libevent",
+    "libevent_extra-2.1": "libevent",
+    "libevent_pthreads-2.1": "libevent",
+    "libevent_openssl-2.1": "libevent",
+    "libuv": "libuv",
+    "libseccomp": "libseccomp",
 }
 
 
@@ -6849,9 +6891,18 @@ VOID_SONAME_TO_ARCH_DEP = {
     "libkeyutils": "keyutils",
     "libcom_err": "e2fsprogs",
     "libss": "e2fsprogs",
-    "libe2p": "e2fsprogs",
+        "libe2p": "e2fsprogs",
     "libext2fs": "e2fsprogs",
     "liblmdb": "lmdb",
+    "libarchive": "libarchive",
+    "libpcap": "libpcap",
+    "libevent-2.1": "libevent",
+    "libevent_core-2.1": "libevent",
+    "libevent_extra-2.1": "libevent",
+    "libevent_pthreads-2.1": "libevent",
+    "libevent_openssl-2.1": "libevent",
+    "libuv": "libuv",
+    "libseccomp": "libseccomp",
 }
 
 

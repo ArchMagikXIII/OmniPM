@@ -2740,6 +2740,123 @@ class TestConvertArchToDeb(unittest.TestCase):
             ],
         )
 
+    def test_arch_archive_pcap_event_uv_seccomp_libraries_map(self):
+        expected_deb_packages = {
+            "libarchive": "libarchive13",
+            "libpcap": "libpcap0.8",
+            "libevent": "libevent-2.1-7",
+            "libuv": "libuv1",
+            "libseccomp": "libseccomp2",
+        }
+        for arch_name, deb_name in expected_deb_packages.items():
+            with self.subTest(arch_name=arch_name):
+                self.assertEqual(
+                    convert_module._map_arch_to_deb_name(arch_name, {}), deb_name
+                )
+        expected_deb_sonames = {
+            "libarchive.so.13": "libarchive13",
+            "libpcap.so.1": "libpcap0.8",
+            "libevent-2.1.so.7": "libevent-2.1-7",
+            "libevent_core-2.1.so.7": "libevent-core-2.1-7",
+            "libevent_extra-2.1.so.7": "libevent-extra-2.1-7",
+            "libevent_pthreads-2.1.so.7": "libevent-pthreads-2.1-7",
+            "libevent_openssl-2.1.so.7": "libevent-openssl-2.1-7",
+            "libuv.so.1": "libuv1",
+            "libseccomp.so.2": "libseccomp2",
+        }
+        for soname, provider in expected_deb_sonames.items():
+            with self.subTest(soname=soname):
+                self.assertEqual(
+                    convert_module._map_arch_to_deb_name(soname, {}), provider
+                )
+        deps = convert_module._map_arch_dependency_field(
+            [
+                "libarchive.so=13-64",
+                "libpcap.so=1-64",
+                "libevent-2.1.so=7-64",
+                "libevent_openssl-2.1.so=7-64",
+                "libuv.so=1-64",
+                "libseccomp.so=2-64",
+            ],
+            {},
+        )
+        self.assertEqual(
+            deps,
+            [
+                "libarchive13",
+                "libpcap0.8",
+                "libevent-2.1-7",
+                "libevent-openssl-2.1-7",
+                "libuv1",
+                "libseccomp2",
+            ],
+        )
+        for soname, rpm_name in {
+            "libarchive.so=13-64": "libarchive",
+            "libpcap.so=1-64": "libpcap",
+            "libevent-2.1.so=7-64": "libevent",
+            "libevent_core-2.1.so=7-64": "libevent",
+            "libevent_openssl-2.1.so=7-64": "libevent",
+            "libevent_pthreads-2.1.so=7-64": "libevent",
+            "libuv.so=1-64": "libuv",
+            "libseccomp.so=2-64": "libseccomp",
+        }.items():
+            with self.subTest(rpm_soname=soname):
+                self.assertEqual(
+                    convert_module._map_arch_to_rpm_dep(soname, {}),
+                    (rpm_name, 0, ""),
+                )
+        for soname, void_name in {
+            "libarchive.so=13-64": "libarchive",
+            "libpcap.so=1-64": "libpcap",
+            "libevent-2.1.so=7-64": "libevent",
+            "libevent_core-2.1.so=7-64": "libevent",
+            "libevent_openssl-2.1.so=7-64": "libevent",
+            "libuv.so=1-64": "libuv",
+            "libseccomp.so=2-64": "libseccomp",
+        }.items():
+            with self.subTest(void_soname=soname):
+                libbase = convert_module._arch_soname_libbase(soname.split("=", 1)[0])
+                self.assertEqual(
+                    convert_module._mapped_name(
+                        libbase, {}, "arch", "void", convert_module.SONAME_TO_VOID_DEP
+                    ),
+                    void_name,
+                )
+        for void_name, arch_name in {
+            "libarchive": "libarchive",
+            "libpcap": "libpcap",
+            "libevent": "libevent",
+            "libuv": "libuv",
+            "libseccomp": "libseccomp",
+        }.items():
+            with self.subTest(void_name=void_name):
+                self.assertEqual(
+                    convert_module._mapped_name(
+                        void_name, {}, "void", "arch", convert_module.VOID_TO_ARCH_DEP
+                    ),
+                    arch_name,
+                )
+        for void_soname, arch_name in {
+            "libarchive.so.13": "libarchive",
+            "libpcap.so.1": "libpcap",
+            "libevent-2.1.so.7": "libevent",
+            "libevent_core-2.1.so.7": "libevent",
+            "libevent_extra-2.1.so.7": "libevent",
+            "libevent_pthreads-2.1.so.7": "libevent",
+            "libevent_openssl-2.1.so.7": "libevent",
+            "libuv.so.1": "libuv",
+            "libseccomp.so.2": "libseccomp",
+        }.items():
+            with self.subTest(void_soname=void_soname):
+                libbase = convert_module._arch_soname_libbase(void_soname)
+                self.assertEqual(
+                    convert_module._mapped_name(
+                        libbase, {}, "void", "arch", convert_module.VOID_SONAME_TO_ARCH_DEP
+                    ),
+                    arch_name,
+                )
+
     def test_arch_soname_dependencies_map_to_provider(self):
         deps = convert_module._map_arch_dependency_field(
             [
