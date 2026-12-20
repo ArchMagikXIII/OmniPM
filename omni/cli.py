@@ -1894,6 +1894,105 @@ def _pacman_file_list(pkgname: str) -> List[str]:
     return files
 
 
+def _omni_native_host() -> bool:
+    """True when this host has no native package manager (Omni-native mode)."""
+    try:
+        from .native import install_mode
+
+        return install_mode(detect_system().primary_manager) == "omni-native"
+    except Exception:
+        return False
+
+
+def _install_omni_native(pkg_path: str, *, root: str = "/", db: Optional[str] = None) -> int:
+    """Install an Omni package with the native database (uses sudo if needed)."""
+    from . import native
+
+    if root != "/" or os.geteuid() == 0:
+        try:
+            files = native.install_omni_package(pkg_path, root=root, db=db)
+        except Exception as e:
+            print(f"Omni-native install failed: {e}")
+            return 1
+        print(f"Installed {len(files)} file(s) with the Omni-native database.")
+        return 0
+    if shutil.which("sudo") is None:
+        print("Root privileges or sudo are needed to install an Omni package.")
+        return 1
+    code = (
+        "import sys\n"
+        "from omni.native import install_omni_package\n"
+        "files = install_omni_package(sys.argv[1], root=sys.argv[2], db=sys.argv[3] or None)\n"
+        "print(f'Installed {len(files)} file(s) with the Omni-native database.')\n"
+    )
+    print(f"Installing {os.path.basename(pkg_path)} with sudo (Omni-native mode)...")
+    p = subprocess.run(["sudo", sys.executable, "-c", code, pkg_path, root, db or ""])
+    return p.returncode
+
+
+def _convert_to_omni_and_maybe_install(
+    src: str,
+    *,
+    out_dir: Optional[str],
+    install: bool,
+    yes: bool,
+    dry_run: bool = False,
+    json_out: bool = False,
+) -> int:
+    """Convert a foreign package to the Omni-native format and optionally install it."""
+    from .convert import convert_to_omni
+
+    out = convert_to_omni(src, out_dir=out_dir)
+    payload = {
+        "mode": "converted-omni",
+        "source_kind": out.source_kind,
+        "source": src,
+        "ok": out.ok,
+        "error": out.error,
+        "package_file": out.target_package,
+        "pkgname": out.pkgname,
+        "pkgver": out.pkgver,
+        "arch": out.arch,
+        "depends": out.depends,
+        "optdepends": out.optdepends,
+        "provides": out.provides,
+        "notes": out.notes,
+        "installed": False,
+    }
+    if not out.ok:
+        if json_out:
+            _emit_json(payload)
+        else:
+            print(f"Convert failed: {out.error}")
+        return 1
+    if not install or json_out or dry_run:
+        if json_out:
+            _emit_json(payload)
+            return 0
+        print(f"Converted package: {out.target_package}")
+        for n in out.notes:
+            print(f"- {n}")
+        if install:
+            print("Dry run: converted package was not installed.")
+        return 0
+    print(f"Converted package: {out.target_package}")
+    for n in out.notes:
+        print(f"- {n}")
+    if not yes:
+        if not sys.stdin.isatty():
+            print("Non-interactive shell: re-run with --yes to install.")
+            return 0
+        if not _confirm("Install Omni-native package? [y/N] "):
+            print("Aborted.")
+            return 0
+    rc = _install_omni_native(out.target_package)
+    if rc == 0:
+        payload["installed"] = True
+    if json_out:
+        _emit_json(payload)
+    return rc
+
+
 def _convert_and_maybe_install(
     src: str,
     *,
@@ -1916,6 +2015,11 @@ def _convert_and_maybe_install(
         convert_rpm_to_arch_package,
         convert_xbps_to_arch_package,
     )
+
+    if install and not json_out and not dry_run and _omni_native_host():
+        return _convert_to_omni_and_maybe_install(
+            src, out_dir=out_dir, install=True, yes=yes
+        )
 
     if _is_xbps_input(src):
         converter = convert_xbps_to_arch_package
@@ -2011,6 +2115,7 @@ def _fetch_and_convert_deb(
     dry_run: bool = False,
     json_out: bool = False,
     auto: bool = False,
+    target: str = "arch",
 ) -> Optional[int]:
     """Fetch a Debian package by name, convert it, and optionally install it.
 
@@ -2044,6 +2149,15 @@ def _fetch_and_convert_deb(
     deb_path, deb_url, used_name = fetched
     if not json_out:
         print(f"[omni] Found Debian package {used_name}: {deb_url}")
+    if target == "omni":
+        return _convert_to_omni_and_maybe_install(
+            deb_path,
+            out_dir=out_dir,
+            install=install,
+            yes=yes,
+            dry_run=dry_run,
+            json_out=json_out,
+        )
     return _convert_and_maybe_install(
         deb_path,
         out_dir=out_dir,
@@ -2066,6 +2180,7 @@ def _fetch_and_convert_rpm(
     dry_run: bool = False,
     json_out: bool = False,
     auto: bool = False,
+    target: str = "arch",
 ) -> Optional[int]:
     """Fetch a Fedora RPM by name, convert it, and optionally install it.
 
@@ -2099,6 +2214,15 @@ def _fetch_and_convert_rpm(
     rpm_path, rpm_url, used_name, fedora_release = fetched
     if not json_out:
         print(f"[omni] Found Fedora package {used_name} (Fedora {fedora_release}): {rpm_url}")
+    if target == "omni":
+        return _convert_to_omni_and_maybe_install(
+            rpm_path,
+            out_dir=out_dir,
+            install=install,
+            yes=yes,
+            dry_run=dry_run,
+            json_out=json_out,
+        )
     return _convert_and_maybe_install(
         rpm_path,
         out_dir=out_dir,
@@ -2122,6 +2246,7 @@ def _fetch_and_convert_xbps(
     dry_run: bool = False,
     json_out: bool = False,
     auto: bool = False,
+    target: str = "arch",
 ) -> Optional[int]:
     """Fetch a Void package by name, convert it to Arch, and optionally install it."""
     from .convert import fetch_xbps_package_by_name
@@ -2152,6 +2277,15 @@ def _fetch_and_convert_xbps(
     xbps_path, xbps_url, used_name = fetched
     if not json_out:
         print(f"[omni] Found Void package {used_name}: {xbps_url}")
+    if target == "omni":
+        return _convert_to_omni_and_maybe_install(
+            xbps_path,
+            out_dir=out_dir,
+            install=install,
+            yes=yes,
+            dry_run=dry_run,
+            json_out=json_out,
+        )
     return _convert_and_maybe_install(
         xbps_path,
         out_dir=out_dir,
@@ -2184,6 +2318,20 @@ def _convert_arch_input(
         convert_arch_to_rpm_package,
         convert_arch_to_xbps_package,
     )
+
+    if target == "omni":
+        return _convert_to_omni_and_maybe_install(
+            src,
+            out_dir=out_dir,
+            install=install,
+            yes=yes,
+            dry_run=dry_run,
+            json_out=json_out,
+        )
+    if install and not json_out and not dry_run and _omni_native_host():
+        return _convert_to_omni_and_maybe_install(
+            src, out_dir=out_dir, install=True, yes=yes
+        )
 
     if target == "rpm":
         converter = convert_arch_to_rpm_package
@@ -2282,6 +2430,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 install=bool(args.install),
                 yes=bool(args.yes),
                 auto=False,
+                target=getattr(args, "target", None) or "arch",
             )
             or 0
         )
@@ -2293,6 +2442,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 install=bool(args.install),
                 yes=bool(args.yes),
                 auto=False,
+                target=getattr(args, "target", None) or "arch",
             )
             or 0
         )
@@ -2304,6 +2454,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 install=bool(args.install),
                 yes=bool(args.yes),
                 auto=False,
+                target=getattr(args, "target", None) or "arch",
             )
             or 0
         )
@@ -2318,24 +2469,28 @@ def cmd_convert(args: argparse.Namespace) -> int:
             return 1
         arch_path, arch_url, _used = fetched
         print(f"[omni] Found Arch package: {arch_url}")
-        if (getattr(args, "target", None) or "deb") == "arch":
+        arch_target = getattr(args, "target", None) or "deb"
+        if arch_target == "arch":
             print(f"Downloaded Arch package: {arch_path}")
             return 0
         return _convert_arch_input(
             arch_path,
-                out_dir=args.out,
-                target=getattr(args, "target", "deb") or "deb",
-                install=bool(args.install),
-                yes=bool(getattr(args, "yes", False)),
-                arch_name=src,
-                arch_url=arch_url,
-                record_source=arch_url,
-            )
+            out_dir=args.out,
+            target=arch_target,
+            install=bool(args.install),
+            yes=bool(getattr(args, "yes", False)),
+            arch_name=src,
+            arch_url=arch_url,
+            record_source=arch_url,
+        )
     # File/URL input: dispatch by source kind and requested target format.
     # Defaults: Arch inputs -> deb, Deb/RPM inputs -> arch. Cross conversions
     # (deb<->rpm) pivot through an intermediate Arch package.
     kind = None
-    if _is_arch_input(src):
+    clean_src = src.split("?", 1)[0].split("#", 1)[0].strip().lower()
+    if clean_src.endswith((".omni.tar.zst", ".omni.tar")):
+        kind = "omni"
+    elif _is_arch_input(src):
         kind = "arch"
     elif _is_xbps_input(src):
         kind = "xbps"
@@ -2344,10 +2499,31 @@ def cmd_convert(args: argparse.Namespace) -> int:
     elif _is_deb_input(src):
         kind = "deb"
     if kind:
-        target = getattr(args, "target", None) or ("deb" if kind == "arch" else "arch")
+        requested_target = getattr(args, "target", None)
+        if kind == "omni":
+            if requested_target and requested_target != "omni":
+                print(f"Convert failed: Converting Omni packages to {requested_target} is not supported.")
+                return 1
+            print("Source is already an Omni package; no conversion needed.")
+            return 0
+        target = requested_target or ("deb" if kind == "arch" else "arch")
         if target == kind:
             print(f"Source is already a {target} package; no conversion needed.")
             return 0
+        if target == "omni":
+            return _convert_to_omni_and_maybe_install(
+                src,
+                out_dir=args.out,
+                install=bool(args.install),
+                yes=bool(getattr(args, "yes", False)),
+            )
+        if bool(args.install) and _omni_native_host():
+            return _convert_to_omni_and_maybe_install(
+                src,
+                out_dir=args.out,
+                install=True,
+                yes=bool(getattr(args, "yes", False)),
+            )
         if target == "arch":
             return _convert_and_maybe_install(
                 src,
@@ -2696,8 +2872,8 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--rpm", action="store_true", help="Treat the argument as a Fedora package name to fetch and convert")
     cv.add_argument("--xbps", action="store_true", help="Treat the argument as a Void package name to fetch and convert")
     cv.add_argument("--arch", action="store_true", help="Treat the argument as an Arch package name to fetch and convert")
-    cv.add_argument("--target", choices=["arch", "deb", "rpm", "xbps"], default=None, help="Target format (default: arch for .deb/.rpm/.xbps inputs, deb for Arch inputs)")
-    cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman)")
+    cv.add_argument("--target", choices=["arch", "deb", "rpm", "xbps", "omni"], default=None, help="Target format (default: arch for .deb/.rpm/.xbps inputs, deb for Arch inputs; omni builds an Omni-native package)")
+    cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman, or Omni-native when the host has no native manager)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
     cv.set_defaults(func=cmd_convert)
 

@@ -19,6 +19,6 @@ complete -c omni -n "__fish_seen_subcommand_from install" -l arch -d "Fetch Arch
 complete -c omni -n "__fish_seen_subcommand_from install" -l aur -d "Build AUR package by name"
 complete -c omni -n "__fish_seen_subcommand_from convert" -l xbps -d "Void package name input"
 complete -c omni -n "__fish_seen_subcommand_from convert" -l arch -d "Arch package name input"
-complete -c omni -n "__fish_seen_subcommand_from convert" -l target -a "arch deb rpm xbps" -d "Target format"
+complete -c omni -n "__fish_seen_subcommand_from convert" -l target -a "arch deb rpm xbps omni" -d "Target format"
 complete -c omni -n "__fish_seen_subcommand_from convert" -l install -d "Install converted package"
 complete -c omni -n "__fish_seen_subcommand_from convert" -s y -l yes -d "Auto confirm"

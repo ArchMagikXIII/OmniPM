@@ -186,6 +186,8 @@ omni convert package.pkg.tar.zst    # reverse: convert an Arch package into a .d
 omni convert package.pkg.tar.zst --target rpm  # reverse: convert an Arch package into an .rpm
 omni convert package.deb --target rpm   # cross: Deb -> RPM via Arch pivot (CI checks with real rpm)
 omni convert package.rpm --target deb   # cross: RPM -> Deb via Arch pivot (CI checks with real dpkg)
+omni convert package.deb --target omni  # build an Omni-native package (.omni.tar.zst)
+omni convert package.deb --target omni --install  # build and install with the native database
 omni convert sl --arch              # fetch an Arch package by name (CachyOS repos first, then Arch), convert it to .deb
 omni install sl --arch              # fetch by name, convert to host format (.deb/.rpm), install
 omni install cliamp --aur            # fetch from AUR by name, build from source, and install
@@ -207,7 +209,7 @@ omni install fortunes-debian-hints  # auto: no Arch equivalent -> fetch Debian .
 
 ## Omni-native package groundwork
 
-`omni/native.py` defines an Omni-native package format (`.omni.tar.zst` with `.omni-meta.json` recording name, version, arch, dependencies, provides/conflicts, scriptlets, source provenance and the owned file list) plus an installed-package database (`~/.local/share/omnipkg/installed-db.json`) for file ownership, conflict checks, install and remove. When the host has no native package manager, `install_mode()` returns `omni-native` instead of guessing a host manager; the rest of the CLI still uses the native-manager flow.
+`omni/native.py` defines an Omni-native package format (`.omni.tar.zst` with `.omni-meta.json` recording name, version, arch, dependencies, provides/conflicts, scriptlets, source provenance and the owned file list) plus an installed-package database (`~/.local/share/omnipkg/installed-db.json`) for file ownership, conflict checks, install and remove. `omni convert <file> --target omni` builds an Omni package from a `.deb`, `.rpm`, `.xbps` or Arch package. When the host has no native package manager, `install_mode()` returns `omni-native`, and convert/install commands with `--install` use the `.omni` format and native database instead of a host manager.
 
 ## Configuration
 

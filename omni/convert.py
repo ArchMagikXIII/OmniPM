@@ -6593,8 +6593,10 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
 
 
 def detect_package_kind(source: str) -> Optional[str]:
-    """Detect package kind from a path/URL: 'deb', 'rpm', 'arch', 'xbps' or None."""
+    """Detect package kind from a path/URL: 'deb', 'rpm', 'arch', 'xbps', 'omni' or None."""
     clean = (source or "").split("?", 1)[0].split("#", 1)[0].strip().lower()
+    if clean.endswith(".omni.tar.zst") or clean.endswith(".omni.tar"):
+        return "omni"
     if clean.endswith(".pkg.tar.zst") or clean.endswith(".pkg.tar"):
         return "arch"
     if clean.endswith(".xbps"):
@@ -6607,7 +6609,7 @@ def detect_package_kind(source: str) -> Optional[str]:
 
 
 def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> ConvertResult:
-    """Convert a package between formats: target is 'arch', 'deb', 'rpm' or 'xbps'.
+    """Convert a package between formats: target is 'arch', 'deb', 'rpm', 'xbps' or 'omni'.
 
     Cross conversions pivot through an intermediate Arch package in a
     temporary directory (the format all converters can produce/consume).
@@ -6621,9 +6623,23 @@ def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> 
             source_kind="unknown",
             error=f"Unrecognised package file (expected .deb, .rpm, .xbps, or .pkg.tar.zst): {source}",
         )
-    if target not in ("arch", "deb", "rpm", "xbps"):
+    if target not in ("arch", "deb", "rpm", "xbps", "omni"):
         return ConvertResult(
             ok=False, source=source, source_kind=kind, error=f"Unknown target format: {target!r}"
+        )
+    if kind == "omni":
+        if target == "omni":
+            return ConvertResult(
+                ok=False,
+                source=source,
+                source_kind=kind,
+                error="Source is already an Omni package; no conversion needed.",
+            )
+        return ConvertResult(
+            ok=False,
+            source=source,
+            source_kind=kind,
+            error=f"Converting Omni packages to {target} is not supported.",
         )
     if kind == target:
         return ConvertResult(
@@ -6632,6 +6648,8 @@ def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> 
             source_kind=kind,
             error=f"Source is already a {target} package; no conversion needed.",
         )
+    if target == "omni":
+        return convert_to_omni(source, out_dir=out_dir)
 
     if kind == "arch":
         if target == "deb":
@@ -6667,6 +6685,147 @@ def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> 
         final.source_kind = kind
         final.notes = [f"Converted via Arch package pivot ({kind} -> arch -> {target})."] + intermediate.notes + final.notes
         return final
+
+
+def convert_to_omni(source: str, out_dir: Optional[str] = None) -> ConvertResult:
+    """Convert a foreign package (.deb/.rpm/.xbps/.pkg.tar.zst) to an Omni package.
+
+    The input first becomes an intermediate Arch package; its payload and
+    metadata are then written as an Omni-native package (``.omni.tar.zst``).
+    """
+    from . import native
+
+    if source.lower().startswith("http://"):
+        return ConvertResult(
+            ok=False, source=source, error="Refusing insecure http:// URL; use https://"
+        )
+    kind = detect_package_kind(source)
+    if kind is None:
+        return ConvertResult(
+            ok=False,
+            source=source,
+            source_kind="unknown",
+            error=f"Unrecognised package file (expected .deb, .rpm, .xbps, or .pkg.tar.zst): {source}",
+        )
+    if kind == "omni":
+        return ConvertResult(
+            ok=False,
+            source=source,
+            source_kind="omni",
+            error="Source is already an Omni package; no conversion needed.",
+        )
+    is_url = source.startswith(("http://", "https://"))
+    out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
+    os.makedirs(out_dir, exist_ok=True)
+    notes: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="omni-to-omni-") as td:
+        if kind == "arch":
+            if is_url:
+                try:
+                    arch_pkg = _download_file(source, td)
+                except Exception as e:
+                    return ConvertResult(
+                        ok=False, source=source, source_kind=kind, error=f"Download failed: {e}"
+                    )
+            else:
+                arch_pkg = source
+        else:
+            converter = {
+                "deb": convert_deb_to_arch_package,
+                "rpm": convert_rpm_to_arch_package,
+                "xbps": convert_xbps_to_arch_package,
+            }[kind]
+            intermediate = converter(source, out_dir=td)
+            if not intermediate.ok or not intermediate.target_package:
+                intermediate.source_kind = kind
+                return intermediate
+            arch_pkg = intermediate.target_package
+            notes.extend(intermediate.notes)
+
+        extract = os.path.join(td, "stage")
+        os.makedirs(extract)
+        code, _out, err = _safe_extract_archive(
+            os.path.abspath(arch_pkg), extract, label="Arch package"
+        )
+        if code != 0:
+            return ConvertResult(
+                ok=False,
+                source=source,
+                source_kind=kind,
+                error=f"Failed to extract Arch package: {err.decode('utf-8', 'ignore').strip()[-500:]}",
+            )
+        pkginfo_path = os.path.join(extract, ".PKGINFO")
+        if not os.path.exists(pkginfo_path):
+            return ConvertResult(
+                ok=False, source=source, source_kind=kind, error="Arch package missing .PKGINFO."
+            )
+        with open(pkginfo_path, "r", encoding="utf-8", errors="ignore") as f:
+            pkginfo = _parse_pkginfo(f.read())
+        pkgname = str(pkginfo.get("pkgname") or "").strip().lower()
+        raw_version = str(pkginfo.get("pkgver") or "").strip()
+        arch = str(pkginfo.get("arch") or pkginfo.get("pkgarch") or "").strip() or "any"
+        if not pkgname or not raw_version:
+            return ConvertResult(
+                ok=False,
+                source=source,
+                source_kind=kind,
+                error="Arch package metadata is missing pkgname or pkgver.",
+            )
+        scriptlets: Dict[str, str] = {}
+        install_path = os.path.join(extract, ".INSTALL")
+        if os.path.exists(install_path):
+            with open(install_path, "r", encoding="utf-8", errors="ignore") as f:
+                bodies = _parse_arch_install_script(f.read())
+            helpers = bodies.pop(_ARCH_INSTALL_HELPERS_KEY, "")
+            for func_name, body in bodies.items():
+                if body.strip():
+                    scriptlets[func_name] = f"{helpers}\n{body}" if helpers else body
+        for meta_name in (".PKGINFO", ".BUILDINFO", ".MTREE", ".INSTALL", ".CHANGELOG"):
+            meta_path = os.path.join(extract, meta_name)
+            if os.path.isfile(meta_path) or os.path.islink(meta_path):
+                os.remove(meta_path)
+        deps = [str(d).strip() for d in (pkginfo.get("depend") or []) if str(d).strip()]
+        provides = [str(d).strip() for d in (pkginfo.get("provides") or []) if str(d).strip()]
+        conflicts = [str(d).strip() for d in (pkginfo.get("conflict") or []) if str(d).strip()]
+        try:
+            target_pkg = native.build_omni_package(
+                extract,
+                out_dir,
+                name=pkgname,
+                version=raw_version,
+                arch=arch,
+                deps=deps,
+                provides=provides,
+                conflicts=conflicts,
+                scriptlets=scriptlets,
+                source={
+                    "kind": kind,
+                    "source": source,
+                    "url": str(pkginfo.get("url") or "").strip(),
+                },
+            )
+        except Exception as e:
+            return ConvertResult(
+                ok=False,
+                source=source,
+                source_kind=kind,
+                error=f"Failed to build Omni package: {e}",
+            )
+    notes.append(
+        f"Built Omni-native package {os.path.basename(target_pkg)} (format {native.FORMAT_NAME} v{native.FORMAT_VERSION})."
+    )
+    return ConvertResult(
+        ok=True,
+        source=source,
+        target_package=target_pkg,
+        pkgname=pkgname,
+        pkgver=raw_version,
+        arch=arch,
+        source_kind=kind,
+        depends=deps,
+        provides=provides,
+        notes=notes,
+    )
 
 
 # ---------------------------------------------------------------------------
