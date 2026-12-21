@@ -741,7 +741,7 @@ class AURHelpersTests(unittest.TestCase):
         def fake_which(name):
             if name == "makepkg":
                 return "/usr/bin/makepkg" if state["makepkg"] else None
-            if name in ("pacman", "git", "sudo"):
+            if name in ("pacman", "git", "sudo", "fakeroot", "gcc", "make"):
                 return f"/usr/bin/{name}"
             return None
 
@@ -829,7 +829,7 @@ class AURHelpersTests(unittest.TestCase):
             mock.patch(
                 "omni.cli.shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}"
-                if name in ("pacman", "makepkg", "git", "sudo")
+                if name in ("pacman", "makepkg", "git", "sudo", "fakeroot", "gcc", "make")
                 else None,
             ),
             mock.patch("omni.cli.os.geteuid", return_value=1000),
@@ -844,6 +844,70 @@ class AURHelpersTests(unittest.TestCase):
             rc = main(["install", "foo", "--aur", "-y"])
         self.assertEqual(rc, 0)
         confirm.assert_not_called()
+        self.assertIn(["makepkg", "-si", "--noconfirm"], calls)
+
+    def test_aur_gate_catches_missing_base_devel_tool_before_fetch(self):
+        buf = io.StringIO()
+        with (
+            mock.patch(
+                "omni.cli.shutil.which",
+                side_effect=lambda name: None if name == "gcc" else f"/usr/bin/{name}",
+            ),
+            mock.patch("omni.cli.os.geteuid", return_value=1000),
+            mock.patch("omni.cli._confirm", return_value=False),
+            mock.patch("omni.cli._fetch_aur_git_url") as fetch_url,
+            mock.patch("omni.cli.subprocess.run") as run,
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur"])
+        self.assertEqual(rc, 1)
+        out = buf.getvalue()
+        self.assertIn("gcc", out)
+        self.assertIn("sudo pacman -S --needed base-devel git", out)
+        fetch_url.assert_not_called()
+        run.assert_not_called()
+
+    def test_aur_yes_install_uses_noconfirm_for_pacman(self):
+        buf = io.StringIO()
+        calls = []
+        state = {"fakeroot": False}
+
+        def fake_which(name):
+            if name == "fakeroot":
+                return "/usr/bin/fakeroot" if state["fakeroot"] else None
+            if name in ("pacman", "makepkg", "git", "sudo", "gcc", "make"):
+                return f"/usr/bin/{name}"
+            return None
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ["sudo", "pacman"]:
+                state["fakeroot"] = True
+                return mock.Mock(returncode=0)
+            if cmd[:2] == ["git", "clone"]:
+                with open(os.path.join(cmd[-1], "PKGBUILD"), "w", encoding="utf-8") as f:
+                    f.write("pkgname=foo\n")
+                return mock.Mock(returncode=0)
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch("omni.cli.shutil.which", side_effect=fake_which),
+            mock.patch("omni.cli.os.geteuid", return_value=1000),
+            mock.patch("omni.cli._confirm") as confirm,
+            mock.patch(
+                "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
+            ),
+            mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"),
+            mock.patch("omni.cli.subprocess.run", side_effect=fake_run),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur", "-y"])
+        self.assertEqual(rc, 0)
+        confirm.assert_not_called()
+        self.assertIn(
+            ["sudo", "pacman", "-S", "--needed", "--noconfirm", "base-devel", "git"],
+            calls,
+        )
         self.assertIn(["makepkg", "-si", "--noconfirm"], calls)
 
 

@@ -95,8 +95,19 @@ def _emit_json(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
-_AUR_REQUIRED_TOOLS = ("makepkg", "git")
-_AUR_INSTALL_CMD = "sudo pacman -S --needed base-devel git"
+_AUR_REQUIRED_TOOLS = ("makepkg", "git", "fakeroot", "gcc", "make")
+
+
+def _aur_install_argv(args: argparse.Namespace) -> list:
+    argv = ["sudo", "pacman", "-S", "--needed"]
+    if getattr(args, "yes", False):
+        argv.append("--noconfirm")
+    argv.extend(["base-devel", "git"])
+    return argv
+
+
+def _aur_install_cmd(args: argparse.Namespace) -> str:
+    return " ".join(_aur_install_argv(args))
 
 
 def _aur_error(args: argparse.Namespace, message: str, git_url: Optional[str] = None) -> int:
@@ -135,36 +146,37 @@ def _ensure_aur_prerequisites(args: argparse.Namespace) -> int:
     if not missing:
         return 0
     missing_text = ", ".join(missing)
+    install_cmd = _aur_install_cmd(args)
     if getattr(args, "json", False):
         return _aur_error(
             args,
-            f"Missing AUR build tools: {missing_text}. Install them with: {_AUR_INSTALL_CMD}",
+            f"Missing AUR build tools: {missing_text}. Install them with: {install_cmd}",
         )
     if getattr(args, "yes", False):
         proceed = True
     else:
         proceed = _confirm(
             f"Missing AUR build tools ({missing_text}). "
-            f"Install them with `{_AUR_INSTALL_CMD}`? [y/N] "
+            f"Install them with `{install_cmd}`? [y/N] "
         )
     if not proceed:
         return _aur_error(
             args,
-            f"Missing AUR build tools: {missing_text}. Install them with: {_AUR_INSTALL_CMD}",
+            f"Missing AUR build tools: {missing_text}. Install them with: {install_cmd}",
         )
-    print(f"[omni] Installing AUR build tools: {_AUR_INSTALL_CMD}")
-    installed = subprocess.run(["sudo", "pacman", "-S", "--needed", "base-devel", "git"])
+    print(f"[omni] Installing AUR build tools: {install_cmd}")
+    installed = subprocess.run(_aur_install_argv(args))
     if installed.returncode != 0:
         return _aur_error(
             args,
-            f"Could not install AUR build tools. Run: {_AUR_INSTALL_CMD}",
+            f"Could not install AUR build tools. Run: {install_cmd}",
         )
     still_missing = [tool for tool in _AUR_REQUIRED_TOOLS if shutil.which(tool) is None]
     if still_missing:
         return _aur_error(
             args,
             f"Missing AUR build tools after install: {', '.join(still_missing)}. "
-            f"Run: {_AUR_INSTALL_CMD}",
+            f"Run: {install_cmd}",
         )
     return 0
 
