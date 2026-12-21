@@ -188,6 +188,9 @@ omni convert package.deb --target rpm   # cross: Deb -> RPM via Arch pivot (CI c
 omni convert package.rpm --target deb   # cross: RPM -> Deb via Arch pivot (CI checks with real dpkg)
 omni convert package.deb --target omni  # build an Omni-native package (.omni.tar.zst)
 omni convert package.deb --target omni --install  # build and install with the native database
+omni convert package.deb --target omnios  # build an OmniOS .omni (.PKGINFO + optional .INSTALL)
+omni convert package.deb --target omnios --install --root /target  # convert and install into an OmniOS root
+omni install package.deb  # on OmniOS: converts to .omni and installs into /var/lib/omni
 omni convert sl --arch              # fetch an Arch package by name (CachyOS repos first, then Arch), convert it to .deb
 omni install sl --arch              # fetch by name, convert to host format (.deb/.rpm), install
 omni install cliamp --aur            # fetch from AUR by name, build from source, and install

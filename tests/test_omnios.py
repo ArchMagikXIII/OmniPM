@@ -1,8 +1,12 @@
 """OmniOS native backend: .omni packaging, repo scan, dep-ordered install."""
+import contextlib
 import io
 import json
+import shutil
+import subprocess
 import tarfile
 from pathlib import Path
+from unittest import mock
 
 from omni import omnios
 
@@ -181,3 +185,160 @@ def test_detect_omnios(monkeypatch):
     assert info == "omnios"
     assert detect.family_to_manager("omnios") == "omni"
     assert detect._primary_manager("omnios", ["omni"]) == "omni"
+
+
+def _build_arch_fixture(pkg_path: Path) -> None:
+    stage = pkg_path.parent / "arch-stage"
+    (stage / "usr/bin").mkdir(parents=True, exist_ok=True)
+    (stage / ".PKGINFO").write_text(
+        "pkgname = hello\n"
+        "pkgver = 1.2-3\n"
+        "pkgdesc = Test package\n"
+        "arch = x86_64\n"
+        "depend = glibc\n"
+        "depend = glib2>=2.0\n"
+        "depend = openssl>=3.0\n"
+        "provides = hello-virtual=1.0\n",
+        encoding="utf-8",
+    )
+    (stage / ".INSTALL").write_text(
+        "post_install() {\n  echo installed\n}\n", encoding="utf-8"
+    )
+    binary = stage / "usr/bin/hello"
+    binary.write_text("#!/bin/sh\necho hello\n", encoding="utf-8")
+    binary.chmod(0o755)
+    subprocess.run(
+        ["bsdtar", "-caf", str(pkg_path), "--format=ustar", "-C", str(stage), "."],
+        check=True,
+    )
+
+
+def _seed_base(root: Path, names):
+    (root / "var/lib/omni").mkdir(parents=True, exist_ok=True)
+    db = {name: {"version": "base", "files": []} for name in names}
+    (root / "var/lib/omni/installed.json").write_text(json.dumps(db))
+
+
+def test_convert_arch_to_omnios_format_and_install(tmp_path):
+    if not shutil.which("bsdtar"):
+        import pytest
+        pytest.skip("bsdtar required")
+    from omni.convert import convert_to_omnios
+
+    arch_pkg = tmp_path / "hello-1.2-3-x86_64.pkg.tar.zst"
+    _build_arch_fixture(arch_pkg)
+    res = convert_to_omnios(str(arch_pkg), out_dir=str(tmp_path / "out"))
+    assert res.ok, res.error
+    assert res.target_package.endswith(".omni")
+    assert not res.target_package.endswith(".omni.tar.zst")
+    pkg = Path(res.target_package)
+    info = omnios.read_pkginfo(pkg)
+    assert info["pkgname"] == "hello"
+    assert info["pkgver"] == "1.2-3"
+    assert info["description"] == "Test package"
+    assert info["depends"] == ["glibc", "glib", "openssl"]
+    assert info["provides"] == ["hello-virtual"]
+    with tarfile.open(pkg) as tf:
+        names = {omnios._norm(m.name) for m in tf.getmembers()}
+        assert ".PKGINFO" in names
+        assert ".INSTALL" in names
+        install_text = tf.extractfile(".INSTALL").read().decode()
+        assert "post_install()" in install_text
+
+    dest = tmp_path / "system"
+    _seed_base(dest, ["glibc", "glib", "openssl"])
+    assert omnios.install_local_package(pkg, root=dest) == 0
+    assert (dest / "usr/bin/hello").exists()
+    db = json.loads((dest / "var/lib/omni/installed.json").read_text())
+    assert db["hello"]["version"] == "1.2-3"
+
+
+def test_install_local_package_resolves_repo_deps(tmp_path):
+    root = _root_with_repo(tmp_path)
+    repo = Path((root / "etc/omni/repos.conf").read_text().strip())
+    _make_pkg(repo, "libfoo", "1.0", files={"usr/lib/libfoo.so": b"x"})
+    stage = tmp_path / "local-stage"
+    (stage / "usr/bin").mkdir(parents=True)
+    (stage / "usr/bin/app").write_bytes(b"app")
+    pkg = Path(
+        omnios.build_omnios_package(
+            stage,
+            tmp_path / "local-out",
+            name="app",
+            version="1.0",
+            depends=["libfoo"],
+        )
+    )
+    assert omnios.install_local_package(pkg, root=root) == 0
+    assert (root / "usr/bin/app").exists()
+    assert (root / "usr/lib/libfoo.so").exists()
+    db = json.loads((root / "var/lib/omni/installed.json").read_text())
+    assert set(db) == {"app", "libfoo"}
+
+
+def test_cli_install_arch_file_on_omnios_converts_and_installs(tmp_path):
+    if not shutil.which("bsdtar"):
+        import pytest
+        pytest.skip("bsdtar required")
+    from omni import cli as cli_module
+
+    arch_pkg = tmp_path / "hello-1.2-3-x86_64.pkg.tar.zst"
+    _build_arch_fixture(arch_pkg)
+    root = tmp_path / "system"
+    _seed_base(root, ["glibc", "glib", "openssl"])
+    fake_info = mock.Mock(
+        distro_family="omnios",
+        primary_manager="omni",
+        package_managers=["omni"],
+        name="OmniOS",
+        os_id="omnios",
+    )
+    buf = io.StringIO()
+    with (
+        mock.patch.object(cli_module, "detect_system", return_value=fake_info),
+        contextlib.redirect_stdout(buf),
+    ):
+        rc = cli_module.main(
+            [
+                "install",
+                str(arch_pkg),
+                "--root",
+                str(root),
+                "--out",
+                str(tmp_path / "out"),
+                "-y",
+            ]
+        )
+    assert rc == 0, buf.getvalue()
+    assert (root / "usr/bin/hello").exists()
+    db = json.loads((root / "var/lib/omni/installed.json").read_text())
+    assert db["hello"]["version"] == "1.2-3"
+    assert "Converted package:" in buf.getvalue()
+
+
+def test_cli_convert_target_omnios(tmp_path):
+    if not shutil.which("bsdtar"):
+        import pytest
+        pytest.skip("bsdtar required")
+    from omni import cli as cli_module
+
+    arch_pkg = tmp_path / "hello-1.2-3-x86_64.pkg.tar.zst"
+    _build_arch_fixture(arch_pkg)
+    parser = cli_module.build_parser()
+    args = parser.parse_args(
+        ["convert", str(arch_pkg), "--target", "omnios", "--out", str(tmp_path / "out")]
+    )
+    fake_info = mock.Mock(distro_family="debian", primary_manager="apt", package_managers=["apt"])
+    buf = io.StringIO()
+    with (
+        mock.patch.object(cli_module, "detect_system", return_value=fake_info),
+        contextlib.redirect_stdout(buf),
+    ):
+        rc = cli_module.cmd_convert(args)
+    assert rc == 0, buf.getvalue()
+    pkgs = list((tmp_path / "out").glob("*.omni"))
+    assert len(pkgs) == 1
+    assert not list((tmp_path / "out").glob("*.omni.tar.zst"))
+    info = omnios.read_pkginfo(pkgs[0])
+    assert info["pkgname"] == "hello"
+    assert info["depends"] == ["glibc", "glib", "openssl"]

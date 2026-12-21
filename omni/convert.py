@@ -16,6 +16,7 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from . import __version__
@@ -6676,6 +6677,8 @@ def detect_package_kind(source: str) -> Optional[str]:
     clean = (source or "").split("?", 1)[0].split("#", 1)[0].strip().lower()
     if clean.endswith(".omni.tar.zst") or clean.endswith(".omni.tar"):
         return "omni"
+    if clean.endswith(".omni"):
+        return "omnios"
     if clean.endswith(".pkg.tar.zst") or clean.endswith(".pkg.tar"):
         return "arch"
     if clean.endswith(".xbps"):
@@ -6702,12 +6705,12 @@ def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> 
             source_kind="unknown",
             error=f"Unrecognised package file (expected .deb, .rpm, .xbps, or .pkg.tar.zst): {source}",
         )
-    if target not in ("arch", "deb", "rpm", "xbps", "omni"):
+    if target not in ("arch", "deb", "rpm", "xbps", "omni", "omnios"):
         return ConvertResult(
             ok=False, source=source, source_kind=kind, error=f"Unknown target format: {target!r}"
         )
-    if kind == "omni":
-        if target == "omni":
+    if kind in ("omni", "omnios"):
+        if target == kind:
             return ConvertResult(
                 ok=False,
                 source=source,
@@ -6729,6 +6732,8 @@ def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> 
         )
     if target == "omni":
         return convert_to_omni(source, out_dir=out_dir)
+    if target == "omnios":
+        return convert_to_omnios(source, out_dir=out_dir)
 
     if kind == "arch":
         if target == "deb":
@@ -6893,6 +6898,244 @@ def convert_to_omni(source: str, out_dir: Optional[str] = None) -> ConvertResult
     notes.append(
         f"Built Omni-native package {os.path.basename(target_pkg)} (format {native.FORMAT_NAME} v{native.FORMAT_VERSION})."
     )
+    return ConvertResult(
+        ok=True,
+        source=source,
+        target_package=target_pkg,
+        pkgname=pkgname,
+        pkgver=raw_version,
+        arch=arch,
+        source_kind=kind,
+        depends=deps,
+        provides=provides,
+        notes=notes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Foreign package -> OmniOS .omni format (.PKGINFO + optional .INSTALL)
+# ---------------------------------------------------------------------------
+
+# Arch package names to OmniOS base/recipe names. Names not in this map are
+# kept as-is (most OmniOS recipes use the same upstream library name).
+ARCH_TO_OMNIOS_DEP = {
+    "gcc-libs": "gcc",
+    "libgcc": "gcc",
+    "glib2": "glib",
+    "freetype2": "freetype",
+    "systemd-libs": "systemd",
+    "util-linux-libs": "util-linux",
+    "sh": "busybox",
+    "libcrypt": "libxcrypt",
+}
+
+
+def _map_arch_deps_to_omnios(
+    deps: List[str], mappings, notes: Optional[List[str]] = None
+) -> List[str]:
+    """Map Arch depend entries to plain OmniOS package names."""
+    out: List[str] = []
+    for dep in deps or []:
+        text = str(dep).strip()
+        if not text:
+            continue
+        m = re.match(r"^([^<>=]+?)\s*(>=|<=|=|>|<)\s*(\S.*)$", text)
+        base = m.group(1).strip() if m else text
+        libbase = _arch_soname_libbase(base)
+        if libbase is not None:
+            arch_pkg = _RPM_SONAME_DEP.get(libbase)
+            if not arch_pkg:
+                if notes is not None:
+                    notes.append(
+                        f"Dropped unresolved soname dependency (no OmniOS provider mapping): {dep}"
+                    )
+                continue
+            base = arch_pkg
+        mapped = ARCH_TO_OMNIOS_DEP.get(base, base)
+        if not mapped and mappings:
+            try:
+                from .mappings import translate_with_mappings
+
+                _canon, candidates, _desc = translate_with_mappings(
+                    mappings, base, "arch", "omnios", profile="runtime"
+                )
+                if candidates:
+                    mapped = candidates[0]
+            except Exception:
+                pass
+        mapped = (mapped or base).strip()
+        if mapped and mapped not in out:
+            out.append(mapped)
+    return out
+
+
+def _map_arch_provides_to_omnios(provides: List[str]) -> List[str]:
+    out: List[str] = []
+    for prov in provides or []:
+        text = str(prov).strip()
+        if not text:
+            continue
+        m = re.match(r"^([^<>=]+?)\s*(>=|<=|=|>|<)\s*(\S.*)$", text)
+        base = m.group(1).strip() if m else text
+        if _arch_soname_libbase(base) is not None:
+            continue
+        if base and base not in out:
+            out.append(base)
+    return out
+
+
+def _arch_install_to_omnios_script(bodies: Dict[str, str]) -> Optional[str]:
+    """Build an OmniOS .INSTALL script from Arch .INSTALL function bodies."""
+    order = [
+        "pre_install",
+        "post_install",
+        "pre_upgrade",
+        "post_upgrade",
+        "pre_remove",
+        "post_remove",
+    ]
+    blocks: List[str] = []
+    used: List[str] = []
+    for name in order:
+        body = bodies.get(name)
+        if not body or not body.strip() or _script_body_is_trivial(body):
+            continue
+        blocks.append(_shell_function(name, body))
+        used.append(body)
+    if not blocks:
+        return None
+    helpers = _select_arch_helpers(bodies, "\n".join(used))
+    prefix = f"{helpers}\n\n" if helpers else ""
+    return "#!/bin/sh\n" + prefix + "\n\n".join(blocks) + "\n"
+
+
+def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResult:
+    """Convert a foreign package to an OmniOS-installable `.omni` archive.
+
+    OmniOS packages contain `.PKGINFO`, an optional `.INSTALL` with POSIX-sh
+    scriptlets, and payload paths relative to `/`, compressed with zstd when
+    available (gzip fallback).
+    """
+    from . import omnios
+    from .mappings import load_mappings
+
+    if source.lower().startswith("http://"):
+        return ConvertResult(
+            ok=False, source=source, error="Refusing insecure http:// URL; use https://"
+        )
+    kind = detect_package_kind(source)
+    if kind is None:
+        return ConvertResult(
+            ok=False,
+            source=source,
+            source_kind="unknown",
+            error=f"Unrecognised package file (expected .deb, .rpm, .xbps, or .pkg.tar.zst): {source}",
+        )
+    if kind in ("omni", "omnios"):
+        return ConvertResult(
+            ok=False,
+            source=source,
+            source_kind=kind,
+            error="Source is already an Omni package; no conversion needed.",
+        )
+    try:
+        mappings = load_mappings()
+    except Exception:
+        mappings = {}
+    is_url = source.startswith(("http://", "https://"))
+    out_dir = out_dir or ("/tmp" if is_url else (os.path.dirname(os.path.abspath(source)) or "."))
+    os.makedirs(out_dir, exist_ok=True)
+    notes: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="omni-to-omnios-") as td:
+        if kind == "arch":
+            if is_url:
+                try:
+                    arch_pkg = _download_file(source, td)
+                except Exception as e:
+                    return ConvertResult(
+                        ok=False, source=source, source_kind=kind, error=f"Download failed: {e}"
+                    )
+            else:
+                arch_pkg = source
+        else:
+            converter = {
+                "deb": convert_deb_to_arch_package,
+                "rpm": convert_rpm_to_arch_package,
+                "xbps": convert_xbps_to_arch_package,
+            }[kind]
+            intermediate = converter(source, out_dir=td)
+            if not intermediate.ok or not intermediate.target_package:
+                intermediate.source_kind = kind
+                return intermediate
+            arch_pkg = intermediate.target_package
+            notes.extend(intermediate.notes)
+
+        extract = os.path.join(td, "stage")
+        os.makedirs(extract)
+        code, _out, err = _safe_extract_archive(
+            os.path.abspath(arch_pkg), extract, label="Arch package"
+        )
+        if code != 0:
+            return ConvertResult(
+                ok=False,
+                source=source,
+                source_kind=kind,
+                error=f"Failed to extract Arch package: {err.decode('utf-8', 'ignore').strip()[-500:]}",
+            )
+        pkginfo_path = os.path.join(extract, ".PKGINFO")
+        if not os.path.exists(pkginfo_path):
+            return ConvertResult(
+                ok=False, source=source, source_kind=kind, error="Arch package missing .PKGINFO."
+            )
+        with open(pkginfo_path, "r", encoding="utf-8", errors="ignore") as f:
+            pkginfo = _parse_pkginfo(f.read())
+        pkgname = str(pkginfo.get("pkgname") or "").strip().lower()
+        raw_version = str(pkginfo.get("pkgver") or "").strip()
+        arch = str(pkginfo.get("arch") or pkginfo.get("pkgarch") or "").strip() or "x86_64"
+        if not pkgname or not raw_version:
+            return ConvertResult(
+                ok=False,
+                source=source,
+                source_kind=kind,
+                error="Arch package metadata is missing pkgname or pkgver.",
+            )
+        description = str(pkginfo.get("pkgdesc") or "").strip()
+        scriptlets: Dict[str, str] = {}
+        install_path = os.path.join(extract, ".INSTALL")
+        if os.path.exists(install_path):
+            with open(install_path, "r", encoding="utf-8", errors="ignore") as f:
+                scriptlets = _parse_arch_install_script(f.read())
+        for meta_name in (".PKGINFO", ".BUILDINFO", ".MTREE", ".INSTALL", ".CHANGELOG"):
+            meta_path = os.path.join(extract, meta_name)
+            if os.path.isfile(meta_path) or os.path.islink(meta_path):
+                os.remove(meta_path)
+        deps = _map_arch_deps_to_omnios(
+            [str(d) for d in (pkginfo.get("depend") or [])], mappings, notes
+        )
+        provides = _map_arch_provides_to_omnios(
+            [str(p) for p in (pkginfo.get("provides") or [])]
+        )
+        install_script = _arch_install_to_omnios_script(scriptlets)
+        try:
+            target_pkg = omnios.build_omnios_package(
+                Path(extract),
+                Path(out_dir),
+                name=pkgname,
+                version=raw_version,
+                arch=arch,
+                description=description,
+                depends=deps,
+                provides=provides,
+                install_script=install_script,
+            )
+        except Exception as e:
+            return ConvertResult(
+                ok=False,
+                source=source,
+                source_kind=kind,
+                error=f"Failed to build OmniOS package: {e}",
+            )
+    notes.append(f"Built OmniOS package {os.path.basename(target_pkg)} (.omni with .PKGINFO).")
     return ConvertResult(
         ok=True,
         source=source,

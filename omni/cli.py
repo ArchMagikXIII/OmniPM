@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -700,31 +701,123 @@ def cmd_install(args: argparse.Namespace) -> int:
     target_family = _target_family_from_args(args, info.distro_family)
     source_family = _source_family_from_args(args)
 
-    # OmniOS native install: omni itself is the package manager there
-    # (.omni packages from /etc/omni/repos.conf). --root lets Calamares
-    # install into the target system from the live environment.
-    _omnios_mode = (info.distro_family == "omnios" or args.manager == "omni") and not (
-        source_url or args.deb or args.rpm or args.xbps or args.arch or args.aur)
-    if _omnios_mode:
-        from pathlib import Path as _P
-        from .omnios import install_packages as _omni_install
+    _omnios_host = _is_omnios_host(info) or args.manager == "omni"
+    install_root = getattr(args, "root", None) or "/"
+
+    # Explicit OmniOS `.omni` package file (local or https URL).
+    omnios_file_input = next(
+        (cand for cand in (source_url, args.package) if _is_omnios_package_input(cand)),
+        None,
+    )
+    if omnios_file_input:
         if not args.dry_run and not args.yes and sys.stdin.isatty() and not getattr(args, "root", None):
             if not _confirm("Proceed with OmniOS install? [y/N] "):
                 print("Aborted.")
                 return 0
-        return _omni_install([args.package],
-                             root=_P(getattr(args, "root", None) or "/"),
-                             dry_run=bool(args.dry_run),
-                             force=bool(getattr(args, "force", False)))
+        return _install_omnios_package_file(
+            omnios_file_input,
+            root=install_root,
+            dry_run=bool(args.dry_run),
+            force=bool(getattr(args, "force", False)),
+        )
 
-    # Foreign package input (.deb/.rpm/.xbps): convert to a native Arch
-    # package and install it through pacman (on Arch hosts).
+    # OmniOS native install: omni itself is the package manager there
+    # (.omni packages from /etc/omni/repos.conf). --root lets Calamares
+    # install into the target system from the live environment.
+    _omnios_mode = _omnios_host and not (
+        source_url or args.deb or args.rpm or args.xbps or args.arch or args.aur
+        or _is_deb_input(args.package) or _is_rpm_input(args.package)
+        or _is_xbps_input(args.package) or _is_arch_input(args.package)
+        or _is_omnios_package_input(args.package))
+    if _omnios_mode:
+        from pathlib import Path as _P
+        from .omnios import install_packages as _omni_install
+        from .omnios import is_installed_omnios, local_package_info_omnios
+
+        root_path = _P(install_root)
+        local = local_package_info_omnios(args.package, root_path)
+        if local.get("exists") or is_installed_omnios(args.package, root_path):
+            if not args.dry_run and not args.yes and sys.stdin.isatty() and not getattr(args, "root", None):
+                if not _confirm("Proceed with OmniOS install? [y/N] "):
+                    print("Aborted.")
+                    return 0
+            return _omni_install([args.package],
+                                 root=root_path,
+                                 dry_run=bool(args.dry_run),
+                                 force=bool(getattr(args, "force", False)))
+        # Not in OmniOS repos: try translating from another distro repo.
+        if not getattr(args, "json", False):
+            print(f"[omni] {args.package} is not in OmniOS repos; trying cross-distro conversion...")
+        conv_kwargs = dict(
+            out_dir=getattr(args, "out", None),
+            install=True,
+            yes=bool(args.yes),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=bool(getattr(args, "json", False)),
+            auto=True,
+            target="omnios",
+            force=bool(getattr(args, "force", False)),
+            root=install_root,
+        )
+        for fetcher in (_fetch_and_convert_deb, _fetch_and_convert_rpm, _fetch_and_convert_xbps):
+            rc = fetcher(args.package, **conv_kwargs)
+            if rc is not None:
+                return rc
+        from .convert import fetch_arch_package_by_name
+
+        dl_dir = getattr(args, "out", None) or os.path.expanduser("~/.cache/omnipkg/arch-downloads")
+        os.makedirs(dl_dir, exist_ok=True)
+        fetched = fetch_arch_package_by_name(args.package, out_dir=dl_dir)
+        if not fetched:
+            if getattr(args, "json", False):
+                _emit_json(
+                    {
+                        "mode": "converted-omnios",
+                        "source_kind": "arch",
+                        "source": args.package,
+                        "ok": False,
+                        "error": f"Package not found: {args.package}",
+                        "installed": False,
+                    }
+                )
+            else:
+                print(f"Package not found: {args.package}")
+            return 1
+        arch_path, arch_url, _used = fetched
+        return _convert_arch_input(
+            arch_path,
+            out_dir=getattr(args, "out", None),
+            target="omnios",
+            install=True,
+            yes=bool(args.yes),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            json_out=bool(getattr(args, "json", False)),
+            arch_name=args.package,
+            arch_url=arch_url,
+            record_source=arch_url,
+            force=bool(getattr(args, "force", False)),
+            root=install_root,
+        )
+
+    # Foreign package input (.deb/.rpm/.xbps): convert to the host format
+    # (OmniOS .omni on OmniOS, a native Arch package on Arch hosts).
     foreign_input = None
     for cand in (source_url, args.package):
         if _is_deb_input(cand) or _is_rpm_input(cand) or _is_xbps_input(cand):
             foreign_input = cand
             break
     if foreign_input:
+        if _omnios_host:
+            return _convert_to_omnios_and_maybe_install(
+                foreign_input,
+                out_dir=getattr(args, "out", None),
+                install=True,
+                yes=bool(args.yes or direct_source_mode),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                json_out=bool(getattr(args, "json", False)),
+                force=bool(getattr(args, "force", False)),
+                root=install_root,
+            )
         return _convert_and_maybe_install(
             foreign_input,
             out_dir=getattr(args, "out", None),
@@ -736,6 +829,18 @@ def cmd_install(args: argparse.Namespace) -> int:
         )
 
     if _is_arch_input(source_url) or _is_arch_input(args.package):
+        arch_file = source_url if _is_arch_input(source_url) else args.package
+        if _omnios_host:
+            return _convert_to_omnios_and_maybe_install(
+                arch_file,
+                out_dir=getattr(args, "out", None),
+                install=True,
+                yes=bool(args.yes or direct_source_mode),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                json_out=bool(getattr(args, "json", False)),
+                force=bool(getattr(args, "force", False)),
+                root=install_root,
+            )
         print("Arch package file: use `omni convert <file.pkg.tar.zst>` to convert it to a .deb,")
         print("or install it natively with `pacman -U <file>`.")
         return 2
@@ -750,7 +855,9 @@ def cmd_install(args: argparse.Namespace) -> int:
                 dry_run=bool(getattr(args, "dry_run", False)),
                 json_out=bool(getattr(args, "json", False)),
                 auto=False,
+                target="omnios" if _omnios_host else "arch",
                 force=bool(getattr(args, "force", False)),
+                root=install_root,
             )
             or 0
         )
@@ -765,7 +872,9 @@ def cmd_install(args: argparse.Namespace) -> int:
                 dry_run=bool(getattr(args, "dry_run", False)),
                 json_out=bool(getattr(args, "json", False)),
                 auto=False,
+                target="omnios" if _omnios_host else "arch",
                 force=bool(getattr(args, "force", False)),
+                root=install_root,
             )
             or 0
         )
@@ -780,7 +889,9 @@ def cmd_install(args: argparse.Namespace) -> int:
                 dry_run=bool(getattr(args, "dry_run", False)),
                 json_out=bool(getattr(args, "json", False)),
                 auto=False,
+                target="omnios" if _omnios_host else "arch",
                 force=bool(getattr(args, "force", False)),
+                root=install_root,
             )
             or 0
         )
@@ -809,7 +920,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 print(f"Arch package not found: {args.package}")
             return 1
         arch_path, arch_url, _used = fetched
-        target = "rpm" if info.distro_family == "fedora" else "deb"
+        target = "omnios" if _omnios_host else ("rpm" if info.distro_family == "fedora" else "deb")
         return _convert_arch_input(
             arch_path,
             out_dir=getattr(args, "out", None),
@@ -822,6 +933,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             arch_url=arch_url,
             record_source=arch_url,
             force=bool(getattr(args, "force", False)),
+            root=install_root,
         )
 
     if getattr(args, "aur", False):
@@ -2067,6 +2179,24 @@ def _pacman_file_list(pkgname: str) -> List[str]:
     return files
 
 
+def _is_omnios_package_input(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    clean = value.split("?", 1)[0].split("#", 1)[0].strip().lower()
+    return clean.endswith(".omni")
+
+
+def _is_omnios_host(info=None) -> bool:
+    try:
+        info = info or detect_system()
+    except Exception:
+        return False
+    return (
+        getattr(info, "distro_family", "") == "omnios"
+        or getattr(info, "primary_manager", "") == "omni"
+    )
+
+
 def _omni_native_host() -> bool:
     """True when this host has no native package manager (Omni-native mode)."""
     try:
@@ -2187,6 +2317,107 @@ def _remove_omni_native_package(name: str) -> Optional[int]:
             return None
         return p.returncode
     return None
+
+
+def _install_omnios_package_file(
+    src: str,
+    *,
+    root: Optional[str] = "/",
+    dry_run: bool = False,
+    force: bool = False,
+) -> int:
+    """Install a local (or https) OmniOS `.omni` file with the OmniOS DB."""
+    from pathlib import Path as _P
+    from . import omnios
+
+    pkg_path = src
+    if src.startswith(("http://", "https://")):
+        if src.lower().startswith("http://"):
+            print("Refusing insecure http:// URL; use https://")
+            return 1
+        from .convert import _download_file
+
+        try:
+            dl_dir = tempfile.mkdtemp(prefix="omni-omnios-dl-")
+            pkg_path = _download_file(src, dl_dir)
+        except Exception as e:
+            print(f"Download failed: {e}")
+            return 1
+    return omnios.install_local_package(
+        _P(pkg_path),
+        root=_P(root or "/"),
+        dry_run=dry_run,
+        force=force,
+    )
+
+
+def _convert_to_omnios_and_maybe_install(
+    src: str,
+    *,
+    out_dir: Optional[str],
+    install: bool,
+    yes: bool,
+    dry_run: bool = False,
+    json_out: bool = False,
+    force: bool = False,
+    root: Optional[str] = "/",
+) -> int:
+    """Convert a foreign package to OmniOS `.omni` format and optionally install it."""
+    from .convert import convert_to_omnios
+    from pathlib import Path as _P
+    from . import omnios
+
+    out = convert_to_omnios(src, out_dir=out_dir)
+    payload = {
+        "mode": "converted-omnios",
+        "source_kind": out.source_kind,
+        "source": src,
+        "ok": out.ok,
+        "error": out.error,
+        "package_file": out.target_package,
+        "pkgname": out.pkgname,
+        "pkgver": out.pkgver,
+        "arch": out.arch,
+        "depends": out.depends,
+        "optdepends": out.optdepends,
+        "provides": out.provides,
+        "notes": out.notes,
+        "installed": False,
+    }
+    if not out.ok:
+        if json_out:
+            _emit_json(payload)
+        else:
+            print(f"Convert failed: {out.error}")
+        return 1
+    if not install or json_out or dry_run:
+        if json_out:
+            _emit_json(payload)
+            return 0
+        print(f"Converted package: {out.target_package}")
+        for n in out.notes:
+            print(f"- {n}")
+        if install:
+            print("Dry run: converted package was not installed.")
+        return 0
+    print(f"Converted package: {out.target_package}")
+    for n in out.notes:
+        print(f"- {n}")
+    if not yes:
+        if not sys.stdin.isatty():
+            print("Non-interactive shell: re-run with --yes to install.")
+            return 0
+        if not _confirm("Install OmniOS package? [y/N] "):
+            print("Aborted.")
+            return 0
+    rc = omnios.install_local_package(
+        _P(out.target_package),
+        root=_P(root or "/"),
+        force=force,
+    )
+    if rc == 0:
+        payload["installed"] = True
+    return rc
 
 
 def _convert_to_omni_and_maybe_install(
@@ -2381,6 +2612,7 @@ def _fetch_and_convert_deb(
     auto: bool = False,
     target: str = "arch",
     force: bool = False,
+    root: str = "/",
 ) -> Optional[int]:
     """Fetch a Debian package by name, convert it, and optionally install it.
 
@@ -2414,6 +2646,17 @@ def _fetch_and_convert_deb(
     deb_path, deb_url, used_name = fetched
     if not json_out:
         print(f"[omni] Found Debian package {used_name}: {deb_url}")
+    if target == "omnios":
+        return _convert_to_omnios_and_maybe_install(
+            deb_path,
+            out_dir=out_dir,
+            install=install,
+            yes=yes,
+            dry_run=dry_run,
+            json_out=json_out,
+            force=force,
+            root=root,
+        )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
             deb_path,
@@ -2449,6 +2692,7 @@ def _fetch_and_convert_rpm(
     auto: bool = False,
     target: str = "arch",
     force: bool = False,
+    root: str = "/",
 ) -> Optional[int]:
     """Fetch a Fedora RPM by name, convert it, and optionally install it.
 
@@ -2482,6 +2726,17 @@ def _fetch_and_convert_rpm(
     rpm_path, rpm_url, used_name, fedora_release = fetched
     if not json_out:
         print(f"[omni] Found Fedora package {used_name} (Fedora {fedora_release}): {rpm_url}")
+    if target == "omnios":
+        return _convert_to_omnios_and_maybe_install(
+            rpm_path,
+            out_dir=out_dir,
+            install=install,
+            yes=yes,
+            dry_run=dry_run,
+            json_out=json_out,
+            force=force,
+            root=root,
+        )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
             rpm_path,
@@ -2518,6 +2773,7 @@ def _fetch_and_convert_xbps(
     auto: bool = False,
     target: str = "arch",
     force: bool = False,
+    root: str = "/",
 ) -> Optional[int]:
     """Fetch a Void package by name, convert it to Arch, and optionally install it."""
     from .convert import fetch_xbps_package_by_name
@@ -2548,6 +2804,17 @@ def _fetch_and_convert_xbps(
     xbps_path, xbps_url, used_name = fetched
     if not json_out:
         print(f"[omni] Found Void package {used_name}: {xbps_url}")
+    if target == "omnios":
+        return _convert_to_omnios_and_maybe_install(
+            xbps_path,
+            out_dir=out_dir,
+            install=install,
+            yes=yes,
+            dry_run=dry_run,
+            json_out=json_out,
+            force=force,
+            root=root,
+        )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
             xbps_path,
@@ -2585,14 +2852,26 @@ def _convert_arch_input(
     arch_url: Optional[str] = None,
     record_source: Optional[str] = None,
     force: bool = False,
+    root: str = "/",
 ) -> int:
-    """Convert an Arch package file to .deb/.rpm/.xbps (target=deb|rpm|xbps)."""
+    """Convert an Arch package file to .deb/.rpm/.xbps/omni/omnios format."""
     from .convert import (
         convert_arch_to_deb_package,
         convert_arch_to_rpm_package,
         convert_arch_to_xbps_package,
     )
 
+    if target == "omnios":
+        return _convert_to_omnios_and_maybe_install(
+            src,
+            out_dir=out_dir,
+            install=install,
+            yes=yes,
+            dry_run=dry_run,
+            json_out=json_out,
+            force=force,
+            root=root,
+        )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
             src,
@@ -2699,7 +2978,10 @@ def _convert_arch_input(
 def cmd_convert(args: argparse.Namespace) -> int:
     src = args.file
     if not src:
-        raise SystemExit("Usage: omni convert <file.deb|file.rpm|file.pkg.tar.zst|https://...|--deb package-name|--rpm package-name>")
+        raise SystemExit("Usage: omni convert <file.deb|file.rpm|file.pkg.tar.zst|file.omni|https://...|--deb package-name|--rpm package-name>")
+    omnios_host = _is_omnios_host()
+    default_target = "omnios" if omnios_host else "arch"
+    install_root = getattr(args, "root", None) or "/"
     if getattr(args, "deb", False):
         return (
             _fetch_and_convert_deb(
@@ -2708,8 +2990,9 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 install=bool(args.install),
                 yes=bool(args.yes),
                 auto=False,
-                target=getattr(args, "target", None) or "arch",
+                target=getattr(args, "target", None) or default_target,
                 force=bool(getattr(args, "force", False)),
+                root=install_root,
             )
             or 0
         )
@@ -2721,8 +3004,9 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 install=bool(args.install),
                 yes=bool(args.yes),
                 auto=False,
-                target=getattr(args, "target", None) or "arch",
+                target=getattr(args, "target", None) or default_target,
                 force=bool(getattr(args, "force", False)),
+                root=install_root,
             )
             or 0
         )
@@ -2734,8 +3018,9 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 install=bool(args.install),
                 yes=bool(args.yes),
                 auto=False,
-                target=getattr(args, "target", None) or "arch",
+                target=getattr(args, "target", None) or default_target,
                 force=bool(getattr(args, "force", False)),
+                root=install_root,
             )
             or 0
         )
@@ -2750,7 +3035,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
             return 1
         arch_path, arch_url, _used = fetched
         print(f"[omni] Found Arch package: {arch_url}")
-        arch_target = getattr(args, "target", None) or "deb"
+        arch_target = getattr(args, "target", None) or ("omnios" if omnios_host else "deb")
         if arch_target == "arch":
             print(f"Downloaded Arch package: {arch_path}")
             return 0
@@ -2764,14 +3049,16 @@ def cmd_convert(args: argparse.Namespace) -> int:
             arch_url=arch_url,
             record_source=arch_url,
             force=bool(getattr(args, "force", False)),
+            root=install_root,
         )
     # File/URL input: dispatch by source kind and requested target format.
-    # Defaults: Arch inputs -> deb, Deb/RPM inputs -> arch. Cross conversions
-    # (deb<->rpm) pivot through an intermediate Arch package.
+    # Defaults: Arch inputs -> deb, Deb/RPM inputs -> arch (or omnios on OmniOS).
     kind = None
     clean_src = src.split("?", 1)[0].split("#", 1)[0].strip().lower()
     if clean_src.endswith((".omni.tar.zst", ".omni.tar")):
         kind = "omni"
+    elif clean_src.endswith(".omni"):
+        kind = "omnios"
     elif _is_arch_input(src):
         kind = "arch"
     elif _is_xbps_input(src):
@@ -2788,10 +3075,41 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 return 1
             print("Source is already an Omni package; no conversion needed.")
             return 0
-        target = requested_target or ("deb" if kind == "arch" else "arch")
+        if kind == "omnios":
+            if requested_target and requested_target != "omnios":
+                print(f"Convert failed: Converting OmniOS packages to {requested_target} is not supported.")
+                return 1
+            if args.install:
+                if not getattr(args, "yes", False):
+                    if not sys.stdin.isatty():
+                        print("Non-interactive shell: re-run with --yes to install.")
+                        return 0
+                    if not _confirm("Install OmniOS package? [y/N] "):
+                        print("Aborted.")
+                        return 0
+                return _install_omnios_package_file(
+                    src,
+                    root=install_root,
+                    dry_run=False,
+                    force=bool(getattr(args, "force", False)),
+                )
+            print("Source is already an OmniOS package; no conversion needed.")
+            return 0
+        target = requested_target or (
+            "omnios" if omnios_host else ("deb" if kind == "arch" else "arch")
+        )
         if target == kind:
             print(f"Source is already a {target} package; no conversion needed.")
             return 0
+        if target == "omnios":
+            return _convert_to_omnios_and_maybe_install(
+                src,
+                out_dir=args.out,
+                install=bool(args.install),
+                yes=bool(getattr(args, "yes", False)),
+                force=bool(getattr(args, "force", False)),
+                root=install_root,
+            )
         if target == "omni":
             return _convert_to_omni_and_maybe_install(
                 src,
@@ -2826,6 +3144,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 install=bool(args.install),
                 yes=bool(getattr(args, "yes", False)),
                 force=bool(getattr(args, "force", False)),
+                root=install_root,
             )
         from .convert import convert_package
 
@@ -3222,10 +3541,11 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--rpm", action="store_true", help="Treat the argument as a Fedora package name to fetch and convert")
     cv.add_argument("--xbps", action="store_true", help="Treat the argument as a Void package name to fetch and convert")
     cv.add_argument("--arch", action="store_true", help="Treat the argument as an Arch package name to fetch and convert")
-    cv.add_argument("--target", choices=["arch", "deb", "rpm", "xbps", "omni"], default=None, help="Target format (default: arch for .deb/.rpm/.xbps inputs, deb for Arch inputs; omni builds an Omni-native package)")
-    cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman, or Omni-native when the host has no native manager)")
+    cv.add_argument("--target", choices=["arch", "deb", "rpm", "xbps", "omni", "omnios"], default=None, help="Target format (default: arch for .deb/.rpm/.xbps inputs, deb for Arch inputs; omni builds an Omni-native package, omnios builds an OmniOS .omni with .PKGINFO; defaults to omnios on OmniOS)")
+    cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman, OmniOS .omni, or Omni-native when the host has no native manager)")
+    cv.add_argument("--root", help="Install into this root prefix (OmniOS backend, e.g. Calamares target)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
-    cv.add_argument("--force", action="store_true", help="Install Omni-native packages even when dependencies are missing (does not bypass conflicts)")
+    cv.add_argument("--force", action="store_true", help="Install Omni-native/OmniOS packages even when dependencies are missing or the same version is present (does not bypass conflicts)")
     cv.set_defaults(func=cmd_convert)
 
     ver = sub.add_parser("version", help="Show Omni version")
