@@ -96,7 +96,7 @@ def _emit_json(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
-_AUR_REQUIRED_TOOLS = ("makepkg", "git", "fakeroot", "gcc", "make")
+_AUR_REQUIRED_TOOLS = ("makepkg", "git", "fakeroot", "gcc", "make", "sudo")
 
 
 def _aur_install_argv(args: argparse.Namespace) -> list:
@@ -710,15 +710,12 @@ def cmd_install(args: argparse.Namespace) -> int:
         None,
     )
     if omnios_file_input:
-        if not args.dry_run and not args.yes and sys.stdin.isatty() and not getattr(args, "root", None):
-            if not _confirm("Proceed with OmniOS install? [y/N] "):
-                print("Aborted.")
-                return 0
         return _install_omnios_package_file(
             omnios_file_input,
             root=install_root,
             dry_run=bool(args.dry_run),
             force=bool(getattr(args, "force", False)),
+            yes=bool(args.yes),
         )
 
     # OmniOS native install: omni itself is the package manager there
@@ -735,16 +732,33 @@ def cmd_install(args: argparse.Namespace) -> int:
         from .omnios import is_installed_omnios, local_package_info_omnios
 
         root_path = _P(install_root)
-        local = local_package_info_omnios(args.package, root_path)
-        if local.get("exists") or is_installed_omnios(args.package, root_path):
-            if not args.dry_run and not args.yes and sys.stdin.isatty() and not getattr(args, "root", None):
-                if not _confirm("Proceed with OmniOS install? [y/N] "):
-                    print("Aborted.")
-                    return 0
-            return _omni_install([args.package],
-                                 root=root_path,
-                                 dry_run=bool(args.dry_run),
-                                 force=bool(getattr(args, "force", False)))
+        installed = is_installed_omnios(args.package, root_path)
+        local = local_package_info_omnios(args.package, root_path, fetch_remote=False)
+        in_remote = False
+        if not installed and not local.get("exists"):
+            conf = root_path / "etc/omni/repos.conf"
+            if conf.is_file():
+                in_remote = any(
+                    "://" in line.strip() and not line.strip().startswith("#")
+                    for line in conf.read_text(encoding="utf-8", errors="ignore").splitlines()
+                )
+        if installed or local.get("exists") or in_remote:
+            if in_remote and not installed and not local.get("exists"):
+                local = local_package_info_omnios(args.package, root_path)
+            if installed or local.get("exists"):
+                rc = _confirm_omnios_install(
+                    yes=bool(args.yes), dry_run=bool(args.dry_run)
+                )
+                if rc is not None:
+                    return rc
+                try:
+                    return _omni_install([args.package],
+                                         root=root_path,
+                                         dry_run=bool(args.dry_run),
+                                         force=bool(getattr(args, "force", False)))
+                except (ValueError, RuntimeError) as e:
+                    print(str(e))
+                    return 1
         # Not in OmniOS repos: try translating from another distro repo.
         if not getattr(args, "json", False):
             print(f"[omni] {args.package} is not in OmniOS repos; trying cross-distro conversion...")
@@ -939,9 +953,10 @@ def cmd_install(args: argparse.Namespace) -> int:
     if getattr(args, "aur", False):
         import tempfile
 
-        prereq_rc = _ensure_aur_prerequisites(args)
-        if prereq_rc:
-            return prereq_rc
+        if not (getattr(args, "dry_run", False) or getattr(args, "json", False)):
+            prereq_rc = _ensure_aur_prerequisites(args)
+            if prereq_rc:
+                return prereq_rc
         git_url = _fetch_aur_git_url(args.package)
         if not git_url:
             if getattr(args, "json", False):
@@ -2319,17 +2334,52 @@ def _remove_omni_native_package(name: str) -> Optional[int]:
     return None
 
 
+def _confirm_omnios_install(
+    *, yes: bool, dry_run: bool, prompt: str = "Install OmniOS package? [y/N] "
+) -> Optional[int]:
+    """Return an exit code when a confirmation is needed and not satisfied."""
+    if dry_run or yes:
+        return None
+    if not sys.stdin.isatty():
+        print("Non-interactive shell: re-run with --yes to install.")
+        return 1
+    if not _confirm(prompt):
+        print("Aborted.")
+        return 0
+    return None
+
+
+def _omnios_install_target_allowed(root: Optional[str]) -> bool:
+    """Allow `.omni` installs only on OmniOS or into an explicit --root."""
+    if _is_omnios_host():
+        return True
+    root_text = (root or "/").strip() or "/"
+    if root_text == "/":
+        print(
+            "Refusing to install an OmniOS .omni package on a non-OmniOS host; "
+            "run on OmniOS or pass --root <dir> for an OmniOS target root."
+        )
+        return False
+    return True
+
+
 def _install_omnios_package_file(
     src: str,
     *,
     root: Optional[str] = "/",
     dry_run: bool = False,
     force: bool = False,
+    yes: bool = False,
 ) -> int:
     """Install a local (or https) OmniOS `.omni` file with the OmniOS DB."""
     from pathlib import Path as _P
     from . import omnios
 
+    if not _omnios_install_target_allowed(root):
+        return 1
+    rc = _confirm_omnios_install(yes=yes, dry_run=dry_run)
+    if rc is not None:
+        return rc
     pkg_path = src
     if src.startswith(("http://", "https://")):
         if src.lower().startswith("http://"):
@@ -2343,12 +2393,16 @@ def _install_omnios_package_file(
         except Exception as e:
             print(f"Download failed: {e}")
             return 1
-    return omnios.install_local_package(
-        _P(pkg_path),
-        root=_P(root or "/"),
-        dry_run=dry_run,
-        force=force,
-    )
+    try:
+        return omnios.install_local_package(
+            _P(pkg_path),
+            root=_P(root or "/"),
+            dry_run=dry_run,
+            force=force,
+        )
+    except (ValueError, RuntimeError) as e:
+        print(str(e))
+        return 1
 
 
 def _convert_to_omnios_and_maybe_install(
@@ -2367,6 +2421,9 @@ def _convert_to_omnios_and_maybe_install(
     from pathlib import Path as _P
     from . import omnios
 
+    will_install = bool(install and not dry_run and not json_out)
+    if will_install and not _omnios_install_target_allowed(root):
+        return 1
     out = convert_to_omnios(src, out_dir=out_dir)
     payload = {
         "mode": "converted-omnios",
@@ -2410,11 +2467,15 @@ def _convert_to_omnios_and_maybe_install(
         if not _confirm("Install OmniOS package? [y/N] "):
             print("Aborted.")
             return 0
-    rc = omnios.install_local_package(
-        _P(out.target_package),
-        root=_P(root or "/"),
-        force=force,
-    )
+    try:
+        rc = omnios.install_local_package(
+            _P(out.target_package),
+            root=_P(root or "/"),
+            force=force,
+        )
+    except (ValueError, RuntimeError) as e:
+        print(str(e))
+        return 1
     if rc == 0:
         payload["installed"] = True
     return rc
@@ -3092,6 +3153,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     root=install_root,
                     dry_run=False,
                     force=bool(getattr(args, "force", False)),
+                    yes=True,
                 )
             print("Source is already an OmniOS package; no conversion needed.")
             return 0

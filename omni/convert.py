@@ -6941,6 +6941,8 @@ def _map_arch_deps_to_omnios(
             continue
         m = re.match(r"^([^<>=]+?)\s*(>=|<=|=|>|<)\s*(\S.*)$", text)
         base = m.group(1).strip() if m else text
+        if m and notes is not None:
+            notes.append(f"Dropped version constraint from dependency: {dep} -> {base}")
         libbase = _arch_soname_libbase(base)
         if libbase is not None:
             arch_pkg = _RPM_SONAME_DEP.get(libbase)
@@ -6951,18 +6953,21 @@ def _map_arch_deps_to_omnios(
                     )
                 continue
             base = arch_pkg
-        mapped = ARCH_TO_OMNIOS_DEP.get(base, base)
-        if not mapped and mappings:
-            try:
-                from .mappings import translate_with_mappings
+        if base in ARCH_TO_OMNIOS_DEP:
+            mapped = ARCH_TO_OMNIOS_DEP[base]
+        else:
+            mapped = base
+            if mappings:
+                try:
+                    from .mappings import translate_with_mappings
 
-                _canon, candidates, _desc = translate_with_mappings(
-                    mappings, base, "arch", "omnios", profile="runtime"
-                )
-                if candidates:
-                    mapped = candidates[0]
-            except Exception:
-                pass
+                    _canon, candidates, _desc = translate_with_mappings(
+                        mappings, base, "arch", "omnios", profile="runtime"
+                    )
+                    if candidates:
+                        mapped = candidates[0]
+                except Exception:
+                    pass
         mapped = (mapped or base).strip()
         if mapped and mapped not in out:
             out.append(mapped)
@@ -7013,8 +7018,7 @@ def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResu
     """Convert a foreign package to an OmniOS-installable `.omni` archive.
 
     OmniOS packages contain `.PKGINFO`, an optional `.INSTALL` with POSIX-sh
-    scriptlets, and payload paths relative to `/`, compressed with zstd when
-    available (gzip fallback).
+    scriptlets, and payload paths relative to `/`, compressed with zstd.
     """
     from . import omnios
     from .mappings import load_mappings
@@ -7091,13 +7095,20 @@ def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResu
             pkginfo = _parse_pkginfo(f.read())
         pkgname = str(pkginfo.get("pkgname") or "").strip().lower()
         raw_version = str(pkginfo.get("pkgver") or "").strip()
-        arch = str(pkginfo.get("arch") or pkginfo.get("pkgarch") or "").strip() or "x86_64"
+        arch = str(pkginfo.get("arch") or pkginfo.get("pkgarch") or "").strip()
         if not pkgname or not raw_version:
             return ConvertResult(
                 ok=False,
                 source=source,
                 source_kind=kind,
                 error="Arch package metadata is missing pkgname or pkgver.",
+            )
+        if not arch:
+            return ConvertResult(
+                ok=False,
+                source=source,
+                source_kind=kind,
+                error="Arch package metadata is missing arch.",
             )
         description = str(pkginfo.get("pkgdesc") or "").strip()
         scriptlets: Dict[str, str] = {}

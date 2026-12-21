@@ -24,11 +24,15 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import posixpath
+import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
@@ -111,7 +115,14 @@ def _tar_open(pkg_path: Path) -> Iterator[tarfile.TarFile]:
 # repos / search
 # --------------------------------------------------------------------------
 
-def repo_dirs(root: Path) -> List[Path]:
+_REMOTE_CACHE_TTL = 6 * 3600
+
+
+def _remote_cache_dir(root: Path, url: str) -> Path:
+    return root / CACHE_REL / url.replace("/", "_").replace(":", "_")
+
+
+def repo_dirs(root: Path, fetch_remote: bool = True) -> List[Path]:
     """Local repo directories from <root>/etc/omni/repos.conf (+ ISO repo)."""
     dirs: List[Path] = []
     conf = root / REPOS_CONF
@@ -121,9 +132,17 @@ def repo_dirs(root: Path) -> List[Path]:
             if not line or line.startswith("#"):
                 continue
             if "://" in line:
-                cached = _fetch_repo(root, line)
-                if cached:
-                    dirs.append(cached)
+                if not line.lower().startswith("https://"):
+                    print(f"omni: refusing insecure repo URL (use https://): {line}", file=sys.stderr)
+                    continue
+                if fetch_remote:
+                    cached = _fetch_repo(root, line)
+                    if cached:
+                        dirs.append(cached)
+                else:
+                    cached = _remote_cache_dir(root, line)
+                    if cached.is_dir():
+                        dirs.append(cached)
                 continue
             p = Path(line)
             dirs.append(p if p.is_absolute() else root / p)
@@ -135,9 +154,15 @@ def repo_dirs(root: Path) -> List[Path]:
 
 
 def _fetch_repo(root: Path, url: str) -> Optional[Path]:
-    cache = root / CACHE_REL / url.replace("/", "_").replace(":", "_")
-    if any(cache.glob("*.omni")):
-        return cache
+    if not url.lower().startswith("https://"):
+        print(f"omni: refusing insecure repo URL (use https://): {url}", file=sys.stderr)
+        return None
+    cache = _remote_cache_dir(root, url)
+    cached = list(cache.glob("*.omni")) if cache.is_dir() else []
+    if cached:
+        newest = max(p.stat().st_mtime for p in cached)
+        if time.time() - newest < _REMOTE_CACHE_TTL:
+            return cache
     try:
         cache.mkdir(parents=True, exist_ok=True)
         with urllib.request.urlopen(url.rstrip("/") + "/index.txt", timeout=15) as r:
@@ -147,15 +172,16 @@ def _fetch_repo(root: Path, url: str) -> Optional[Path]:
             if not name.endswith(".omni"):
                 continue
             dest = cache / Path(name).name
-            if not dest.exists():
-                urllib.request.urlretrieve(url.rstrip("/") + "/" + name, dest)
+            tmp = dest.with_suffix(dest.suffix + ".part")
+            urllib.request.urlretrieve(url.rstrip("/") + "/" + name, tmp)
+            os.replace(tmp, dest)
         return cache
     except Exception:
-        return cache if cache.is_dir() else None
+        return cache if cached else None
 
 
-def _iter_repo_packages(root: Path) -> Iterable[Dict[str, object]]:
-    for d in repo_dirs(root):
+def _iter_repo_packages(root: Path, fetch_remote: bool = True) -> Iterable[Dict[str, object]]:
+    for d in repo_dirs(root, fetch_remote=fetch_remote):
         if not d.is_dir():
             continue
         for pkg in sorted(d.glob("*.omni")):
@@ -183,8 +209,9 @@ def search_omnios(query: str, root: Path = Path("/"), limit: int = 30) -> List[D
     return results
 
 
-def local_package_info_omnios(package: str, root: Path = Path("/")) -> Dict[str, object]:
-    for info in _iter_repo_packages(root):
+def local_package_info_omnios(package: str, root: Path = Path("/"),
+                              fetch_remote: bool = True) -> Dict[str, object]:
+    for info in _iter_repo_packages(root, fetch_remote=fetch_remote):
         if info.get("pkgname") == package or package in (info.get("provides") or []):
             return {"name": package, "exists": True, "repo": info.get("repo"),
                     "manager": "omni", "version": info.get("pkgver"), "file": info.get("file")}
@@ -284,17 +311,25 @@ def _run_scriptlet(tar: tarfile.TarFile, func: str, version: str, root: Path) ->
         return
     script = f.read().decode("utf-8", "replace")
     script = script + f"\n{func} {version!r}\n"
-    use_chroot = root != Path("/") and shutil.which("chroot") is not None
+    use_chroot = root != Path("/")
     if use_chroot:
+        if shutil.which("chroot") is None:
+            raise RuntimeError(
+                f"omni: chroot is required to run scriptlets into {root}; "
+                "refusing to run the scriptlet on the host"
+            )
         # The script must live inside the target root to be visible after
-        # chroot; a host /tmp path would silently fail to open.
+        # chroot; a host /tmp path would silently fail to open. Use an
+        # exclusive temp file so a shared /tmp symlink cannot hijack it.
         tmp_dir = root / "tmp"
         try:
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            path = tmp_dir / f"omni-scriptlet-{os.getpid()}.sh"
-            path.write_text(script, encoding="utf-8")
-        except OSError:
-            return
+            fd, name = tempfile.mkstemp(prefix="omni-scriptlet-", suffix=".sh", dir=str(tmp_dir))
+            with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                tf.write(script)
+            path = Path(name)
+        except OSError as e:
+            raise RuntimeError(f"omni: cannot write scriptlet inside {root}: {e}") from e
         chroot_path = "/tmp/" + path.name
     else:
         with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as tf:
@@ -302,25 +337,32 @@ def _run_scriptlet(tar: tarfile.TarFile, func: str, version: str, root: Path) ->
             path = Path(tf.name)
         chroot_path = str(path)
     try:
-        # Scriptlets run chrooted into the target root when possible so
-        # Calamares can install into /target from the live environment.
+        # Scriptlets run chrooted into the target root so Calamares can
+        # install into /target from the live environment.
         if use_chroot:
-            subprocess.run(["chroot", str(root), "/bin/sh", chroot_path], check=False,
-                           capture_output=True, text=True, timeout=300)
+            proc = subprocess.run(
+                ["chroot", str(root), "/bin/sh", chroot_path], check=False,
+                capture_output=True, text=True, timeout=300,
+            )
         else:
             env = dict(os.environ)
-            subprocess.run(["/bin/sh", str(path)], check=False, env=env,
-                           capture_output=True, text=True, timeout=300)
-    except (OSError, subprocess.SubprocessError):
-        pass
+            proc = subprocess.run(
+                ["/bin/sh", str(path)], check=False, env=env,
+                capture_output=True, text=True, timeout=300,
+            )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            msg = f"omni: warning: {func} scriptlet exited with status {proc.returncode}"
+            if detail:
+                msg += f": {detail.splitlines()[-1]}"
+            print(msg, file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"omni: warning: {func} scriptlet could not run: {e}", file=sys.stderr)
     finally:
         try:
             path.unlink()
         except OSError:
             pass
-    # NOTE: scriptlets generated by OmniOS recipes must use absolute paths
-    # under / (they run chrooted); failures are tolerated by design (best
-    # effort, like maintainer scripts) and never abort an install.
 
 
 def _safe_members(tf: tarfile.TarFile, root: Path) -> List[tarfile.TarInfo]:
@@ -363,18 +405,46 @@ def build_omnios_package(
     """
     if not name or not version:
         raise ValueError("OmniOS package needs a name and version")
+    name = str(name).strip()
+    version = str(version).strip()
+    arch = str(arch or "").strip()
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9@._+-]*$", name):
+        raise ValueError(f"Invalid OmniOS package name: {name!r}")
+    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in version):
+        raise ValueError(f"Invalid OmniOS package version: {version!r}")
+    if not arch:
+        raise ValueError("OmniOS package needs an architecture")
+    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in arch):
+        raise ValueError(f"Invalid OmniOS package architecture: {arch!r}")
+    clean_deps: List[str] = []
+    for dep in depends:
+        text = str(dep).strip()
+        if not text or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in text):
+            raise ValueError(f"Invalid OmniOS dependency: {dep!r}")
+        clean_deps.append(text)
+    clean_provides: List[str] = []
+    for prov in provides:
+        text = str(prov).strip()
+        if not text or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in text):
+            raise ValueError(f"Invalid OmniOS provides entry: {prov!r}")
+        clean_provides.append(text)
+    if not shutil.which("zstd"):
+        raise RuntimeError("zstd is required to build OmniOS .omni packages")
     staging = Path(staging)
     out_dir = Path(out_dir or ".")
     out_dir.mkdir(parents=True, exist_ok=True)
-    safe_desc = " ".join(str(description or "").splitlines())
+    safe_desc = "".join(
+        ch if ord(ch) >= 32 and ord(ch) != 127 else " "
+        for ch in " ".join(str(description or "").splitlines())
+    ).strip()
     info_lines = [
         f"pkgname={name}",
         f"pkgver={version}",
-        f"arch={arch or 'x86_64'}",
+        f"arch={arch}",
         f"description={safe_desc}",
     ]
-    info_lines.extend(f"depends={dep}" for dep in depends)
-    info_lines.extend(f"provides={prov}" for prov in provides)
+    info_lines.extend(f"depends={dep}" for dep in clean_deps)
+    info_lines.extend(f"provides={prov}" for prov in clean_provides)
     (staging / ".PKGINFO").write_text("\n".join(info_lines) + "\n", encoding="utf-8")
     if install_script is not None:
         (staging / ".INSTALL").write_text(install_script, encoding="utf-8")
@@ -384,19 +454,15 @@ def build_omnios_package(
     out_path = out_dir / f"{safe_name}-{safe_ver}.omni"
     tmp_tar = None
     try:
-        if shutil.which("zstd"):
-            tmp = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
-            tmp.close()
-            tmp_tar = Path(tmp.name)
-            with tarfile.open(tmp_tar, "w", format=tarfile.PAX_FORMAT) as tf:
-                _add_tree(tf, staging)
-            subprocess.run(
-                ["zstd", "-19", "-T0", "-q", "-f", "-o", str(out_path), str(tmp_tar)],
-                check=True,
-            )
-        else:
-            with tarfile.open(out_path, "w:gz") as tf:
-                _add_tree(tf, staging)
+        tmp = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
+        tmp.close()
+        tmp_tar = Path(tmp.name)
+        with tarfile.open(tmp_tar, "w", format=tarfile.PAX_FORMAT) as tf:
+            _add_tree(tf, staging)
+        subprocess.run(
+            ["zstd", "-19", "-T0", "-q", "-f", "-o", str(out_path), str(tmp_tar)],
+            check=True,
+        )
     finally:
         if tmp_tar is not None:
             try:
@@ -417,68 +483,170 @@ def _add_tree(tf: tarfile.TarFile, staging: Path) -> None:
     add_entries(staging, "")
 
 
-def _execute_plan(plan: List[Dict[str, object]], root: Path) -> int:
-    db = load_db(root)
+_ARCH_ALIASES = {
+    "amd64": "x86_64",
+    "arm64": "aarch64",
+    "i386": "i686",
+    "x86": "i686",
+}
+
+
+def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
+    """Refuse an architecture mismatch when installing onto the host root."""
+    if root.resolve() != Path("/").resolve():
+        return
+    pkg_arch = str(info.get("arch") or "").strip().lower()
+    if not pkg_arch:
+        raise ValueError("omni: package metadata is missing arch")
+    if pkg_arch in ("any", "all", "noarch"):
+        return
+    want = _ARCH_ALIASES.get(pkg_arch, pkg_arch)
+    have_raw = platform.machine().lower()
+    have = _ARCH_ALIASES.get(have_raw, have_raw)
+    if want != have:
+        raise ValueError(
+            f"omni: package architecture {pkg_arch} does not match host architecture {have_raw}"
+        )
+
+
+def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False) -> int:
     for info in plan:
         pkg = Path(str(info["file"]))
         name = str(info["pkgname"])
         version = str(info.get("pkgver", ""))
+        _check_pkg_arch(info, root)
+        db = load_db(root)
         upgrading = name in db
-        with _tar_open(pkg) as tf:
-            _run_scriptlet(tf, "pre_upgrade" if upgrading else "pre_install", version, root)
-            members = [m for m in _safe_members(tf, root)
-                       if _norm(m.name) not in (".PKGINFO", ".INSTALL")]
-            installed_files = []
-            by_name = {_norm(x.name): x for x in members}
-            for m in members:
-                rel = _norm(m.name)
-                if m.isdir():
-                    (root / rel).mkdir(parents=True, exist_ok=True)
-                    continue
+        owners: Dict[str, str] = {}
+        for owner, entry in db.items():
+            if owner == name:
+                continue
+            for rel in entry.get("files", []) or []:
+                owners.setdefault(_norm(str(rel)), owner)
+        backup_dir = Path(tempfile.mkdtemp(prefix="omni-rollback-"))
+        backups: Dict[str, tuple] = {}
+        created_dirs: List[Path] = []
+
+        def ensure_parent(dest: Path) -> None:
+            missing: List[Path] = []
+            cur = dest.parent
+            while cur != root and not cur.exists():
+                missing.append(cur)
+                cur = cur.parent
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            created_dirs.extend(reversed(missing))
+
+        def backup_dest(rel: str, dest: Path) -> None:
+            if rel in backups:
+                return
+            if dest.is_symlink():
+                backups[rel] = ("symlink", os.readlink(dest))
+            elif dest.is_dir():
+                raise ValueError(f"omni: refusing to overwrite directory: {rel}")
+            elif dest.exists():
+                bpath = backup_dir / rel
+                bpath.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest, bpath, follow_symlinks=False)
+                backups[rel] = ("file", bpath)
+            else:
+                backups[rel] = ("absent", None)
+
+        def rollback() -> None:
+            for rel, (kind, value) in backups.items():
                 dest = root / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if m.issym():
+                try:
                     dest.unlink(missing_ok=True)
-                    os.symlink(m.linkname, dest)
-                    installed_files.append(rel)
-                    continue
-                if m.islnk():
-                    # Hardlink: copy the target member's content (meson
-                    # installs duplicate files as hardlinks whose linkname
-                    # tarfile cannot always resolve, e.g. via symlinked dirs).
-                    tname = posixpath.normpath(_norm(m.linkname)).lstrip("/")
-                    target = by_name.get(tname)
-                    tsrc = tf.extractfile(target) if target is not None else None
-                    if tsrc is not None:
-                        with open(dest, "wb") as out:
-                            shutil.copyfileobj(tsrc, out)
-                        os.chmod(dest, target.mode or m.mode)
-                    elif (root / tname).exists():
-                        dest.unlink(missing_ok=True)
-                        os.link(root / tname, dest)
-                    else:
-                        dest.unlink(missing_ok=True)
-                        os.symlink(m.linkname, dest)
-                    installed_files.append(rel)
-                    continue
-                src = tf.extractfile(m)
-                if src is None:
-                    continue
-                with open(dest, "wb") as out:
-                    shutil.copyfileobj(src, out)
-                os.chmod(dest, m.mode)
-                installed_files.append(rel)
-            _run_scriptlet(tf, "post_upgrade" if upgrading else "post_install", version, root)
-        db[name] = {"version": version, "depends": info.get("depends", []),
-                    "provides": info.get("provides", []), "files": installed_files,
-                    "repo": info.get("repo")}
-        save_db(root, db)
-        print(f"omni: installed {name} {version}")
-    if shutil.which("ldconfig"):
+                    if kind == "symlink":
+                        os.symlink(value, dest)
+                    elif kind == "file":
+                        shutil.copy2(value, dest, follow_symlinks=False)
+                except OSError:
+                    pass
+            for d in reversed(created_dirs):
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+
         try:
-            subprocess.run(["ldconfig"], capture_output=True, timeout=60, check=False)
-        except (OSError, subprocess.SubprocessError):
-            pass
+            with _tar_open(pkg) as tf:
+                _run_scriptlet(tf, "pre_upgrade" if upgrading else "pre_install", version, root)
+                members = [m for m in _safe_members(tf, root)
+                           if _norm(m.name) not in (".PKGINFO", ".INSTALL")]
+                installed_files = []
+                by_name = {_norm(x.name): x for x in members}
+                for m in members:
+                    rel = _norm(m.name)
+                    if m.isdir():
+                        target_dir = root / rel
+                        ensure_parent(target_dir / "x")
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        continue
+                    if rel in owners and not force:
+                        raise ValueError(
+                            f"omni: refusing to overwrite {rel} owned by {owners[rel]} "
+                            "(use --force to override)"
+                        )
+                    dest = root / rel
+                    ensure_parent(dest)
+                    backup_dest(rel, dest)
+                    dest.unlink(missing_ok=True)
+                    if m.issym():
+                        os.symlink(m.linkname, dest)
+                        installed_files.append(rel)
+                        continue
+                    if m.islnk():
+                        # Hardlink: copy the target member's content (meson
+                        # installs duplicate files as hardlinks whose linkname
+                        # tarfile cannot always resolve, e.g. via symlinked dirs).
+                        tname = posixpath.normpath(_norm(m.linkname)).lstrip("/")
+                        target = by_name.get(tname)
+                        tsrc = tf.extractfile(target) if target is not None else None
+                        if tsrc is not None:
+                            with open(dest, "wb") as out:
+                                shutil.copyfileobj(tsrc, out)
+                            os.chmod(dest, target.mode or m.mode)
+                        elif (root / tname).exists():
+                            os.link(root / tname, dest)
+                        else:
+                            os.symlink(m.linkname, dest)
+                        installed_files.append(rel)
+                        continue
+                    src = tf.extractfile(m)
+                    if src is None:
+                        continue
+                    with open(dest, "wb") as out:
+                        shutil.copyfileobj(src, out)
+                    os.chmod(dest, m.mode)
+                    installed_files.append(rel)
+                _run_scriptlet(tf, "post_upgrade" if upgrading else "post_install", version, root)
+            db[name] = {"version": version, "depends": info.get("depends", []),
+                        "provides": info.get("provides", []), "files": installed_files,
+                        "repo": info.get("repo")}
+            save_db(root, db)
+            print(f"omni: installed {name} {version}")
+        except Exception:
+            rollback()
+            raise
+        finally:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    if root.resolve() == Path("/").resolve():
+        if shutil.which("ldconfig"):
+            try:
+                subprocess.run(["ldconfig"], capture_output=True, timeout=60, check=False)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    elif shutil.which("chroot"):
+        for cand in ("/sbin/ldconfig", "/usr/sbin/ldconfig"):
+            if (root / cand.lstrip("/")).exists():
+                try:
+                    subprocess.run(
+                        ["chroot", str(root), cand], capture_output=True,
+                        timeout=60, check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                break
     return 0
 
 
@@ -497,7 +665,7 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
     print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
     if dry_run:
         return 0
-    return _execute_plan(plan, root)
+    return _execute_plan(plan, root, force=force)
 
 
 def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool = False,
@@ -512,9 +680,17 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
         return 1
     version = str(info.get("pkgver", ""))
     db = load_db(root)
-    if name in db and not force and str(db[name].get("version", "")) == version:
-        print("omni: nothing to do (all requested packages already installed)")
-        return 0
+    if name in db and not force:
+        installed_version = str(db[name].get("version", ""))
+        if installed_version == version:
+            print("omni: nothing to do (all requested packages already installed)")
+            return 0
+        if _ver_key(version) < _ver_key(installed_version):
+            print(
+                f"omni: refusing to downgrade {name} from {installed_version} "
+                f"to {version}; use --force"
+            )
+            return 1
     deps = [str(d) for d in (info.get("depends") or [])]
     try:
         dep_plan = resolve(deps, root) if deps else []
@@ -527,7 +703,7 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
     print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
     if dry_run:
         return 0
-    return _execute_plan(plan, root)
+    return _execute_plan(plan, root, force=force)
 
 
 def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False) -> int:
