@@ -82,6 +82,8 @@ DEB_TO_ARCH_DEP = {
     "libgit2-1.1": "libgit2",
     "libgit2-1.0": "libgit2",
     "libgit2-dev": "libgit2",
+    "libyyjson0": "yyjson",
+    "libyyjson-dev": "yyjson",
     "libpng16-16": "libpng",
     "libpng-dev": "libpng",
     "libjpeg62-turbo": "libjpeg-turbo",
@@ -401,6 +403,10 @@ def _map_one_arch_name(deb_name: str, mappings: Optional[Dict[str, object]] = No
                 pass
         if _host_arch_exists(base):
             return [base]
+        # Debian libfoo* soname packages sometimes correspond to an
+        # Arch package without the lib prefix (libyyjson0 -> yyjson).
+        if base.startswith("lib") and _host_arch_exists(base[3:]):
+            return [base[3:]]
     return [name]
 
 
