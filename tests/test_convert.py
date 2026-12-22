@@ -4878,6 +4878,29 @@ class ProvenanceRecordTests(unittest.TestCase):
         self.assertEqual(kwargs["package_name"], "sl")
         self.assertEqual(kwargs["arch_name"], "sl")
 
+    def test_gvfs_and_poppler_arch_to_deb_maps_and_drop(self):
+        deps = ["gvfs-afc", "gvfs-smb", "poppler", "xdg-terminal-exec"]
+        notes = []
+        mapped = convert_module._map_arch_dependency_field(deps, load_mappings(), notes=notes)
+        self.assertEqual(mapped, ["gvfs-backends", "poppler-utils"])
+        self.assertTrue(any("xdg-terminal-exec" in n for n in notes))
+
+    def test_arch_package_lookup_version_without_download(self):
+        index = {"luciole": "luciole-1.2.0-1-x86_64.pkg.tar.zst"}
+        with (
+            mock.patch.object(convert_module, "_load_arch_repo_index", return_value=index),
+            mock.patch.object(convert_module, "_x86_cpu_level", return_value=1),
+            mock.patch.object(convert_module, "_download_file") as dl,
+        ):
+            found = convert_module.find_arch_package_by_name("luciole", host_arch="x86_64")
+        self.assertIsNotNone(found)
+        url, version, used, filename, _sha = found
+        self.assertEqual(version, "1.2.0-1")
+        self.assertEqual(used, "luciole")
+        self.assertEqual(filename, "luciole-1.2.0-1-x86_64.pkg.tar.zst")
+        self.assertTrue(url.endswith("/luciole-1.2.0-1-x86_64.pkg.tar.zst"))
+        dl.assert_not_called()
+
     def test_dconf_and_stdcpp_dependency_maps(self):
         deps, unmapped = _map_dependency_field(
             "dconf, libdconf1, dconf-cli, libstdc++6", load_mappings()

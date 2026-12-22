@@ -774,12 +774,19 @@ def _record_installed_origins(
             elif manager == "xbps-install":
                 source_kind = source_family or "void"
                 repo = "xbps"
+            res_source = getattr(res, "source", None) if res is not None else None
+            source_url = (
+                res_source
+                if isinstance(res_source, str)
+                and res_source.startswith(("http://", "https://"))
+                else None
+            )
             record_package_origin(
                 name,
                 source_kind,
                 repo=repo,
                 manager=manager,
-                source_url=getattr(res, "source", None) if res is not None else None,
+                source_url=source_url,
             )
         except Exception:
             continue
@@ -1924,7 +1931,6 @@ def _upgrade_converted_installs(failures: Optional[List[str]] = None) -> List[st
             find_xbps_package,
             is_newer_debian_version,
             is_newer_rpm_version,
-            read_arch_package_pkgver,
         )
     except Exception:
         return []
@@ -1942,20 +1948,27 @@ def _upgrade_converted_installs(failures: Optional[List[str]] = None) -> List[st
             if target != "arch":
                 arch_name = str(entry.get("arch_name") or "")
                 if target in ("deb", "rpm", "xbps") and arch_name:
-                    dl_dir = os.path.expanduser("~/.cache/omnipkg/arch-downloads")
-                    os.makedirs(dl_dir, exist_ok=True)
-                    fetched = fetch_arch_package_by_name(arch_name, out_dir=dl_dir)
-                    if not fetched:
+                    from .convert import find_arch_package_by_name
+
+                    upstream = find_arch_package_by_name(arch_name)
+                    if not upstream:
                         print(f"\n[converted:{pacman_name}] Arch package {arch_name} not found for upgrade check.")
                         continue
-                    arch_path, arch_url, _used = fetched
-                    new_ver = read_arch_package_pkgver(arch_path)
+                    _upstream_url, new_ver, _upstream_used, _upstream_file, _upstream_sha = upstream
                     old_ver = str(entry.get("pkgver") or "")
                     if not new_ver or _deb_version_key(new_ver) <= _deb_version_key(old_ver):
                         continue
                     print(
                         f"\n[converted:{pacman_name}] upstream Arch {arch_name} {new_ver} is newer; rebuilding {target} package..."
                     )
+                    dl_dir = os.path.expanduser("~/.cache/omnipkg/arch-downloads")
+                    os.makedirs(dl_dir, exist_ok=True)
+                    fetched = fetch_arch_package_by_name(arch_name, out_dir=dl_dir)
+                    if not fetched:
+                        print(f"\n[converted:{pacman_name}] Arch package {arch_name} download failed.")
+                        failed.append(pacman_name)
+                        continue
+                    arch_path, arch_url, _used = fetched
                     rc = _convert_arch_input(
                         arch_path,
                         out_dir=dl_dir,
@@ -3211,7 +3224,10 @@ def _convert_arch_input(
         return 0
     tool, install_cmd = _converted_install_command(target, out.target_package)
     if shutil.which(tool) is None:
-        print(f"Note: {tool} not found on this host; install the converted package on the target system with `{tool} -i`.")
+        print(
+            f"Note: {tool} not found on this host; install the converted package "
+            f"on the target system with `{shlex.join(install_cmd)}`."
+        )
         return 0
     cmd = (["sudo"] if shutil.which("sudo") else []) + install_cmd
     print()
@@ -3441,7 +3457,10 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 return 1
             tool, install_cmd = _converted_install_command(target, out.target_package)
             if shutil.which(tool) is None:
-                print(f"Note: {tool} not found on this host; install the converted package on the target system with `{tool} -i`.")
+                print(
+                    f"Note: {tool} not found on this host; install the converted package "
+                    f"on the target system with `{shlex.join(install_cmd)}`."
+                )
                 return 0
             cmd = (["sudo"] if shutil.which("sudo") else []) + install_cmd
             print()

@@ -3822,51 +3822,84 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
     return index
 
 
-def fetch_arch_package_by_name(
+def _arch_package_version_from_filename(filename: str, used_name: str) -> str:
+    """Derive ``pkgver-pkgrel`` from an Arch package filename."""
+    name = (used_name or "").strip().lower()
+    base = os.path.basename(filename or "")
+    for suffix in (".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    if name and base.lower().startswith(name + "-"):
+        rest = base[len(name) + 1 :]
+        parts = rest.rsplit("-", 2)
+        if len(parts) == 3:
+            # rest = pkgver-pkgrel-arch
+            return f"{parts[0]}-{parts[1]}"
+    return ""
+
+
+def find_arch_package_by_name(
     name: str,
-    out_dir: str,
     host_arch: Optional[str] = None,
-) -> Optional[Tuple[str, str, str]]:
-    """Download an Arch package by name from Arch and CachyOS repos."""
+) -> Optional[Tuple[str, str, str, str, str]]:
+    """Find (url, version, used_name, filename, sha256) without downloading."""
     import platform
 
     arch = (host_arch or platform.machine() or "x86_64").strip().lower()
-    os.makedirs(out_dir, exist_ok=True)
-    repos = _arch_repo_search_order(arch)
-    for repo in repos:
+    used = (name or "").strip().lower()
+    if not used:
+        return None
+    for repo in _arch_repo_search_order(arch):
         try:
             index = _load_arch_repo_index(repo, arch)
         except Exception as e:
             if repo in _CACHYOS_REPOS:
                 print(f"[omni] Warning: could not load CachyOS repo {repo}: {e}", file=sys.stderr)
             continue
-        entry = index.get((name or "").strip().lower())
-        if entry:
-            if isinstance(entry, dict):
-                filename = str(entry.get("filename") or "").strip()
-                sha256 = str(entry.get("sha256") or "").strip()
-            else:
-                filename = str(entry).strip()
-                sha256 = ""
-            if not filename:
-                continue
-            base = _arch_repo_base_url(repo, arch)
-            if not base:
-                continue
-            url = f"{base}/{filename}"
-            if sha256:
-                _EXPECTED_SHA256[url] = sha256
-            return (
-                _download_file(
-                    url,
-                    out_dir,
-                    require_sha256=True,
-                    label=f"Arch package {name}",
-                ),
-                url,
-                (name or "").strip().lower(),
-            )
+        entry = index.get(used)
+        if not entry:
+            continue
+        if isinstance(entry, dict):
+            filename = str(entry.get("filename") or "").strip()
+            sha256 = str(entry.get("sha256") or "").strip()
+        else:
+            filename = str(entry).strip()
+            sha256 = ""
+        if not filename:
+            continue
+        base = _arch_repo_base_url(repo, arch)
+        if not base:
+            continue
+        url = f"{base}/{filename}"
+        version = _arch_package_version_from_filename(filename, used)
+        return url, version, used, filename, sha256
     return None
+
+
+def fetch_arch_package_by_name(
+    name: str,
+    out_dir: str,
+    host_arch: Optional[str] = None,
+) -> Optional[Tuple[str, str, str]]:
+    """Download an Arch package by name from Arch and CachyOS repos."""
+    os.makedirs(out_dir, exist_ok=True)
+    found = find_arch_package_by_name(name, host_arch=host_arch)
+    if not found:
+        return None
+    url, _version, used, _filename, sha256 = found
+    if sha256:
+        _EXPECTED_SHA256[url] = sha256
+    return (
+        _download_file(
+            url,
+            out_dir,
+            require_sha256=True,
+            label=f"Arch package {name}",
+        ),
+        url,
+        used,
+    )
 
 
 def _void_index_filename(entry: object) -> Optional[str]:
@@ -5379,6 +5412,13 @@ ARCH_TO_DEB_DEP = {
     "curl": "libcurl4",
     "libgit2": "libgit2-1.9",
     "dconf": "dconf-cli",
+    "gvfs-afc": "gvfs-backends",
+    "gvfs-dnssd": "gvfs-backends",
+    "gvfs-goa": "gvfs-backends",
+    "gvfs-mtp": "gvfs-backends",
+    "gvfs-nfs": "gvfs-backends",
+    "gvfs-smb": "gvfs-backends",
+    "poppler": "poppler-utils",
     "tomlplusplus": "libtomlplusplus-dev",
     "libpng": "libpng16-16",
     "libjpeg-turbo": "libjpeg62-turbo",
@@ -5507,6 +5547,11 @@ _ARCH_SONAME_TO_DEB_OVERRIDE = {
     "libevent_openssl-2.1": "libevent-openssl-2.1-7",
     "libdconf": "libdconf1",
 }
+
+# Arch packages with no Debian equivalent. They are dropped from generated
+# Debian Depends/Recommends with a note instead of emitting a name that
+# apt cannot resolve.
+ARCH_DROP_DEBS = {"xdg-terminal-exec"}
 
 _ARCH_SONAME_RE = re.compile(r"^(.+?)\.so(?:\.[0-9][0-9.]*)?$", re.IGNORECASE)
 
@@ -5673,6 +5718,8 @@ def _map_arch_to_deb_name(name: str, mappings) -> Optional[str]:
         # version pin is Arch-only, and the explicit provider package
         # dependency (when present) is already mapped separately.
         return deb
+    if base in ARCH_DROP_DEBS:
+        return None
     deb = None
     if base in ARCH_TO_DEB_DEP:
         deb = ARCH_TO_DEB_DEP[base]
@@ -5753,8 +5800,11 @@ def _map_arch_dependency_field(
                 continue
         mapped = _map_arch_to_deb_name(dep, mappings)
         if not mapped:
-            if libbase is not None and notes is not None:
-                notes.append(f"Dropped unresolved soname dependency (no Debian provider mapping): {dep}")
+            if notes is not None:
+                if libbase is not None:
+                    notes.append(f"Dropped unresolved soname dependency (no Debian provider mapping): {dep}")
+                else:
+                    notes.append(f"Dropped dependency with no Debian equivalent: {dep}")
             continue
         if mapped not in out:
             out.append(mapped)

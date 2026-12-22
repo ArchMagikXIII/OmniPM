@@ -218,6 +218,65 @@ class TestDebianPlanBulk(unittest.TestCase):
         self.assertEqual(by_name["pkg0"].action, "current")
 
 
+    def test_debian_plan_handles_arch_converted_install_without_pacman(self):
+        info = SystemInfo(
+            distro_family="debian", package_managers=["apt"], primary_manager="apt"
+        )
+        converted = [
+            {
+                "type": "converted",
+                "source_kind": "arch",
+                "target": "deb",
+                "package_name": "luciole",
+                "project": "luciole",
+                "arch_name": "luciole",
+                "arch_url": "https://geo.mirror.pkgbuild.com/extra/os/x86_64/luciole-1.2.0-1-x86_64.pkg.tar.zst",
+                "source_url": "https://geo.mirror.pkgbuild.com/extra/os/x86_64/luciole-1.2.0-1-x86_64.pkg.tar.zst",
+            }
+        ]
+        calls = []
+
+        def fake_run(cmd, timeout=30):
+            calls.append(list(cmd))
+            if cmd[:2] == ["dpkg-query", "-W"]:
+                return 0, "luciole 1.2.0-1\nfoo 1.0\n", ""
+            if cmd[:2] == ["apt-cache", "policy"]:
+                return 0, "luciole:\n  Candidate: (none)\nfoo:\n  Candidate: 1.0\n", ""
+            return 1, "", ""
+
+        with (
+            mock.patch.object(updates, "_run", side_effect=fake_run),
+            mock.patch.object(
+                updates,
+                "_which",
+                side_effect=lambda n: n in ("apt-cache", "dpkg-query"),
+            ),
+        ):
+            decisions = updates.plan_updates(info, converted=converted, origins={})
+
+        by_name = {d.name: d for d in decisions}
+        # Converted Arch install must not route Debian planning into the Arch branch.
+        self.assertFalse(any(c[:1] == ["pacman"] for c in calls))
+        self.assertEqual(by_name["luciole"].action, "managed")
+        self.assertEqual(by_name["luciole"].source_kind, "arch")
+        self.assertEqual(by_name["foo"].action, "current")
+        self.assertEqual(by_name["foo"].source_kind, "debian")
+
+    def test_apt_candidates_strips_arch_qualified_header(self):
+        def fake_run(cmd, timeout=30):
+            if cmd[:2] == ["apt-cache", "policy"]:
+                return 0, "libc6:amd64:\n  Candidate: 2.39-1\n", ""
+            return 1, "", ""
+
+        with (
+            mock.patch.object(updates, "_run", side_effect=fake_run),
+            mock.patch.object(updates, "_which", side_effect=lambda n: n == "apt-cache"),
+        ):
+            found = updates._apt_candidates(["libc6"])
+        self.assertIn("libc6", found)
+        self.assertEqual(found["libc6"].version, "2.39-1")
+
+
 class TestUpdatePlanCli(unittest.TestCase):
     def test_plan_flag_prints_and_skips_updates(self):
         buf = io.StringIO()

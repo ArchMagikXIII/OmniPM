@@ -409,14 +409,12 @@ def _converted_candidate(entry: Dict[str, Any], installed: InstalledPackage) -> 
             arch_name = entry.get("arch_name")
             if not arch_name:
                 return None
-            from .convert import fetch_arch_package_by_name, read_arch_package_pkgver
+            from .convert import find_arch_package_by_name
 
-            dl_dir = "/tmp/omni-update-plan-arch"
-            fetched = fetch_arch_package_by_name(str(arch_name), out_dir=dl_dir)
-            if not fetched:
+            found = find_arch_package_by_name(str(arch_name))
+            if not found:
                 return None
-            arch_path, arch_url, _used = fetched
-            version = read_arch_package_pkgver(arch_path)
+            arch_url, version, _used, _filename, _sha = found
             if not version or version_key(version) <= version_key(installed.version):
                 return None
             return Candidate(version=version, source_kind="arch", repo="arch", url=arch_url)
@@ -460,7 +458,11 @@ def _apt_candidates(names: List[str], chunk_size: int = _APT_BULK_CHUNK) -> Dict
         for line in out.splitlines():
             stripped = line.strip()
             if line and not line[0].isspace() and stripped.endswith(":") and " " not in stripped:
-                current = stripped[:-1]
+                header = stripped[:-1]
+                # apt may print architecture-qualified headers (pkg:amd64:).
+                if header.count(":") == 1:
+                    header = header.split(":", 1)[0]
+                current = header
                 continue
             m = re.match(r"^\s+Candidate:\s*(\S+)", line)
             if m and current and current not in found:
@@ -515,7 +517,11 @@ def plan_updates(
     installed_names = {p.name for p in installed}
     helpers = _arch_helper()
 
-    if family == "arch" or any(p.source_kind in ("arch", "aur", "local") for p in installed):
+    arch_branch = family == "arch" or (
+        family not in ("debian", "fedora", "void")
+        and any(p.source_kind in ("arch", "aur", "local") for p in installed)
+    )
+    if arch_branch:
         upgrade_map: Dict[str, str] = {}
         if family == "arch":
             ucode, uout, _ = _run(["pacman", "-Qu"])
@@ -655,6 +661,20 @@ def plan_updates(
         for pkg in installed:
             candidate = candidates.get(pkg.name)
             if candidate is None or version_key(candidate.version) <= version_key(pkg.version):
+                if pkg.provenance and pkg.source_kind not in ("debian", "unknown"):
+                    # Converted package from another distro: `omni update`
+                    # already checks its upstream source in the converted step.
+                    decisions.append(
+                        UpdateDecision(
+                            name=pkg.name,
+                            installed_version=pkg.version,
+                            action="managed",
+                            source_kind=pkg.source_kind,
+                            repo=pkg.repo,
+                            reason="handled by the converted package upgrade step",
+                        )
+                    )
+                    continue
                 decisions.append(
                     UpdateDecision(
                         name=pkg.name,
