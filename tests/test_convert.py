@@ -4878,6 +4878,46 @@ class ProvenanceRecordTests(unittest.TestCase):
         self.assertEqual(kwargs["package_name"], "sl")
         self.assertEqual(kwargs["arch_name"], "sl")
 
+    def test_dconf_and_stdcpp_dependency_maps(self):
+        deps, unmapped = _map_dependency_field(
+            "dconf, libdconf1, dconf-cli, libstdc++6", load_mappings()
+        )
+        self.assertEqual(deps, ["dconf", "gcc-libs"])
+        self.assertEqual(unmapped, [])
+        self.assertEqual(
+            convert_module._map_arch_to_deb_name("dconf", load_mappings()),
+            "dconf-cli",
+        )
+        self.assertEqual(
+            convert_module._map_arch_to_deb_name("libdconf.so=1-64", load_mappings()),
+            "libdconf1",
+        )
+        self.assertEqual(
+            convert_module._map_arch_to_deb_name("gcc-libs", load_mappings()),
+            "libstdc++6",
+        )
+
+    def test_converted_install_uses_dependency_resolving_manager(self):
+        from omni.cli import _converted_install_command
+
+        with mock.patch(
+            "omni.cli.shutil.which",
+            side_effect=lambda n: f"/usr/bin/{n}" if n in ("apt-get", "dnf", "dpkg") else None,
+        ):
+            tool, cmd = _converted_install_command("deb", "/tmp/foo.deb")
+            self.assertEqual(tool, "apt-get")
+            self.assertEqual(cmd, ["apt-get", "install", "-y", "/tmp/foo.deb"])
+            tool, cmd = _converted_install_command("rpm", "/tmp/foo.rpm")
+            self.assertEqual(tool, "dnf")
+            self.assertEqual(cmd, ["dnf", "install", "-y", "/tmp/foo.rpm"])
+        with mock.patch(
+            "omni.cli.shutil.which",
+            side_effect=lambda n: f"/usr/bin/{n}" if n == "dpkg" else None,
+        ):
+            tool, cmd = _converted_install_command("deb", "/tmp/foo.deb")
+            self.assertEqual(tool, "dpkg")
+            self.assertEqual(cmd, ["dpkg", "-i", "/tmp/foo.deb"])
+
     def test_remove_foreign_converted_uses_native_manager(self):
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.dict(os.environ, {"HOME": td}):

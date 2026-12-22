@@ -95,6 +95,10 @@ DEB_TO_ARCH_DEP = {
     "libfontconfig1-dev": "fontconfig",
     "libxml2": "libxml2",
     "libxml2-dev": "libxml2",
+    "dconf": "dconf",
+    "dconf-cli": "dconf",
+    "libdconf1": "dconf",
+    "libdconf-dev": "dconf",
     "libglib2.0-0": "glib2",
     "libglib2.0-dev": "glib2",
     "python3": "python",
@@ -4308,6 +4312,7 @@ _RPM_SONAME_DEP = {
     "libutil": "glibc",
     "libstdc++": "gcc-libs",
     "libgcc_s": "gcc-libs",
+    "libdconf": "dconf",
     "libssl": "openssl",
     "libcrypto": "openssl",
     "libz": "zlib",
@@ -5372,6 +5377,7 @@ ARCH_TO_DEB_DEP = {
     "libffi": "libffi8",
     "curl": "libcurl4",
     "libgit2": "libgit2-1.9",
+    "dconf": "dconf-cli",
     "libpng": "libpng16-16",
     "libjpeg-turbo": "libjpeg62-turbo",
     "freetype2": "libfreetype6",
@@ -5497,6 +5503,7 @@ _ARCH_SONAME_TO_DEB_OVERRIDE = {
     "libevent_extra-2.1": "libevent-extra-2.1-7",
     "libevent_pthreads-2.1": "libevent-pthreads-2.1-7",
     "libevent_openssl-2.1": "libevent-openssl-2.1-7",
+    "libdconf": "libdconf1",
 }
 
 _ARCH_SONAME_RE = re.compile(r"^(.+?)\.so(?:\.[0-9][0-9.]*)?$", re.IGNORECASE)

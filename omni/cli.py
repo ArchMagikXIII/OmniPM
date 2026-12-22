@@ -3072,6 +3072,23 @@ def _fetch_and_convert_xbps(
     )
 
 
+def _converted_install_command(target: str, package_path: str) -> Tuple[str, List[str]]:
+    """Pick an installer that also pulls the package's dependencies."""
+    if target == "deb":
+        for tool in ("apt-get", "apt"):
+            if shutil.which(tool):
+                return tool, [tool, "install", "-y", package_path]
+        return "dpkg", ["dpkg", "-i", package_path]
+    if target == "rpm":
+        for tool in ("dnf", "yum"):
+            if shutil.which(tool):
+                return tool, [tool, "install", "-y", package_path]
+        return "rpm", ["rpm", "-i", "--nosignature", package_path]
+    if target == "xbps":
+        return "xbps-install", ["xbps-install", "-y", package_path]
+    return "dpkg", ["dpkg", "-i", package_path]
+
+
 def _convert_arch_input(
     src: str,
     *,
@@ -3160,15 +3177,7 @@ def _convert_arch_input(
     if dry_run:
         print("Dry run: converted package was not installed.")
         return 0
-    if target == "rpm":
-        tool = "rpm"
-        install_cmd = ["rpm", "-i", "--nosignature", out.target_package]
-    elif target == "xbps":
-        tool = "xbps-install"
-        install_cmd = ["xbps-install", "-y", out.target_package]
-    else:
-        tool = "dpkg"
-        install_cmd = ["dpkg", "-i", out.target_package]
+    tool, install_cmd = _converted_install_command(target, out.target_package)
     if shutil.which(tool) is None:
         print(f"Note: {tool} not found on this host; install the converted package on the target system with `{tool} -i`.")
         return 0
@@ -3398,15 +3407,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     "install the converted package on the matching system."
                 )
                 return 1
-            if target == "rpm":
-                tool = "rpm"
-                install_cmd = [tool, "-i", "--nosignature", out.target_package]
-            elif target == "xbps":
-                tool = "xbps-install"
-                install_cmd = [tool, "-y", out.target_package]
-            else:
-                tool = "dpkg"
-                install_cmd = [tool, "-i", out.target_package]
+            tool, install_cmd = _converted_install_command(target, out.target_package)
             if shutil.which(tool) is None:
                 print(f"Note: {tool} not found on this host; install the converted package on the target system with `{tool} -i`.")
                 return 0
