@@ -472,6 +472,54 @@ def _fast_local_resolve(query: str, manager: Optional[str], info) -> Optional[di
     return None
 
 
+def _native_manager_chain(manager: Optional[str], info: Any) -> List[str]:
+    """Managers to check for a native repo package, official repo first."""
+    if not manager:
+        return []
+    if getattr(info, "distro_family", None) == "arch" and manager in ("pacman", "yay", "paru"):
+        mgrs = list(getattr(info, "package_managers", []) or [])
+        chain: List[str] = []
+        if "pacman" in mgrs or manager == "pacman":
+            chain.append("pacman")
+        for helper in ("yay", "paru"):
+            if helper in mgrs and helper not in chain:
+                chain.append(helper)
+        if manager not in chain:
+            chain.append(manager)
+        return chain
+    return [manager]
+
+
+def _lookup_native_package(
+    names: List[str], manager: Optional[str], info: Any
+) -> Tuple[str, Optional[dict[str, Any]]]:
+    """Check whether a package exists in the native repo.
+
+    Returns ("found", info), ("missing", None), or ("unknown", None) when
+    the package manager cannot be queried.
+    """
+    chain = _native_manager_chain(manager, info)
+    if not names or not chain:
+        return "unknown", None
+    saw_check = False
+    for name in names[:5]:
+        if not name:
+            continue
+        for mgr in chain:
+            exact = local_package_info(name, mgr)
+            exists = exact.get("exists")
+            if exists is True:
+                repo = exact.get("repo") or ("aur" if mgr in ("yay", "paru") else mgr)
+                return "found", {
+                    "name": name,
+                    "manager": exact.get("manager") or mgr,
+                    "repo": repo,
+                }
+            if exists is False:
+                saw_check = True
+    return ("missing" if saw_check else "unknown"), None
+
+
 def _local_status(names: List[str], manager: Optional[str]) -> List[dict[str, Any]]:
     out = []
     for name in names[:5]:
@@ -1222,6 +1270,38 @@ def cmd_install(args: argparse.Namespace) -> int:
                 if args.manager in (None, "", "yay", "paru"):
                     manager = "pacman"
 
+    # Native-first guard: a resolved name must exist in the native repo
+    # before Omni installs it. If the native repo does not have it, fall back
+    # to conversion or a source build instead of running a failing install.
+    native_status = "unknown"
+    native_missing = False
+    if (
+        target_family == info.distro_family
+        and res.target_names
+        and res.source not in ("heuristic", "native-search")
+        and manager
+    ):
+        native_status, found_native = _lookup_native_package(res.target_names, manager, info)
+        if native_status == "found" and found_native:
+            res.target_names = [found_native["name"]]
+            chosen_mgr = found_native.get("manager")
+            if not args.manager and chosen_mgr:
+                manager = chosen_mgr
+            elif (
+                args.manager in (None, "", "pacman")
+                and found_native.get("repo") == "aur"
+                and chosen_mgr in ("yay", "paru")
+            ):
+                manager = chosen_mgr
+            res.notes.append(
+                f"Verified in native repo ({found_native.get('repo') or manager})."
+            )
+        elif native_status == "missing":
+            native_missing = True
+            res.notes.append(
+                "Not found in the native package repo; trying conversion/source-build fallback."
+            )
+
     if res.source == "heuristic":
         res.notes.append("No verified native equivalent was found; Omni will try conversion/source-build fallbacks instead of installing a guessed name.")
 
@@ -1229,16 +1309,23 @@ def cmd_install(args: argparse.Namespace) -> int:
         # In JSON mode, don't execute; just return resolution + command.
         install_names = res.target_names if res.source == "mappings" else res.target_names[:1]
         try:
-            cmd_str = install_command(manager, install_names) if (manager and install_names) else None
+            cmd_str = install_command(manager, install_names) if (manager and install_names and not native_missing) else None
         except ValueError:
             cmd_str = None
         data = _resolution_to_dict(res)
         data["manager"] = manager
         data["install_command"] = cmd_str
-        data["executable"] = target_family == info.distro_family and res.source != "heuristic"
-        data["unresolved_heuristic"] = res.source == "heuristic"
+        data["native_repo_found"] = (
+            True if native_status == "found" else (False if native_missing else None)
+        )
+        data["executable"] = (
+            target_family == info.distro_family
+            and res.source != "heuristic"
+            and not native_missing
+        )
+        data["unresolved_heuristic"] = res.source == "heuristic" or native_missing
         _emit_json(data)
-        return 0 if res.target_names and res.source != "heuristic" else 2
+        return 0 if (res.target_names and res.source != "heuristic" and not native_missing) else 2
     _print_resolution(res)
 
     if target_family != info.distro_family:
@@ -1246,9 +1333,9 @@ def cmd_install(args: argparse.Namespace) -> int:
         print("Use `omni translate ...` to preview that translation; `omni install` only installs for the host system.")
         return 0 if args.dry_run else 2
 
-    if not res.target_names or res.source == "heuristic":
-        # Debian-only packages: fetch the .deb, convert it to Arch, and install.
-        if target_family == "arch" and res.source in ("repology", "heuristic"):
+    if not res.target_names or res.source == "heuristic" or native_missing:
+        # Not available natively: check other distro repos, convert, then build.
+        if target_family == "arch":
             print("\nNo native Arch equivalent found. Trying Debian conversion...")
             rc = _fetch_and_convert_deb(
                 res.canonical or res.query,
