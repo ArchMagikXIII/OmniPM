@@ -396,6 +396,67 @@ def _save_manifest(data: dict[str, Any]) -> None:
     os.replace(tmp, p)
 
 
+def record_package_origin(
+    name: str,
+    source_kind: str,
+    repo: Optional[str] = None,
+    manager: Optional[str] = None,
+    version: Optional[str] = None,
+    source_url: Optional[str] = None,
+) -> None:
+    """Remember which repo/source a package was installed from.
+
+    Used by `omni update` so a package installed from another repo keeps
+    getting updates from that repo instead of the default Arch repo.
+    """
+    if not name:
+        return
+    data = _load_manifest()
+    origins = data.get("package_origins")
+    if not isinstance(origins, dict):
+        origins = {}
+    origins[str(name)] = {
+        "source_kind": str(source_kind or ""),
+        "repo": repo,
+        "manager": manager,
+        "version": version,
+        "source_url": source_url,
+        "installed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if len(origins) > 1000:
+        ordered = sorted(
+            origins.items(),
+            key=lambda kv: str((kv[1] or {}).get("installed_at") or ""),
+        )[-1000:]
+        origins = dict(ordered)
+    data["package_origins"] = origins
+    _save_manifest(data)
+
+
+def get_package_origins() -> dict[str, dict[str, Any]]:
+    try:
+        data = _load_manifest()
+    except RuntimeError:
+        return {}
+    origins = data.get("package_origins")
+    return origins if isinstance(origins, dict) else {}
+
+
+def remove_package_origin(name: str) -> None:
+    if not name:
+        return
+    try:
+        data = _load_manifest()
+    except RuntimeError:
+        return
+    origins = data.get("package_origins")
+    if not isinstance(origins, dict) or name not in origins:
+        return
+    del origins[name]
+    data["package_origins"] = origins
+    _save_manifest(data)
+
+
 def _collect_installed_files(result: BuildResult) -> list[str]:
     files: list[str] = []
     # CMake install manifest
@@ -715,6 +776,8 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
     new_installs = [e for e in installs if e is not target]
     data["installs"] = new_installs
     _save_manifest(data)
+    if project:
+        remove_package_origin(project)
 
     msg = f"Removed tracked install '{project}'."
     if removed:

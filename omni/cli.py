@@ -690,6 +690,53 @@ def _confirm(prompt: str) -> bool:
     return ans in ("y", "yes")
 
 
+def _record_installed_origins(
+    names: List[str],
+    manager: str,
+    target_family: str,
+    source_family: Optional[str],
+    res: Any = None,
+) -> None:
+    """Remember which repo/source each installed package came from for updates."""
+    if not names:
+        return
+    try:
+        from .bridge import record_package_origin
+    except Exception:
+        return
+    for name in names:
+        if not name:
+            continue
+        try:
+            source_kind = source_family or target_family
+            repo: Optional[str] = None
+            if manager in ("yay", "paru"):
+                source_kind = "aur"
+                repo = "aur"
+            elif manager == "pacman":
+                source_kind = "arch"
+                local = local_package_info(name, "pacman")
+                repo = str(local.get("repo") or "arch")
+            elif manager in ("apt", "apt-get"):
+                source_kind = source_family or "debian"
+                repo = "apt"
+            elif manager in ("dnf", "yum"):
+                source_kind = source_family or "fedora"
+                repo = "dnf"
+            elif manager == "xbps-install":
+                source_kind = source_family or "void"
+                repo = "xbps"
+            record_package_origin(
+                name,
+                source_kind,
+                repo=repo,
+                manager=manager,
+                source_url=getattr(res, "source", None) if res is not None else None,
+            )
+        except Exception:
+            continue
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     source_url = getattr(args, "source_url", None)
     direct_source_mode = bool(source_url and not args.package)
@@ -1029,6 +1076,12 @@ def cmd_install(args: argparse.Namespace) -> int:
         if built.returncode != 0:
             print(f"makepkg failed for {base} (exit {built.returncode}).")
             return built.returncode or 1
+        try:
+            from .bridge import record_package_origin
+
+            record_package_origin(args.package or base, "aur", repo="aur", manager="aur")
+        except Exception:
+            pass
         print(f"AUR package {base} installed.")
         return 0
 
@@ -1329,6 +1382,10 @@ def cmd_install(args: argparse.Namespace) -> int:
     print()
     print(f"Running: {cmd_str}")
     proc = subprocess.run(cmd_argv)
+    if proc.returncode == 0:
+        _record_installed_origins(
+            install_names, manager, target_family, source_family, res=res
+        )
     return proc.returncode
 
 
@@ -1956,11 +2013,35 @@ def _native_installed_packages() -> List[Tuple[str, str]]:
     return sorted((name, version) for name, (version, _path) in found.items())
 
 
+def _build_update_plan(info: Any) -> Tuple[List[Any], List[str]]:
+    """Build the per-package update plan (newest source + conflict checks)."""
+    try:
+        from .bridge import get_package_origins, list_installs
+        from .updates import format_plan, plan_updates
+
+        converted = list_installs()
+        origins = get_package_origins()
+        decisions = plan_updates(info, converted=converted, origins=origins)
+        return decisions, format_plan(decisions)
+    except Exception:
+        return [], []
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     """Whole-system update, topgrade-style: self, system, config, Flatpak,
     Snap, pipx, npm globals, tldr, Ollama models, converted packages, and
     Omni-native package listing — then a summary of every step."""
     info = detect_system()
+    _plan_decisions, plan_lines = _build_update_plan(info)
+
+    if getattr(args, "plan", False):
+        if plan_lines:
+            for line in plan_lines:
+                print(line)
+        else:
+            print("No installed packages found to plan updates for.")
+        return 0
+
     steps = _update_steps(info, yes=bool(args.yes))
     self_available = _self_update_available()
     has_converted = _has_converted_installs()
@@ -1971,6 +2052,10 @@ def cmd_update(args: argparse.Namespace) -> int:
         return 1
 
     print("Omni Update")
+    if plan_lines:
+        print()
+        for line in plan_lines:
+            print(line)
     if native_packages:
         print("\n[Omni-native packages]")
         for pkg_name, version in native_packages:
@@ -3602,6 +3687,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     u = sub.add_parser("update", help="Update system packages across detected package managers (like topgrade)")
     u.add_argument("-y", "--yes", action="store_true", help="Do not prompt / pass non-interactive flags where supported")
+    u.add_argument("--plan", action="store_true", help="Show the update plan (source, newest version, conflict checks) without updating")
     u.set_defaults(func=cmd_update)
 
     r = sub.add_parser("remove", help="Remove a tracked source-build or converted package install")
