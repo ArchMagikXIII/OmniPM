@@ -437,6 +437,41 @@ def _apt_candidate(name: str) -> Optional[Candidate]:
     return Candidate(version=m.group(1), source_kind="debian", repo="apt", manager="apt")
 
 
+_APT_BULK_CHUNK = 200
+
+
+def _apt_candidates(names: List[str], chunk_size: int = _APT_BULK_CHUNK) -> Dict[str, Candidate]:
+    """Look up apt candidates for many packages with few apt-cache calls."""
+    found: Dict[str, Candidate] = {}
+    if not _which("apt-cache"):
+        return found
+    unique = list(dict.fromkeys(n for n in names if n))
+    for start in range(0, len(unique), max(1, chunk_size)):
+        chunk = unique[start:start + max(1, chunk_size)]
+        code, out, _err = _run(["apt-cache", "policy", *chunk], timeout=120)
+        if code != 0 and not out.strip():
+            # Batch call failed: fall back to single lookups for this chunk.
+            for name in chunk:
+                cand = _apt_candidate(name)
+                if cand is not None:
+                    found[name] = cand
+            continue
+        current: Optional[str] = None
+        for line in out.splitlines():
+            stripped = line.strip()
+            if line and not line[0].isspace() and stripped.endswith(":") and " " not in stripped:
+                current = stripped[:-1]
+                continue
+            m = re.match(r"^\s+Candidate:\s*(\S+)", line)
+            if m and current and current not in found:
+                version = m.group(1)
+                if version not in ("(none)", "none"):
+                    found[current] = Candidate(
+                        version=version, source_kind="debian", repo="apt", manager="apt"
+                    )
+    return found
+
+
 def assess_candidate(
     pkg: InstalledPackage,
     candidate: Candidate,
@@ -614,11 +649,12 @@ def plan_updates(
             )
         return decisions
 
-    # Debian: check apt candidates per installed package.
+    # Debian: check apt candidates in bulk (one apt-cache call per chunk).
     if family == "debian":
+        candidates = _apt_candidates([pkg.name for pkg in installed])
         for pkg in installed:
-            candidate = _apt_candidate(pkg.name)
-            if candidate is None:
+            candidate = candidates.get(pkg.name)
+            if candidate is None or version_key(candidate.version) <= version_key(pkg.version):
                 decisions.append(
                     UpdateDecision(
                         name=pkg.name,

@@ -175,6 +175,49 @@ class TestPlanUpdates(unittest.TestCase):
         self.assertIn(decisions[0].action, ("blocked", "current"))
 
 
+class TestDebianPlanBulk(unittest.TestCase):
+    def test_debian_plan_uses_bulk_apt_cache_policy(self):
+        info = SystemInfo(
+            distro_family="debian", package_managers=["apt"], primary_manager="apt"
+        )
+        calls = []
+
+        def fake_run(cmd, timeout=30):
+            calls.append(list(cmd))
+            if cmd[:2] == ["dpkg-query", "-W"]:
+                names = [f"pkg{i}" for i in range(500)]
+                return 0, "".join(f"{n} 1.0\n" for n in names), ""
+            if cmd[:2] == ["apt-cache", "policy"]:
+                names = cmd[2:]
+                body = ""
+                for n in names:
+                    if n == "pkg1":
+                        body += f"{n}:\n  Installed: 1.0\n  Candidate: 2.0\n"
+                    else:
+                        body += f"{n}:\n  Installed: 1.0\n  Candidate: 1.0\n"
+                return 0, body, ""
+            return 1, "", ""
+
+        with (
+            mock.patch.object(updates, "_run", side_effect=fake_run),
+            mock.patch.object(
+                updates,
+                "_which",
+                side_effect=lambda n: n in ("apt-cache", "dpkg-query"),
+            ),
+        ):
+            decisions = updates.plan_updates(info, converted=[], origins={})
+
+        policy_calls = [c for c in calls if c[:2] == ["apt-cache", "policy"]]
+        # 500 packages must not mean 500 apt-cache calls.
+        self.assertEqual(len(policy_calls), 3)
+        by_name = {d.name: d for d in decisions}
+        self.assertEqual(len(by_name), 500)
+        self.assertEqual(by_name["pkg1"].action, "upgrade")
+        self.assertEqual(by_name["pkg1"].candidate_version, "2.0")
+        self.assertEqual(by_name["pkg0"].action, "current")
+
+
 class TestUpdatePlanCli(unittest.TestCase):
     def test_plan_flag_prints_and_skips_updates(self):
         buf = io.StringIO()
