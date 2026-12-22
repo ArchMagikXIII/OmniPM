@@ -3403,6 +3403,27 @@ def _version_sort_key(v: str):
 
 def cmd_versions(args: argparse.Namespace) -> int:
     from .repology import get_project, search_projects
+    # Bare `omni list` on an OmniOS host lists installed packages from
+    # the OmniOS DB (the versions query needs a package argument;
+    # prompting for one made `omni list` look like a hang).
+    if not (args.package and args.package.strip()) and _is_omnios_host():
+        from pathlib import Path as _P
+
+        from . import omnios as _omnios
+
+        _root = _P(getattr(args, "root", None) or "/")
+        try:
+            _db = _omnios.load_db(_root)
+        except Exception as e:
+            print(f"Failed to read installed database: {e}")
+            return 1
+        if not _db:
+            print("No packages installed.")
+            return 0
+        for _name in sorted(_db):
+            _entry = _db[_name] or {}
+            print(f"{_name} {_entry.get('version', '?')}")
+        return 0
     query = _require_package_arg(args.package, "versions")
     info = detect_system()
     families = ["debian", "arch", "fedora", "void"]
@@ -3615,6 +3636,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     v = sub.add_parser("versions", help="List package versions across Debian/Arch/Fedora/Void and show newest")
     v.add_argument("package", nargs="?", help="Package/project name")
+    v.add_argument("--root", help="OmniOS target root (bare 'omni list' on an OmniOS host lists installed packages from this root)")
     v.add_argument("--json", action="store_true", help="Output JSON")
     v.set_defaults(func=cmd_versions)
 
