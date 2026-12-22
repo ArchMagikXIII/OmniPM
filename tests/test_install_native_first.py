@@ -113,6 +113,9 @@ class TestNativeFirstInstall(unittest.TestCase):
             mock.patch.object(
                 cli, "local_package_info", return_value={"exists": False, "repo": None}
             ),
+            mock.patch(
+                "omni.convert.fetch_arch_package_by_name", return_value=None
+            ) as fetch_arch,
             mock.patch("omni.bridge.build_from_source", return_value=plan) as build,
             mock.patch.object(cli, "subprocess") as subprocess_mod,
             contextlib.redirect_stdout(io.StringIO()),
@@ -120,8 +123,39 @@ class TestNativeFirstInstall(unittest.TestCase):
             rc = cmd_install(args)
 
         self.assertEqual(rc, 0)
+        fetch_arch.assert_called_once()
         build.assert_called_once()
         self.assertFalse(build.call_args.kwargs.get("execute", False))
+        subprocess_mod.run.assert_not_called()
+
+    def test_missing_native_on_debian_tries_arch_package_conversion(self):
+        args = build_parser().parse_args(["install", "luciole", "--yes"])
+        info = _deb_info()
+        res = _mapping_res(target_family="debian", name="luciole")
+        with (
+            mock.patch.object(cli, "detect_system", return_value=info),
+            mock.patch.object(cli, "_fast_local_resolve", return_value=None),
+            mock.patch.object(cli, "resolve_package", return_value=res),
+            mock.patch.object(
+                cli, "local_package_info", return_value={"exists": False, "repo": None}
+            ),
+            mock.patch(
+                "omni.convert.fetch_arch_package_by_name",
+                return_value=("/tmp/luciole.pkg.tar.zst", "https://example.invalid/luciole.pkg.tar.zst", "luciole"),
+            ) as fetch_arch,
+            mock.patch.object(cli, "_convert_arch_input", return_value=0) as convert,
+            mock.patch("omni.bridge.build_from_source") as build,
+            mock.patch.object(cli, "subprocess") as subprocess_mod,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = cmd_install(args)
+
+        self.assertEqual(rc, 0)
+        fetch_arch.assert_called_once()
+        convert.assert_called_once()
+        self.assertEqual(convert.call_args.kwargs["target"], "deb")
+        self.assertTrue(convert.call_args.kwargs["install"])
+        build.assert_not_called()
         subprocess_mod.run.assert_not_called()
 
     def test_json_marks_missing_native_package_not_executable(self):

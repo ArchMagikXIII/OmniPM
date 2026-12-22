@@ -4896,6 +4896,32 @@ class ProvenanceRecordTests(unittest.TestCase):
             convert_module._map_arch_to_deb_name("gcc-libs", load_mappings()),
             "libstdc++6",
         )
+        self.assertEqual(
+            convert_module._map_arch_to_deb_name("libstdc++", load_mappings()),
+            "libstdc++6",
+        )
+        self.assertEqual(
+            convert_module._map_arch_to_deb_name("tomlplusplus", load_mappings()),
+            "libtomlplusplus-dev",
+        )
+
+    def test_luciole_arch_dependencies_map_to_debian_packages(self):
+        deps = [
+            "acl", "adwaita-icon-theme", "cairo", "curl", "dconf", "fontconfig",
+            "freetype2", "gdk-pixbuf2", "glib2", "glibc",
+            "gsettings-desktop-schemas", "gvfs", "harfbuzz",
+            "hicolor-icon-theme", "libarchive", "libgcc", "libglvnd",
+            "libpng", "librsvg", "libstdc++", "libxkbcommon", "libxml2",
+            "pango", "shared-mime-info", "tomlplusplus", "wayland", "xz",
+        ]
+        mapped = convert_module._map_arch_dependency_field(deps, load_mappings())
+        self.assertEqual(len(mapped), len(deps))
+        self.assertNotIn("libstdc++", mapped)
+        self.assertNotIn("tomlplusplus", mapped)
+        self.assertIn("libstdc++6", mapped)
+        self.assertIn("libtomlplusplus-dev", mapped)
+        self.assertIn("libc6", mapped)
+        self.assertIn("libwayland-client0", mapped)
 
     def test_converted_install_uses_dependency_resolving_manager(self):
         from omni.cli import _converted_install_command

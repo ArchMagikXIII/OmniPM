@@ -1376,6 +1376,38 @@ def cmd_install(args: argparse.Namespace) -> int:
             if rc is not None:
                 return rc
             print("No convertible Debian/RPM/Void package found; falling back to source build...")
+        else:
+            host_target = {"debian": "deb", "fedora": "rpm", "void": "xbps"}.get(target_family)
+            if host_target:
+                from .convert import fetch_arch_package_by_name
+
+                dl_dir = getattr(args, "out", None) or os.path.expanduser(
+                    "~/.cache/omnipkg/arch-downloads"
+                )
+                os.makedirs(dl_dir, exist_ok=True)
+                pkg_name = res.canonical or res.query
+                print(f"\nNo native {target_family} package found. Trying Arch package conversion...")
+                fetched = None
+                try:
+                    fetched = fetch_arch_package_by_name(pkg_name, out_dir=dl_dir)
+                except Exception as e:
+                    print(f"[omni] Warning: Arch package lookup failed: {e}")
+                if fetched:
+                    arch_path, arch_url, arch_name = fetched
+                    return _convert_arch_input(
+                        arch_path,
+                        out_dir=getattr(args, "out", None),
+                        target=host_target,
+                        install=True,
+                        yes=bool(args.yes),
+                        dry_run=bool(getattr(args, "dry_run", False)),
+                        json_out=False,
+                        arch_name=arch_name,
+                        arch_url=arch_url,
+                        record_source=arch_url,
+                        force=bool(getattr(args, "force", False)),
+                    )
+                print("No convertible Arch package found; falling back to source build...")
 
         # Best-effort fallback: build from source for host system
         from .bridge import build_from_source

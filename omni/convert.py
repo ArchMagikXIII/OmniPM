@@ -5356,6 +5356,7 @@ def _arch_install_to_rpm_scriptlets(
 ARCH_TO_DEB_DEP = {
     "glibc": "libc6",
     "gcc-libs": "libstdc++6",
+    "libstdc++": "libstdc++6",
     "libgcc": "libgcc-s1",
     "gtk3": "libgtk-3-0",
     "gtk4": "libgtk-4-1",
@@ -5378,6 +5379,7 @@ ARCH_TO_DEB_DEP = {
     "curl": "libcurl4",
     "libgit2": "libgit2-1.9",
     "dconf": "dconf-cli",
+    "tomlplusplus": "libtomlplusplus-dev",
     "libpng": "libpng16-16",
     "libjpeg-turbo": "libjpeg62-turbo",
     "freetype2": "libfreetype6",
