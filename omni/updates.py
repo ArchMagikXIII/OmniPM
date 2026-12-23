@@ -284,9 +284,35 @@ def collect_installed(
                 if not isinstance(entry, dict):
                     continue
                 version = str(entry.get("version") or "")
+                pkg_name = str(name)
+                conv_entry = conv.get(pkg_name)
+                if conv_entry is not None:
+                    kind = str(conv_entry.get("source_kind") or "omni")
+                    repo = (
+                        conv_entry.get("debian_url")
+                        or conv_entry.get("fedora_url")
+                        or conv_entry.get("xbps_url")
+                        or conv_entry.get("arch_url")
+                        or conv_entry.get("source_url")
+                        or entry.get("repo")
+                        or kind
+                    )
+                    packages.append(
+                        InstalledPackage(
+                            name=pkg_name,
+                            version=version,
+                            source_kind=kind,
+                            repo=str(repo),
+                            manager=str(conv_entry.get("manager") or "omni"),
+                            source_url=str(conv_entry.get("source_url") or "") or None,
+                            provenance=True,
+                            converted=conv_entry,
+                        )
+                    )
+                    continue
                 packages.append(
                     InstalledPackage(
-                        name=str(name),
+                        name=pkg_name,
                         version=version,
                         source_kind="omni",
                         repo=str(entry.get("repo") or "omni"),
@@ -717,6 +743,22 @@ def plan_updates(
             newer = lambda new, old: version_key(str(new)) > version_key(str(old))
         available = set(installed_names) | {str(n) for n in index}
         for pkg in installed:
+            conv_entry = pkg.converted
+            if conv_entry is not None and str(conv_entry.get("target") or "arch") != "omnios":
+                # A package converted on OmniOS targets the `.omni` format and
+                # updates from the OmniOS repos. Any other converted record is
+                # owned by the converted-package upgrade step.
+                decisions.append(
+                    UpdateDecision(
+                        name=pkg.name,
+                        installed_version=pkg.version,
+                        action="managed",
+                        source_kind=pkg.source_kind,
+                        repo=pkg.repo,
+                        reason="handled by the converted package upgrade step",
+                    )
+                )
+                continue
             info = index.get(pkg.name)
             if not info:
                 decisions.append(

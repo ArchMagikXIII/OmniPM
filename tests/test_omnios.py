@@ -868,3 +868,137 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         _make_pkg(self.repo, "one", "2.0", files={"usr/bin/shared": b"one2"})
         self.assertEqual(omnios.install_packages(["one"], root=self.root), 0)
         self.assertEqual((self.root / "usr/bin/shared").read_bytes(), b"one2")
+
+    def test_fetch_repo_continues_after_package_download_error(self):
+        class FakeResp:
+            def __init__(self, data):
+                self.data = data
+                self.pos = 0
+
+            def read(self, size=-1):
+                out = self.data[self.pos:self.pos + size]
+                self.pos += len(out)
+                return out
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("/index.txt"):
+                return FakeResp(b"bad-1.0.omni\ngood-1.0.omni\n")
+            if url.endswith("/bad-1.0.omni"):
+                raise OSError("mirror dropped")
+            return FakeResp(b"payload")
+
+        url = "https://example.invalid/repo"
+        cache_dir = self.root / omnios.CACHE_REL / omnios._url_key(url)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "stale-1.0.omni").write_bytes(b"old")
+        err = io.StringIO()
+        with (
+            contextlib.redirect_stderr(err),
+            mock.patch.object(
+                omnios.urllib.request, "urlopen", side_effect=fake_urlopen
+            ),
+        ):
+            cache = Path(omnios._fetch_repo(self.root, url, refresh=True))
+        self.assertEqual(cache, cache_dir)
+        self.assertTrue((cache / "good-1.0.omni").is_file())
+        self.assertFalse((cache / "bad-1.0.omni").exists())
+        self.assertTrue((cache / "stale-1.0.omni").exists())
+        self.assertIn("could not download bad-1.0.omni", err.getvalue())
+
+    def test_fetch_repo_falls_back_to_next_writable_cache(self):
+        class FakeResp:
+            def __init__(self, data):
+                self.data = data
+                self.pos = 0
+
+            def read(self, size=-1):
+                out = self.data[self.pos:self.pos + size]
+                self.pos += len(out)
+                return out
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        cache1 = self.tmp / "cache1"
+        cache2 = self.tmp / "cache2"
+        calls = {"index": 0}
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("/index.txt"):
+                calls["index"] += 1
+                if calls["index"] == 1:
+                    raise OSError("first cache endpoint down")
+                return FakeResp(b"pkg-1.0.omni\n")
+            return FakeResp(b"payload")
+
+        url = "https://example.invalid/repo"
+        with (
+            mock.patch.object(
+                omnios, "_remote_cache_dirs", return_value=[cache1, cache2]
+            ),
+            mock.patch.object(
+                omnios.urllib.request, "urlopen", side_effect=fake_urlopen
+            ),
+        ):
+            cache = Path(omnios._fetch_repo(self.root, url, refresh=True))
+        self.assertEqual(cache, cache2)
+        self.assertTrue((cache2 / "pkg-1.0.omni").is_file())
+
+    def test_omnios_update_plan_respects_converted_package_owner(self):
+        from omni import updates
+        from omni.detect import SystemInfo
+
+        info = SystemInfo(
+            distro_family="omnios", package_managers=["omni"], primary_manager="omni"
+        )
+        db = {"app": {"version": "1.0", "files": [], "repo": str(self.repo)}}
+        index = {
+            "app": {
+                "pkgname": "app", "pkgver": "2.0", "depends": [],
+                "provides": [], "repo": str(self.repo),
+            },
+        }
+        base = {
+            "type": "converted", "pacman_name": "app", "pkgver": "1.0",
+            "source_kind": "deb",
+        }
+        with (
+            mock.patch.object(omnios, "load_db", return_value=db),
+            mock.patch.object(omnios, "_repo_package_index", return_value=index),
+        ):
+            managed = updates.plan_updates(
+                info, converted=[{**base, "target": "arch"}], origins={}
+            )
+            omnios_owned = updates.plan_updates(
+                info, converted=[{**base, "target": "omnios"}], origins={}
+            )
+        self.assertEqual(managed[0].action, "managed")
+        self.assertEqual(omnios_owned[0].action, "upgrade")
+        self.assertEqual(omnios_owned[0].candidate_version, "2.0")
+
+    def test_upgrade_converted_skips_omnios_target(self):
+        from omni import cli as cli_module
+
+        entry = {
+            "type": "converted", "pacman_name": "app", "target": "omnios",
+            "pkgver": "1.0", "source_kind": "deb",
+        }
+        buf = io.StringIO()
+        with (
+            mock.patch("omni.bridge.list_installs", return_value=[entry]),
+            contextlib.redirect_stdout(buf),
+        ):
+            upgraded = cli_module._upgrade_converted_installs()
+        self.assertEqual(upgraded, [])
+        self.assertNotIn("no automatic upstream check", buf.getvalue())

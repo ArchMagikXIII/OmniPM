@@ -1956,6 +1956,10 @@ def _upgrade_converted_installs(failures: Optional[List[str]] = None) -> List[st
             continue
         try:
             if target != "arch":
+                if target == "omnios":
+                    # OmniOS `.omni` packages are upgraded by the OmniOS repo
+                    # update plan, not by the converted-package step.
+                    continue
                 arch_name = str(entry.get("arch_name") or "")
                 if target in ("deb", "rpm", "xbps") and arch_name:
                     from .convert import find_arch_package_by_name

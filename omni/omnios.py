@@ -441,7 +441,12 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                 if time.time() - newest < _REMOTE_CACHE_TTL:
                     return cache
     # Try writable cache dirs in order (the system cache is root-only, so
-    # non-root users fall back to ~/.cache/omnipkg/omni-repos).
+    # non-root users fall back to ~/.cache/omnipkg/omni-repos). Keep a stale
+    # cache as fallback, but try every candidate before using it.
+    base_url = url.rstrip("/")
+    fallback: Optional[Path] = None
+    last_error: Optional[Exception] = None
+    fetched_index = False
     for cache in candidates:
         try:
             cache.mkdir(parents=True, exist_ok=True)
@@ -450,38 +455,61 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
             probe.unlink()
         except OSError:
             continue
+        cached = list(cache.glob("*.omni")) if cache.is_dir() else []
+        if cached and fallback is None:
+            fallback = cache
         try:
-            base_url = url.rstrip("/")
             req = urllib.request.Request(
                 base_url + "/index.txt", headers={"User-Agent": "OmniPM"}
             )
             with urllib.request.urlopen(req, timeout=15) as r:
                 names = r.read().decode().splitlines()
-            listed: List[tuple] = []
-            for name in names:
-                name = name.strip()
-                if not name.endswith(".omni"):
-                    continue
-                dest = cache / Path(name).name
-                listed.append((name, dest))
-            for name, dest in listed:
-                if dest.is_file():
-                    continue
-                tmp = dest.with_suffix(dest.suffix + ".part")
+        except Exception as e:
+            last_error = e
+            continue
+        fetched_index = True
+        listed: List[tuple] = []
+        for name in names:
+            name = name.strip()
+            if not name.endswith(".omni"):
+                continue
+            base = Path(name).name
+            if not base or base in (".", ".."):
+                print(
+                    f"omni: warning: ignoring unsafe repo entry {name!r} from {url}",
+                    file=sys.stderr,
+                )
+                continue
+            dest = cache / base
+            listed.append((name, dest))
+        download_failed = False
+        for name, dest in listed:
+            if dest.is_file():
+                continue
+            tmp = dest.with_suffix(dest.suffix + ".part")
+            try:
+                req = urllib.request.Request(
+                    base_url + "/" + name, headers={"User-Agent": "OmniPM"}
+                )
+                with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+                    shutil.copyfileobj(r, f)
+                if tmp.stat().st_size == 0:
+                    raise OSError(f"empty package file: {name}")
+                os.replace(tmp, dest)
+            except Exception as e:
+                download_failed = True
+                last_error = e
+                print(
+                    f"omni: warning: could not download {name} from {url}: {e}",
+                    file=sys.stderr,
+                )
                 try:
-                    req = urllib.request.Request(
-                        base_url + "/" + name, headers={"User-Agent": "OmniPM"}
-                    )
-                    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-                        shutil.copyfileobj(r, f)
-                    os.replace(tmp, dest)
-                except Exception:
-                    try:
-                        tmp.unlink()
-                    except OSError:
-                        pass
-                    raise
-            # Drop cached packages that the repo index no longer lists.
+                    tmp.unlink()
+                except OSError:
+                    pass
+        # Drop cached packages that the repo index no longer lists, but only
+        # after every listed package downloaded cleanly.
+        if not download_failed:
             keep = {dest.name for _name, dest in listed}
             if keep:
                 for old in cache.glob("*.omni"):
@@ -490,11 +518,20 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                             old.unlink()
                         except OSError:
                             pass
+        cached = list(cache.glob("*.omni")) if cache.is_dir() else []
+        if cached:
             return cache
-        except Exception:
-            cached = list(cache.glob("*.omni")) if cache.is_dir() else []
-            if cached:
-                return cache
+        if not listed:
+            return cache
+        # Nothing usable yet; try the next writable cache dir.
+    if fallback is not None:
+        if not fetched_index and last_error is not None:
+            print(
+                f"omni: warning: could not refresh repo {url}: {last_error}; "
+                "using cached packages",
+                file=sys.stderr,
+            )
+        return fallback
     return _existing_remote_cache(root, url)
 
 
