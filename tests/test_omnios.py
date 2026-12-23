@@ -2,19 +2,23 @@
 import contextlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import tarfile
+import tempfile
+import unittest
 from pathlib import Path
 from unittest import mock
 
 from omni import omnios
 
 
-def _make_pkg(repo: Path, name: str, version: str, depends=(), files=None, desc=""):
+def _make_pkg(repo: Path, name: str, version: str, depends=(), files=None, desc="", provides=()):
     pkginfo = [f"pkgname={name}", f"pkgver={version}", "arch=x86_64",
                f"description={desc}"]
     pkginfo += [f"depends={d}" for d in depends]
+    pkginfo += [f"provides={p}" for p in provides]
     path = repo / f"{name}-{version}.omni"
     with tarfile.open(path, "w:gz") as tf:
         data = ("\n".join(pkginfo) + "\n").encode()
@@ -342,3 +346,122 @@ def test_cli_convert_target_omnios(tmp_path):
     info = omnios.read_pkginfo(pkgs[0])
     assert info["pkgname"] == "hello"
     assert info["depends"] == ["glibc", "glib", "openssl"]
+
+
+class TestOmniOSInstallFixes(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.tmp = Path(self._td.name)
+        self.root = self.tmp / "root"
+        self.repo = self.tmp / "repo"
+        (self.root / "etc/omni").mkdir(parents=True)
+        self.repo.mkdir()
+        (self.root / "etc/omni/repos.conf").write_text(f"{self.repo}\n")
+
+    def test_versioned_dependencies_and_provides_resolve(self):
+        _make_pkg(self.repo, "libbar", "1.0",
+                  files={"usr/lib/libbar.so": b"x"},
+                  provides=["libbar-api=2.0"])
+        _make_pkg(self.repo, "libbaz", "1.0",
+                  files={"usr/lib/libbaz.so": b"y"})
+        _make_pkg(self.repo, "app", "2.0",
+                  depends=["libbar-api>=1.0", "libbaz=1.0"],
+                  files={"usr/bin/app": b"#!/bin/sh\n"})
+        self.assertEqual(omnios.install_packages(["app"], root=self.root), 0)
+        self.assertTrue((self.root / "usr/bin/app").exists())
+        self.assertTrue((self.root / "usr/lib/libbar.so").exists())
+        self.assertTrue((self.root / "usr/lib/libbaz.so").exists())
+        db = json.loads((self.root / "var/lib/omni/installed.json").read_text())
+        self.assertEqual(set(db), {"app", "libbar", "libbaz"})
+
+    def test_versioned_local_package_dependencies(self):
+        _make_pkg(self.repo, "libfoo", "1.0", files={"usr/lib/libfoo.so": b"x"})
+        stage = self.tmp / "stage"
+        (stage / "usr/bin").mkdir(parents=True)
+        (stage / "usr/bin/tool").write_bytes(b"tool")
+        pkg = Path(omnios.build_omnios_package(
+            stage, self.tmp / "out", name="tool", version="1.0",
+            depends=["libfoo>=0.5"],
+        ))
+        self.assertEqual(omnios.install_local_package(pkg, root=self.root), 0)
+        self.assertTrue((self.root / "usr/lib/libfoo.so").exists())
+
+    def test_cli_install_by_name_on_omnios(self):
+        from omni import cli as cli_module
+        _make_pkg(self.repo, "libx", "1.0", files={"usr/lib/libx.so": b"x"})
+        _make_pkg(self.repo, "tool", "1.0", depends=["libx"],
+                  files={"usr/bin/tool": b"#!/bin/sh\n"})
+        fake_info = mock.Mock(
+            distro_family="omnios", primary_manager="omni",
+            package_managers=["omni"], name="OmniOS", os_id="omnios",
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(cli_module, "detect_system", return_value=fake_info),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = cli_module.main(
+                ["install", "tool", "--root", str(self.root), "-y"]
+            )
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertTrue((self.root / "usr/bin/tool").exists())
+        db = json.loads((self.root / "var/lib/omni/installed.json").read_text())
+        self.assertEqual(set(db), {"tool", "libx"})
+
+    def test_tar_open_does_not_mask_writer_permission_error(self):
+        p = self.tmp / "pkg.omni"
+        with tarfile.open(p, "w:gz") as tf:
+            data = b"pkgname=pkg\npkgver=1\n"
+            ti = tarfile.TarInfo(".PKGINFO")
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        with self.assertRaises(PermissionError):
+            with omnios._tar_open(p):
+                raise PermissionError(13, "Permission denied")
+
+    def test_non_root_install_uses_sudo(self):
+        from omni import cli as cli_module
+        calls = []
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch.object(cli_module.os, "geteuid", return_value=1000),
+            mock.patch.object(cli_module.shutil, "which", return_value="/usr/bin/sudo"),
+            mock.patch.object(cli_module.subprocess, "run", side_effect=fake_run),
+        ):
+            rc = cli_module._omnios_install_command(["tool"], root="/", force=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 1)
+        cmd = calls[0]
+        self.assertEqual(cmd[0], "sudo")
+        self.assertIn("-c", cmd)
+        payload = json.loads(cmd[cmd.index("-c") + 2])
+        self.assertEqual(payload["names"], ["tool"])
+        self.assertEqual(payload["root"], "/")
+
+    def test_remove_omnios_package(self):
+        from omni import cli as cli_module
+        _make_pkg(self.repo, "tiny", "1.0", files={"usr/bin/tiny": b"x"})
+        self.assertEqual(omnios.install_packages(["tiny"], root=self.root), 0)
+        self.assertTrue((self.root / "usr/bin/tiny").exists())
+        # stop sudo escalation in the test; use the temp root directly
+        with mock.patch.object(cli_module, "_omnios_needs_root", return_value=False):
+            rc = cli_module._omnios_remove_command(["tiny"], root=str(self.root))
+        self.assertEqual(rc, 0)
+        self.assertFalse((self.root / "usr/bin/tiny").exists())
+        self.assertFalse(omnios.is_installed_omnios("tiny", self.root))
+
+    def test_remote_cache_candidates_include_user_cache(self):
+        dirs = omnios._remote_cache_dirs(Path("/"), "https://example.com/repo")
+        self.assertTrue(dirs)
+        self.assertEqual(
+            dirs[0], Path("/var/cache/omni/repos") / omnios._url_key("https://example.com/repo")
+        )
+        self.assertTrue(
+            any(".cache/omnipkg/omni-repos" in str(d) for d in dirs),
+            [str(d) for d in dirs],
+        )

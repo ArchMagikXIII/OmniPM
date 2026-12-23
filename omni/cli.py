@@ -830,7 +830,6 @@ def cmd_install(args: argparse.Namespace) -> int:
         or _is_omnios_package_input(args.package))
     if _omnios_mode:
         from pathlib import Path as _P
-        from .omnios import install_packages as _omni_install
         from .omnios import is_installed_omnios, local_package_info_omnios
 
         root_path = _P(install_root)
@@ -853,14 +852,25 @@ def cmd_install(args: argparse.Namespace) -> int:
                 )
                 if rc is not None:
                     return rc
-                try:
-                    return _omni_install([args.package],
-                                         root=root_path,
-                                         dry_run=bool(args.dry_run),
-                                         force=bool(getattr(args, "force", False)))
-                except (ValueError, RuntimeError) as e:
-                    print(str(e))
-                    return 1
+                return _omnios_install_command(
+                    [args.package],
+                    root=install_root,
+                    dry_run=bool(args.dry_run),
+                    force=bool(getattr(args, "force", False)),
+                )
+        # Not in OmniOS repos: warn when repo files exist but cannot be read.
+        try:
+            from .omnios import unreadable_repo_packages as _unreadable_omni
+
+            _bad_omni = _unreadable_omni(root_path)
+            if _bad_omni:
+                print(
+                    f"omni: warning: {_bad_omni} package file(s) in the OmniOS repos "
+                    "could not be read; zstd is required to read compressed .omni packages",
+                    file=sys.stderr,
+                )
+        except Exception:
+            pass
         # Not in OmniOS repos: try translating from another distro repo.
         if not getattr(args, "json", False):
             print(f"[omni] {args.package} is not in OmniOS repos; trying cross-distro conversion...")
@@ -2566,6 +2576,113 @@ def _confirm_omnios_install(
     return None
 
 
+def _omnios_needs_root(root: Optional[str]) -> bool:
+    """True when an OmniOS package change must run as root on the live system."""
+    return str(root or "/").strip() in ("", "/") and os.geteuid() != 0
+
+
+def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
+    """Run an OmniOS install/remove action under sudo on the real root."""
+    if shutil.which("sudo") is None:
+        print("Root privileges or sudo are needed to change the OmniOS system.")
+        return 1
+    code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, sys.argv[3])\n"
+        "from omni import omnios\n"
+        "payload = json.loads(sys.argv[1])\n"
+        "action = sys.argv[2]\n"
+        "root = Path(payload.get('root') or '/')\n"
+        "if action == 'packages':\n"
+        "    rc = omnios.install_packages(payload['names'], root=root, "
+        "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
+        "elif action == 'local':\n"
+        "    rc = omnios.install_local_package(Path(payload['path']), root=root, "
+        "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
+        "elif action == 'remove':\n"
+        "    rc = omnios.remove_packages(payload['names'], root=root, "
+        "dry_run=payload.get('dry_run', False))\n"
+        "else:\n"
+        "    raise SystemExit(2)\n"
+        "raise SystemExit(rc)\n"
+    )
+    proc = subprocess.run(
+        [
+            "sudo",
+            sys.executable,
+            "-c",
+            code,
+            json.dumps(payload),
+            action,
+            _omni_package_parent(),
+        ]
+    )
+    return proc.returncode
+
+
+def _omnios_install_command(
+    names: List[str], *, root: Optional[str] = "/", dry_run: bool = False, force: bool = False
+) -> int:
+    """Install OmniOS repo packages, using sudo when the live root needs it."""
+    if not dry_run and _omnios_needs_root(root):
+        return _run_omnios_privileged(
+            "packages",
+            {"names": list(names), "root": root or "/", "dry_run": dry_run, "force": force},
+        )
+    from pathlib import Path as _P
+    from . import omnios
+
+    try:
+        return omnios.install_packages(
+            list(names), root=_P(root or "/"), dry_run=dry_run, force=force
+        )
+    except (ValueError, RuntimeError, OSError) as e:
+        print(str(e))
+        return 1
+
+
+def _omnios_install_local_command(
+    pkg_path: str, *, root: Optional[str] = "/", dry_run: bool = False, force: bool = False
+) -> int:
+    """Install one .omni file, using sudo when the live root needs it."""
+    if not dry_run and _omnios_needs_root(root):
+        return _run_omnios_privileged(
+            "local",
+            {"path": str(pkg_path), "root": root or "/", "dry_run": dry_run, "force": force},
+        )
+    from pathlib import Path as _P
+    from . import omnios
+
+    try:
+        return omnios.install_local_package(
+            _P(pkg_path), root=_P(root or "/"), dry_run=dry_run, force=force
+        )
+    except (ValueError, RuntimeError, OSError) as e:
+        print(str(e))
+        return 1
+
+
+def _omnios_remove_command(
+    names: List[str], *, root: Optional[str] = "/", dry_run: bool = False
+) -> int:
+    """Remove OmniOS repo packages, using sudo when the live root needs it."""
+    if not dry_run and _omnios_needs_root(root):
+        return _run_omnios_privileged(
+            "remove", {"names": list(names), "root": root or "/", "dry_run": dry_run}
+        )
+    from pathlib import Path as _P
+    from . import omnios
+
+    try:
+        return omnios.remove_packages(
+            list(names), root=_P(root or "/"), dry_run=dry_run
+        )
+    except (ValueError, RuntimeError, OSError) as e:
+        print(str(e))
+        return 1
+
+
 def _omnios_install_target_allowed(root: Optional[str]) -> bool:
     """Allow `.omni` installs only on OmniOS or into an explicit --root."""
     if _is_omnios_host():
@@ -2589,9 +2706,6 @@ def _install_omnios_package_file(
     yes: bool = False,
 ) -> int:
     """Install a local (or https) OmniOS `.omni` file with the OmniOS DB."""
-    from pathlib import Path as _P
-    from . import omnios
-
     if not _omnios_install_target_allowed(root):
         return 1
     rc = _confirm_omnios_install(yes=yes, dry_run=dry_run)
@@ -2610,16 +2724,9 @@ def _install_omnios_package_file(
         except Exception as e:
             print(f"Download failed: {e}")
             return 1
-    try:
-        return omnios.install_local_package(
-            _P(pkg_path),
-            root=_P(root or "/"),
-            dry_run=dry_run,
-            force=force,
-        )
-    except (ValueError, RuntimeError) as e:
-        print(str(e))
-        return 1
+    return _omnios_install_local_command(
+        str(pkg_path), root=root or "/", dry_run=dry_run, force=force
+    )
 
 
 def _convert_to_omnios_and_maybe_install(
@@ -2635,8 +2742,6 @@ def _convert_to_omnios_and_maybe_install(
 ) -> int:
     """Convert a foreign package to OmniOS `.omni` format and optionally install it."""
     from .convert import convert_to_omnios
-    from pathlib import Path as _P
-    from . import omnios
 
     will_install = bool(install and not dry_run and not json_out)
     if will_install and not _omnios_install_target_allowed(root):
@@ -2684,15 +2789,9 @@ def _convert_to_omnios_and_maybe_install(
         if not _confirm("Install OmniOS package? [y/N] "):
             print("Aborted.")
             return 0
-    try:
-        rc = omnios.install_local_package(
-            _P(out.target_package),
-            root=_P(root or "/"),
-            force=force,
-        )
-    except (ValueError, RuntimeError) as e:
-        print(str(e))
-        return 1
+    rc = _omnios_install_local_command(
+        str(out.target_package), root=root or "/", force=force
+    )
     if rc == 0:
         payload["installed"] = True
     return rc
@@ -3529,7 +3628,19 @@ def cmd_remove(args: argparse.Namespace) -> int:
                 continue
             for pkg_name, rec in (data.get("packages") or {}).items():
                 native_pkgs.append((str(pkg_name), str(rec.get("version") or "")))
-        if not installs and not native_pkgs:
+        omnios_pkgs: List[tuple[str, str]] = []
+        if _is_omnios_host():
+            try:
+                from pathlib import Path as _P
+                from . import omnios as _omnios
+
+                omnios_pkgs = [
+                    (str(n), str((e or {}).get("version", "")))
+                    for n, e in _omnios.load_db(_P("/")).items()
+                ]
+            except Exception:
+                omnios_pkgs = []
+        if not installs and not native_pkgs and not omnios_pkgs:
             print("No tracked source installs.")
             return 1
         print("Tracked installs:")
@@ -3539,8 +3650,19 @@ def cmd_remove(args: argparse.Namespace) -> int:
             print(f"- {label} [{kind}]  ({e.get('source_url')})")
         for pkg_name, version in native_pkgs:
             print(f"- {pkg_name} {version} [omni-native]")
+        for pkg_name, version in omnios_pkgs:
+            print(f"- {pkg_name} {version} [omni]")
         print("\nUse: omni remove <name>  or  omni remove -U recent")
         return 0
+
+    if target and not recent and _is_omnios_host():
+        try:
+            from . import omnios as _omnios
+
+            if _omnios.is_installed_omnios(target):
+                return _omnios_remove_command([target])
+        except Exception:
+            pass
 
     native_rc: Optional[int] = None
     if target and not recent:

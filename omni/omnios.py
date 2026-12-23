@@ -79,8 +79,15 @@ def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
                     if f is None:
                         return None
                     return parse_pkginfo(f.read().decode("utf-8", "replace"))
-    except (tarfile.TarError, OSError, EOFError):
+    except (tarfile.TarError, OSError, EOFError, RuntimeError):
         return None
+    return None
+
+
+def _zstd_binary() -> Optional[str]:
+    for name in ("zstd", "unzstd", "zstdcat"):
+        if shutil.which(name):
+            return name
     return None
 
 
@@ -92,21 +99,44 @@ def _tar_open(pkg_path: Path) -> Iterator[tarfile.TarFile]:
     OmniOS ships Python 3.13, so fall back to decompressing through the
     `zstd` binary into a temp file when tarfile can't read it natively.
     """
+    # Only catch errors from opening the archive itself. Errors raised by
+    # the caller inside the with-block must propagate unchanged.
+    tf: Optional[tarfile.TarFile]
     try:
-        with tarfile.open(pkg_path) as tf:
-            yield tf
-        return
+        tf = tarfile.open(pkg_path)
     except (tarfile.TarError, OSError, EOFError):
-        pass
-    tmp = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
-    try:
-        with open(tmp.name, "wb") as out:
-            subprocess.run(["zstd", "-dc", str(pkg_path)], stdout=out, check=True)
-        with tarfile.open(tmp.name) as tf:
+        tf = None
+    if tf is not None:
+        try:
             yield tf
+        finally:
+            tf.close()
+        return
+    tool = _zstd_binary()
+    if tool is None:
+        raise RuntimeError(
+            f"omni: cannot read compressed package {pkg_path}: "
+            "zstd is required to read .omni packages on this Python version"
+        )
+    cmd = [tool, str(pkg_path)] if tool == "zstdcat" else [tool, "-dc", str(pkg_path)]
+    fd, tmp_name = tempfile.mkstemp(suffix=".tar", prefix="omni-pkg-")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            with open(tmp_path, "wb") as out:
+                subprocess.run(
+                    cmd, stdout=out, stderr=subprocess.PIPE, check=True
+                )
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(
+                f"omni: could not decompress package {pkg_path} with {tool}: {e}"
+            ) from e
+        with tarfile.open(tmp_path) as decompressed:
+            yield decompressed
     finally:
         try:
-            os.unlink(tmp.name)
+            tmp_path.unlink()
         except OSError:
             pass
 
@@ -118,8 +148,37 @@ def _tar_open(pkg_path: Path) -> Iterator[tarfile.TarFile]:
 _REMOTE_CACHE_TTL = 6 * 3600
 
 
+def _url_key(url: str) -> str:
+    return url.replace("/", "_").replace(":", "_")
+
+
+def _remote_cache_dirs(root: Path, url: str) -> List[Path]:
+    """Candidate cache dirs for a remote repo, system first then per-user."""
+    key = _url_key(url)
+    dirs = [root / CACHE_REL / key]
+    if root.resolve() == Path("/").resolve():
+        try:
+            user_cache = Path.home() / ".cache/omnipkg/omni-repos" / key
+        except RuntimeError:
+            user_cache = None
+        if user_cache is not None and user_cache != dirs[0]:
+            dirs.append(user_cache)
+    return dirs
+
+
+def _existing_remote_cache(root: Path, url: str) -> Optional[Path]:
+    candidates = _remote_cache_dirs(root, url)
+    for cache in candidates:
+        if cache.is_dir() and any(cache.glob("*.omni")):
+            return cache
+    for cache in candidates:
+        if cache.is_dir():
+            return cache
+    return None
+
+
 def _remote_cache_dir(root: Path, url: str) -> Path:
-    return root / CACHE_REL / url.replace("/", "_").replace(":", "_")
+    return root / CACHE_REL / _url_key(url)
 
 
 def repo_dirs(root: Path, fetch_remote: bool = True) -> List[Path]:
@@ -140,8 +199,8 @@ def repo_dirs(root: Path, fetch_remote: bool = True) -> List[Path]:
                     if cached:
                         dirs.append(cached)
                 else:
-                    cached = _remote_cache_dir(root, line)
-                    if cached.is_dir():
+                    cached = _existing_remote_cache(root, line)
+                    if cached is not None:
                         dirs.append(cached)
                 continue
             p = Path(line)
@@ -157,27 +216,41 @@ def _fetch_repo(root: Path, url: str) -> Optional[Path]:
     if not url.lower().startswith("https://"):
         print(f"omni: refusing insecure repo URL (use https://): {url}", file=sys.stderr)
         return None
-    cache = _remote_cache_dir(root, url)
-    cached = list(cache.glob("*.omni")) if cache.is_dir() else []
-    if cached:
-        newest = max(p.stat().st_mtime for p in cached)
-        if time.time() - newest < _REMOTE_CACHE_TTL:
+    candidates = _remote_cache_dirs(root, url)
+    # A fresh readable cache (system or per-user) avoids the network.
+    for cache in candidates:
+        cached = list(cache.glob("*.omni")) if cache.is_dir() else []
+        if cached:
+            newest = max(p.stat().st_mtime for p in cached)
+            if time.time() - newest < _REMOTE_CACHE_TTL:
+                return cache
+    # Try writable cache dirs in order (the system cache is root-only, so
+    # non-root users fall back to ~/.cache/omnipkg/omni-repos).
+    for cache in candidates:
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            probe = cache / ".write-test"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+        except OSError:
+            continue
+        try:
+            with urllib.request.urlopen(url.rstrip("/") + "/index.txt", timeout=15) as r:
+                names = r.read().decode().splitlines()
+            for name in names:
+                name = name.strip()
+                if not name.endswith(".omni"):
+                    continue
+                dest = cache / Path(name).name
+                tmp = dest.with_suffix(dest.suffix + ".part")
+                urllib.request.urlretrieve(url.rstrip("/") + "/" + name, tmp)
+                os.replace(tmp, dest)
             return cache
-    try:
-        cache.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(url.rstrip("/") + "/index.txt", timeout=15) as r:
-            names = r.read().decode().splitlines()
-        for name in names:
-            name = name.strip()
-            if not name.endswith(".omni"):
-                continue
-            dest = cache / Path(name).name
-            tmp = dest.with_suffix(dest.suffix + ".part")
-            urllib.request.urlretrieve(url.rstrip("/") + "/" + name, tmp)
-            os.replace(tmp, dest)
-        return cache
-    except Exception:
-        return cache if cached else None
+        except Exception:
+            cached = list(cache.glob("*.omni")) if cache.is_dir() else []
+            if cached:
+                return cache
+    return _existing_remote_cache(root, url)
 
 
 def _iter_repo_packages(root: Path, fetch_remote: bool = True) -> Iterable[Dict[str, object]]:
@@ -209,13 +282,40 @@ def search_omnios(query: str, root: Path = Path("/"), limit: int = 30) -> List[D
     return results
 
 
+def _dep_base(name: object) -> str:
+    """Return a dependency/provides name without a version constraint."""
+    text = str(name or "").strip()
+    m = re.match(r"^([^<>=!~\s]+)", text)
+    return m.group(1) if m else text
+
+
 def local_package_info_omnios(package: str, root: Path = Path("/"),
                               fetch_remote: bool = True) -> Dict[str, object]:
+    want = _dep_base(package)
     for info in _iter_repo_packages(root, fetch_remote=fetch_remote):
-        if info.get("pkgname") == package or package in (info.get("provides") or []):
+        if _dep_base(info.get("pkgname")) == want or any(
+            _dep_base(p) == want for p in (info.get("provides") or [])
+        ):
             return {"name": package, "exists": True, "repo": info.get("repo"),
                     "manager": "omni", "version": info.get("pkgver"), "file": info.get("file")}
     return {"name": package, "exists": False, "repo": None, "manager": "omni"}
+
+
+def unreadable_repo_packages(root: Path = Path("/"), fetch_remote: bool = False) -> int:
+    """Count repo `.omni` files whose metadata cannot be read (best-effort)."""
+    count = 0
+    seen: set = set()
+    for d in repo_dirs(root, fetch_remote=fetch_remote):
+        if not d.is_dir():
+            continue
+        for pkg in sorted(d.glob("*.omni")):
+            real = str(pkg.resolve())
+            if real in seen:
+                continue
+            seen.add(real)
+            if read_pkginfo(pkg) is None:
+                count += 1
+    return count
 
 
 # --------------------------------------------------------------------------
@@ -260,21 +360,27 @@ def _ver_key(version: object) -> tuple:
 def resolve(names: List[str], root: Path = Path("/"), force: bool = False) -> List[Dict[str, object]]:
     """Topologically ordered install plan (deps first). Raises KeyError."""
     db = load_db(root)
-    by_name: Dict[str, Dict[str, object]] = {}
+    pkgs: Dict[str, Dict[str, object]] = {}
     for info in _iter_repo_packages(root):
         # Repos can accumulate old builds; the newest version wins so a
         # rebuilt/downgraded package is not shadowed by a stale .omni.
-        existing = by_name.get(str(info["pkgname"]))
+        pkgname = str(info["pkgname"])
+        existing = pkgs.get(pkgname)
         if existing is None or _ver_key(info.get("pkgver")) >= _ver_key(existing.get("pkgver")):
-            by_name[str(info["pkgname"])] = info
+            pkgs[pkgname] = info
+    by_name: Dict[str, Dict[str, object]] = dict(pkgs)
+    for info in pkgs.values():
         for prov in info.get("provides") or []:
-            by_name.setdefault(str(prov), info)
+            pname = _dep_base(prov)
+            if pname:
+                by_name.setdefault(pname, info)
 
     plan: List[Dict[str, object]] = []
     seen: set = set()
 
-    def visit(name: str, chain: List[str], top: bool = False) -> None:
-        if name in seen:
+    def visit(raw_name: str, chain: List[str], top: bool = False) -> None:
+        name = _dep_base(raw_name)
+        if not name or name in seen:
             return
         info = by_name.get(name)
         if name in db and name not in chain:
@@ -658,6 +764,13 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
         plan = resolve(names, root, force=force)
     except KeyError as e:
         print(str(e))
+        unreadable = unreadable_repo_packages(root)
+        if unreadable:
+            print(
+                f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
+                "could not be read; zstd is required to read compressed .omni packages",
+                file=sys.stderr,
+            )
         return 1
     if not plan:
         print("omni: nothing to do (all requested packages already installed)")
@@ -691,11 +804,22 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
                 f"to {version}; use --force"
             )
             return 1
-    deps = [str(d) for d in (info.get("depends") or [])]
+    deps: List[str] = []
+    for dep in info.get("depends") or []:
+        base = _dep_base(dep)
+        if base and base not in deps:
+            deps.append(base)
     try:
         dep_plan = resolve(deps, root) if deps else []
     except KeyError as e:
         print(str(e))
+        unreadable = unreadable_repo_packages(root)
+        if unreadable:
+            print(
+                f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
+                "could not be read; zstd is required to read compressed .omni packages",
+                file=sys.stderr,
+            )
         return 1
     info["file"] = str(pkg_path)
     info["repo"] = str(pkg_path.parent)
