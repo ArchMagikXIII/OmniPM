@@ -357,7 +357,8 @@ def _ver_key(version: object) -> tuple:
     return tuple(parts) + (0,) * (6 - len(parts)) if len(parts) < 6 else tuple(parts)
 
 
-def resolve(names: List[str], root: Path = Path("/"), force: bool = False) -> List[Dict[str, object]]:
+def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
+            allow_missing: bool = False) -> List[Dict[str, object]]:
     """Topologically ordered install plan (deps first). Raises KeyError."""
     db = load_db(root)
     pkgs: Dict[str, Dict[str, object]] = {}
@@ -394,6 +395,14 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False) -> Li
                 seen.add(name)
                 return
         if info is None:
+            if allow_missing:
+                print(
+                    f"omni: warning: skipping missing dependency: {name} "
+                    f"(needed by {' -> '.join(chain)})",
+                    file=sys.stderr,
+                )
+                seen.add(name)
+                return
             raise KeyError(f"omni: package not found in any OmniOS repo: {name} "
                            f"(needed by {' -> '.join(chain) or 'command line'})")
         if name in chain:
@@ -782,7 +791,7 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
 
 
 def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool = False,
-                          force: bool = False) -> int:
+                          force: bool = False, allow_missing_deps: bool = False) -> int:
     """Install an explicit `.omni` file plus its repo dependencies."""
     root = Path(root)
     pkg_path = Path(pkg_path)
@@ -810,7 +819,7 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
         if base and base not in deps:
             deps.append(base)
     try:
-        dep_plan = resolve(deps, root) if deps else []
+        dep_plan = resolve(deps, root, allow_missing=allow_missing_deps) if deps else []
     except KeyError as e:
         print(str(e))
         unreadable = unreadable_repo_packages(root)
@@ -828,6 +837,20 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
     if dry_run:
         return 0
     return _execute_plan(plan, root, force=force)
+
+
+def install_local_packages(pkg_paths: Iterable[Path], root: Path = Path("/"),
+                           dry_run: bool = False, force: bool = False,
+                           allow_missing_deps: bool = False) -> int:
+    """Install several `.omni` files in order (dependencies first)."""
+    for pkg_path in pkg_paths:
+        rc = install_local_package(
+            Path(pkg_path), root=root, dry_run=dry_run, force=force,
+            allow_missing_deps=allow_missing_deps,
+        )
+        if rc != 0:
+            return rc
+    return 0
 
 
 def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False) -> int:

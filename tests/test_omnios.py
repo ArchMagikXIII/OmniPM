@@ -455,6 +455,73 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         self.assertFalse((self.root / "usr/bin/tiny").exists())
         self.assertFalse(omnios.is_installed_omnios("tiny", self.root))
 
+    def test_converted_package_converts_missing_dep(self):
+        if not shutil.which("bsdtar") or not shutil.which("zstd"):
+            self.skipTest("bsdtar and zstd required")
+        from omni import cli as cli_module
+
+        def build_arch(name, depends=()):
+            stage = self.tmp / f"stage-{name}"
+            (stage / "usr/bin").mkdir(parents=True)
+            (stage / "usr/bin" / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            lines = [
+                f"pkgname = {name}", "pkgver = 1.0-1",
+                f"pkgdesc = {name}", "arch = x86_64",
+            ]
+            lines.extend(f"depend = {d}" for d in depends)
+            (stage / ".PKGINFO").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            path = self.tmp / f"{name}-1.0-1-x86_64.pkg.tar.zst"
+            subprocess.run(
+                ["bsdtar", "-caf", str(path), "--format=ustar", "-C", str(stage), "."],
+                check=True,
+            )
+            return path
+
+        click_pkg = build_arch("python-click")
+        userpath_pkg = build_arch("python-userpath", depends=["python-click"])
+        fetched = []
+
+        def fake_fetch(name, out_dir=None, host_arch=None):
+            fetched.append(name)
+            if name == "python-click":
+                return (str(click_pkg), "https://example.com/click", "python-click")
+            return None
+
+        buf = io.StringIO()
+        with (
+            mock.patch("omni.convert.fetch_arch_package_by_name", side_effect=fake_fetch),
+            contextlib.redirect_stdout(buf),
+            contextlib.redirect_stderr(buf),
+        ):
+            rc = cli_module._convert_to_omnios_and_maybe_install(
+                str(userpath_pkg), out_dir=str(self.tmp / "out"),
+                install=True, yes=True, root=str(self.root),
+            )
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertIn("python-click", fetched)
+        self.assertTrue((self.root / "usr/bin/python-click").exists())
+        self.assertTrue((self.root / "usr/bin/python-userpath").exists())
+        db = json.loads((self.root / "var/lib/omni/installed.json").read_text())
+        self.assertIn("python-click", db)
+        self.assertIn("python-userpath", db)
+
+    def test_missing_dependency_can_be_skipped(self):
+        stage = self.tmp / "stage"
+        (stage / "usr/bin").mkdir(parents=True)
+        (stage / "usr/bin/tool").write_bytes(b"tool")
+        pkg = Path(omnios.build_omnios_package(
+            stage, self.tmp / "out", name="tool", version="1.0",
+            depends=["ghost-dep"],
+        ))
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            rc = omnios.install_local_package(
+                pkg, root=self.root, allow_missing_deps=True
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("ghost-dep", buf.getvalue())
+        self.assertTrue((self.root / "usr/bin/tool").exists())
+
     def test_remote_cache_candidates_include_user_cache(self):
         dirs = omnios._remote_cache_dirs(Path("/"), "https://example.com/repo")
         self.assertTrue(dirs)

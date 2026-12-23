@@ -2600,6 +2600,11 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
         "elif action == 'local':\n"
         "    rc = omnios.install_local_package(Path(payload['path']), root=root, "
         "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
+        "elif action == 'locals':\n"
+        "    rc = omnios.install_local_packages([Path(p) for p in payload['paths']], "
+        "root=root, dry_run=payload.get('dry_run', False), "
+        "force=payload.get('force', False), "
+        "allow_missing_deps=payload.get('allow_missing_deps', False))\n"
         "elif action == 'remove':\n"
         "    rc = omnios.remove_packages(payload['names'], root=root, "
         "dry_run=payload.get('dry_run', False))\n"
@@ -2657,6 +2662,33 @@ def _omnios_install_local_command(
     try:
         return omnios.install_local_package(
             _P(pkg_path), root=_P(root or "/"), dry_run=dry_run, force=force
+        )
+    except (ValueError, RuntimeError, OSError) as e:
+        print(str(e))
+        return 1
+
+
+def _omnios_install_local_files_command(
+    pkg_paths: List[str], *, root: Optional[str] = "/", dry_run: bool = False,
+    force: bool = False, allow_missing_deps: bool = False,
+) -> int:
+    """Install several .omni files in order, using sudo when the live root needs it."""
+    paths = [str(p) for p in pkg_paths]
+    if not dry_run and _omnios_needs_root(root):
+        return _run_omnios_privileged(
+            "locals",
+            {
+                "paths": paths, "root": root or "/", "dry_run": dry_run,
+                "force": force, "allow_missing_deps": allow_missing_deps,
+            },
+        )
+    from pathlib import Path as _P
+    from . import omnios
+
+    try:
+        return omnios.install_local_packages(
+            [_P(p) for p in paths], root=_P(root or "/"), dry_run=dry_run,
+            force=force, allow_missing_deps=allow_missing_deps,
         )
     except (ValueError, RuntimeError, OSError) as e:
         print(str(e))
@@ -2729,6 +2761,101 @@ def _install_omnios_package_file(
     )
 
 
+def _omnios_dep_available(dep: str, root: "object") -> bool:
+    """True when a dependency is installed or present in the OmniOS repos."""
+    from . import omnios
+
+    base = omnios._dep_base(dep)
+    if not base:
+        return True
+    return bool(
+        omnios.is_installed_omnios(base, root)
+        or omnios.local_package_info_omnios(base, root).get("exists")
+    )
+
+
+def _fetch_foreign_package_for_omnios(name: str, dl_dir: str) -> Optional[str]:
+    """Download a package by name from another distro's repo for conversion."""
+    from .convert import (
+        fetch_arch_package_by_name,
+        fetch_debian_package_by_name,
+        fetch_fedora_package_by_name,
+        fetch_xbps_package_by_name,
+    )
+
+    os.makedirs(dl_dir, exist_ok=True)
+    for fetcher in (
+        fetch_arch_package_by_name,
+        fetch_debian_package_by_name,
+        fetch_fedora_package_by_name,
+        fetch_xbps_package_by_name,
+    ):
+        try:
+            fetched = fetcher(name, out_dir=dl_dir)
+        except Exception:
+            fetched = None
+        if fetched:
+            return str(fetched[0])
+    return None
+
+
+def _prepare_omnios_converted_deps(
+    pkg_path: str,
+    *,
+    out_dir: str,
+    root: "object",
+    seen: Optional[set] = None,
+    depth: int = 0,
+) -> Tuple[List[str], List[str]]:
+    """Convert missing dependencies of a converted .omni package to .omni files."""
+    from pathlib import Path as _P
+    from . import omnios
+    from .convert import convert_to_omnios
+
+    if depth > 12:
+        return [], []
+    if seen is None:
+        seen = set()
+    info = omnios.read_pkginfo(_P(pkg_path))
+    own = str((info or {}).get("pkgname") or "")
+    if own and own not in seen:
+        seen.add(own)
+    deps: List[str] = []
+    for raw in (info or {}).get("depends") or []:
+        base = omnios._dep_base(raw)
+        if base and base not in deps:
+            deps.append(base)
+    local_pkgs: List[str] = []
+    missing: List[str] = []
+    for dep in deps:
+        if dep in seen:
+            continue
+        seen.add(dep)
+        if _omnios_dep_available(dep, root):
+            continue
+        dl_dir = os.path.expanduser("~/.cache/omnipkg/omnios-deps")
+        source = _fetch_foreign_package_for_omnios(dep, dl_dir)
+        if not source:
+            missing.append(dep)
+            continue
+        res = convert_to_omnios(source, out_dir=out_dir)
+        if not res.ok or not res.target_package:
+            missing.append(dep)
+            continue
+        print(
+            f"omni: converted missing dependency {dep}: "
+            f"{os.path.basename(res.target_package)}"
+        )
+        sub_pkgs, sub_missing = _prepare_omnios_converted_deps(
+            str(res.target_package), out_dir=out_dir, root=root, seen=seen,
+            depth=depth + 1,
+        )
+        local_pkgs.extend(sub_pkgs)
+        local_pkgs.append(str(res.target_package))
+        missing.extend(sub_missing)
+    return local_pkgs, missing
+
+
 def _convert_to_omnios_and_maybe_install(
     src: str,
     *,
@@ -2789,8 +2916,28 @@ def _convert_to_omnios_and_maybe_install(
         if not _confirm("Install OmniOS package? [y/N] "):
             print("Aborted.")
             return 0
-    rc = _omnios_install_local_command(
-        str(out.target_package), root=root or "/", force=force
+    from pathlib import Path as _P
+
+    dep_out = out_dir or os.path.dirname(str(out.target_package)) or "/tmp"
+    try:
+        dep_pkgs, missing_deps = _prepare_omnios_converted_deps(
+            str(out.target_package), out_dir=dep_out, root=_P(root or "/")
+        )
+    except Exception as e:
+        print(
+            f"[omni] Warning: could not convert missing dependencies: {e}",
+            file=sys.stderr,
+        )
+        dep_pkgs, missing_deps = [], []
+    for dep in missing_deps:
+        print(
+            f"[omni] Warning: dependency not available in OmniOS repos or "
+            f"other distro repos: {dep}",
+            file=sys.stderr,
+        )
+    rc = _omnios_install_local_files_command(
+        dep_pkgs + [str(out.target_package)], root=root or "/", force=force,
+        allow_missing_deps=bool(missing_deps),
     )
     if rc == 0:
         payload["installed"] = True
