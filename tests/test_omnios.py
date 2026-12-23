@@ -442,6 +442,7 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         payload = json.loads(cmd[cmd.index("-c") + 2])
         self.assertEqual(payload["names"], ["tool"])
         self.assertEqual(payload["root"], "/")
+        self.assertIn("pkginfo_cache", payload)
 
     def test_remove_omnios_package(self):
         from omni import cli as cli_module
@@ -553,6 +554,66 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("ghost-dep", buf.getvalue())
         self.assertTrue((self.root / "usr/bin/tool").exists())
+
+    def test_pkginfo_disk_cache_roundtrip(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd required")
+        self.addCleanup(omnios.set_pkginfo_cache_path, None)
+        self.addCleanup(omnios._PKGINFO_CACHE.clear)
+        _make_pkg(self.repo, "cachedpkg", "1.0", files={"usr/bin/cp": b"x"})
+        pkg = self.repo / "cachedpkg-1.0.omni"
+        info = omnios.local_package_info_omnios("cachedpkg", self.root)
+        self.assertTrue(info["exists"])
+        omnios.flush_pkginfo_cache()
+        cache_file = self.root / "var/cache/omni/pkginfo-cache.json"
+        self.assertTrue(cache_file.is_file())
+        omnios._PKGINFO_CACHE.clear()
+        omnios.set_pkginfo_cache_path(str(cache_file))
+        with (
+            mock.patch.object(omnios, "_read_pkginfo_with_zstd", side_effect=AssertionError("read")),
+            mock.patch.object(omnios, "_read_pkginfo_direct", side_effect=AssertionError("read")),
+        ):
+            cached = omnios.read_pkginfo(pkg)
+        self.assertEqual(cached["pkgname"], "cachedpkg")
+
+    def test_remote_repo_fetch_has_timeouts(self):
+        calls = []
+
+        class FakeResp:
+            def __init__(self, data):
+                self.data = data
+                self.pos = 0
+
+            def read(self, size=-1):
+                if size is None or size < 0:
+                    out = self.data[self.pos:]
+                    self.pos = len(self.data)
+                    return out
+                out = self.data[self.pos:self.pos + size]
+                self.pos += len(out)
+                return out
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            calls.append((url, timeout))
+            if url.endswith("/index.txt"):
+                return FakeResp(b"tiny-1.0.omni\n")
+            return FakeResp(b"payload")
+
+        with mock.patch.object(
+            omnios.urllib.request, "urlopen", side_effect=fake_urlopen
+        ):
+            cache = omnios._fetch_repo(self.root, "https://example.invalid/repo")
+        self.assertIsNotNone(cache)
+        self.assertTrue((Path(cache) / "tiny-1.0.omni").is_file())
+        self.assertIn(15, [t for _u, t in calls])
+        self.assertIn(120, [t for _u, t in calls])
 
     def test_remote_cache_candidates_include_user_cache(self):
         dirs = omnios._remote_cache_dirs(Path("/"), "https://example.com/repo")

@@ -22,6 +22,7 @@ inside the minimal OmniOS base system.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import platform
@@ -70,6 +71,112 @@ def parse_pkginfo(text: str) -> Dict[str, object]:
 
 
 _PKGINFO_CACHE: Dict[tuple, Optional[Dict[str, object]]] = {}
+_PKGINFO_CACHE_PATH: Optional[Path] = None
+_PKGINFO_DISK_LOADED = False
+_PKGINFO_DISK_DIRTY = False
+_PKGINFO_CACHE_LOCKED = False
+
+
+def pkginfo_cache_path(root: Path = Path("/")) -> Path:
+    """Return the persistent metadata cache file for an install root."""
+    root_text = str(root or "/").strip() or "/"
+    if root_text == "/":
+        env = os.environ.get("OMNI_PKGINFO_CACHE")
+        if env:
+            return Path(env)
+        try:
+            return Path.home() / ".cache/omnipkg/omni-pkginfo-cache.json"
+        except RuntimeError:
+            return Path("/var/cache/omni/pkginfo-cache.json")
+    return root / "var/cache/omni/pkginfo-cache.json"
+
+
+def _load_pkginfo_disk_cache(path: Path) -> None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    for abs_path, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            mtime_ns = int(entry["mtime_ns"])
+            size = int(entry["size"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        tool = entry.get("tool")
+        info = entry.get("info")
+        if isinstance(info, dict):
+            clean = {str(k): v for k, v in info.items() if isinstance(k, str)}
+            _PKGINFO_CACHE[(str(abs_path), mtime_ns, size, tool)] = _copy_pkginfo(clean)
+        else:
+            _PKGINFO_CACHE[(str(abs_path), mtime_ns, size, tool)] = None
+
+
+def flush_pkginfo_cache() -> None:
+    """Save new metadata entries to the persistent cache file."""
+    global _PKGINFO_DISK_DIRTY
+    if not _PKGINFO_DISK_DIRTY or _PKGINFO_CACHE_PATH is None:
+        return
+    data: Dict[str, Dict[str, object]] = {}
+    for (abs_path, mtime_ns, size, tool), info in _PKGINFO_CACHE.items():
+        data[abs_path] = {
+            "mtime_ns": mtime_ns,
+            "size": size,
+            "tool": tool,
+            "info": _copy_pkginfo(info) if info is not None else None,
+        }
+    path = _PKGINFO_CACHE_PATH
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return
+    _PKGINFO_DISK_DIRTY = False
+
+
+def set_pkginfo_cache_path(path: Optional[str]) -> None:
+    """Use an explicit cache path (called by the sudo helper process)."""
+    global _PKGINFO_CACHE_PATH, _PKGINFO_DISK_LOADED
+    global _PKGINFO_DISK_DIRTY, _PKGINFO_CACHE_LOCKED
+    _PKGINFO_CACHE_LOCKED = path is not None
+    _PKGINFO_CACHE_PATH = Path(path) if path else None
+    _PKGINFO_DISK_LOADED = False
+    _PKGINFO_DISK_DIRTY = False
+    if _PKGINFO_CACHE_PATH is not None:
+        _load_pkginfo_disk_cache(_PKGINFO_CACHE_PATH)
+        _PKGINFO_DISK_LOADED = True
+
+
+def _ensure_disk_cache_for_root(root: Path) -> None:
+    global _PKGINFO_CACHE_PATH, _PKGINFO_DISK_LOADED, _PKGINFO_DISK_DIRTY
+    if _PKGINFO_CACHE_LOCKED:
+        if not _PKGINFO_DISK_LOADED and _PKGINFO_CACHE_PATH is not None:
+            _load_pkginfo_disk_cache(_PKGINFO_CACHE_PATH)
+            _PKGINFO_DISK_LOADED = True
+        return
+    path = pkginfo_cache_path(root)
+    if _PKGINFO_CACHE_PATH != path:
+        if _PKGINFO_DISK_DIRTY:
+            flush_pkginfo_cache()
+        _PKGINFO_CACHE_PATH = path
+        _PKGINFO_DISK_LOADED = False
+        _PKGINFO_DISK_DIRTY = False
+    if not _PKGINFO_DISK_LOADED:
+        _load_pkginfo_disk_cache(path)
+        _PKGINFO_DISK_LOADED = True
+
+
+atexit.register(flush_pkginfo_cache)
 
 
 def _copy_pkginfo(info: Dict[str, object]) -> Dict[str, object]:
@@ -124,22 +231,24 @@ def _read_pkginfo_with_zstd(pkg_path: Path, tool: str) -> Optional[Dict[str, obj
     return None
 
 
-def _read_pkginfo_native(pkg_path: Path) -> Optional[Dict[str, object]]:
+def _read_pkginfo_direct(pkg_path: Path) -> Optional[Dict[str, object]]:
+    """Read .PKGINFO with tarfile directly (fast when tarfile supports the format)."""
     try:
-        with _tar_open(pkg_path) as tf:
+        with tarfile.open(pkg_path) as tf:
             for member in tf.getmembers():
                 if _norm(member.name) == ".PKGINFO":
                     f = tf.extractfile(member)
                     if f is None:
                         return None
                     return parse_pkginfo(f.read().decode("utf-8", "replace"))
-    except (tarfile.TarError, OSError, EOFError, RuntimeError):
+    except (tarfile.TarError, OSError, EOFError, RuntimeError, ImportError):
         return None
     return None
 
 
 def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
     """Read .PKGINFO from a .omni file without extracting the payload."""
+    global _PKGINFO_DISK_DIRTY
     pkg_path = Path(pkg_path)
     try:
         st = pkg_path.stat()
@@ -150,11 +259,11 @@ def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
     if key in _PKGINFO_CACHE:
         cached = _PKGINFO_CACHE[key]
         return _copy_pkginfo(cached) if cached is not None else None
-    if tool is not None and _has_zstd_magic(pkg_path):
+    info = _read_pkginfo_direct(pkg_path)
+    if info is None and tool is not None and _has_zstd_magic(pkg_path):
         info = _read_pkginfo_with_zstd(pkg_path, tool)
-    else:
-        info = _read_pkginfo_native(pkg_path)
     _PKGINFO_CACHE[key] = info
+    _PKGINFO_DISK_DIRTY = True
     return _copy_pkginfo(info) if info is not None else None
 
 
@@ -257,6 +366,7 @@ def _remote_cache_dir(root: Path, url: str) -> Path:
 
 def repo_dirs(root: Path, fetch_remote: bool = True) -> List[Path]:
     """Local repo directories from <root>/etc/omni/repos.conf (+ ISO repo)."""
+    _ensure_disk_cache_for_root(root)
     dirs: List[Path] = []
     conf = root / REPOS_CONF
     if conf.is_file():
@@ -309,7 +419,11 @@ def _fetch_repo(root: Path, url: str) -> Optional[Path]:
         except OSError:
             continue
         try:
-            with urllib.request.urlopen(url.rstrip("/") + "/index.txt", timeout=15) as r:
+            base_url = url.rstrip("/")
+            req = urllib.request.Request(
+                base_url + "/index.txt", headers={"User-Agent": "OmniPM"}
+            )
+            with urllib.request.urlopen(req, timeout=15) as r:
                 names = r.read().decode().splitlines()
             for name in names:
                 name = name.strip()
@@ -317,8 +431,19 @@ def _fetch_repo(root: Path, url: str) -> Optional[Path]:
                     continue
                 dest = cache / Path(name).name
                 tmp = dest.with_suffix(dest.suffix + ".part")
-                urllib.request.urlretrieve(url.rstrip("/") + "/" + name, tmp)
-                os.replace(tmp, dest)
+                try:
+                    req = urllib.request.Request(
+                        base_url + "/" + name, headers={"User-Agent": "OmniPM"}
+                    )
+                    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+                        shutil.copyfileobj(r, f)
+                    os.replace(tmp, dest)
+                except Exception:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
             return cache
         except Exception:
             cached = list(cache.glob("*.omni")) if cache.is_dir() else []

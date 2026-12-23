@@ -2586,6 +2586,16 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
     if shutil.which("sudo") is None:
         print("Root privileges or sudo are needed to change the OmniOS system.")
         return 1
+    from pathlib import Path as _P
+    from . import omnios
+
+    try:
+        omnios.flush_pkginfo_cache()
+        payload["pkginfo_cache"] = str(
+            omnios.pkginfo_cache_path(_P(payload.get("root") or "/"))
+        )
+    except Exception:
+        pass
     code = (
         "import json, sys\n"
         "from pathlib import Path\n"
@@ -2593,6 +2603,7 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
         "from omni import omnios\n"
         "payload = json.loads(sys.argv[1])\n"
         "action = sys.argv[2]\n"
+        "omnios.set_pkginfo_cache_path(payload.get('pkginfo_cache'))\n"
         "root = Path(payload.get('root') or '/')\n"
         "if action == 'packages':\n"
         "    rc = omnios.install_packages(payload['names'], root=root, "
@@ -2610,6 +2621,7 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
         "dry_run=payload.get('dry_run', False))\n"
         "else:\n"
         "    raise SystemExit(2)\n"
+        "omnios.flush_pkginfo_cache()\n"
         "raise SystemExit(rc)\n"
     )
     proc = subprocess.run(
