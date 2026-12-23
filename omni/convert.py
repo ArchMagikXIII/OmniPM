@@ -3754,6 +3754,9 @@ def _arch_repo_db_url(repo: str, arch: str) -> Optional[str]:
     return f"{base}/{repo}{suffix}"
 
 
+_ARCH_INDEX_MEMO: Dict[tuple, Dict[str, object]] = {}
+
+
 def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
     """Load (and cache for 24h) an Arch repo index.
 
@@ -3766,10 +3769,21 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
     cache_dir = os.path.expanduser("~/.cache/omnipkg/arch-index")
     os.makedirs(cache_dir, exist_ok=True)
     cache_path = os.path.join(cache_dir, f"{repo}-{arch}.json")
-    if os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path) < 86400):
-        with open(cache_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
+    try:
+        st = os.stat(cache_path)
+    except OSError:
+        st = None
+    if st is not None:
+        memo_key = (cache_path, st.st_mtime_ns, st.st_size)
+        memo = _ARCH_INDEX_MEMO.get(memo_key)
+        if memo is not None:
+            return memo
+        if time.time() - st.st_mtime < 86400:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            index = data if isinstance(data, dict) else {}
+            _ARCH_INDEX_MEMO[memo_key] = index
+            return index
 
     db_url = _arch_repo_db_url(repo, arch)
     if db_url is None:
@@ -3819,6 +3833,11 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
                 index[name] = {"filename": filename, "sha256": sha256}
     with open(cache_path, "w", encoding="utf-8") as f:
         json.dump(index, f)
+    try:
+        st2 = os.stat(cache_path)
+        _ARCH_INDEX_MEMO[(cache_path, st2.st_mtime_ns, st2.st_size)] = index
+    except OSError:
+        pass
     return index
 
 

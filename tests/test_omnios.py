@@ -505,6 +505,38 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         self.assertIn("python-click", db)
         self.assertIn("python-userpath", db)
 
+    def test_read_pkginfo_streams_zstd_and_caches(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd required")
+        stage = self.tmp / "stage-z"
+        (stage / "usr/share").mkdir(parents=True)
+        (stage / "usr/share/data").write_bytes(b"payload" * 1000)
+        pkg = Path(omnios.build_omnios_package(
+            stage, self.tmp / "out-z", name="zpkg", version="2.0",
+            depends=["libfoo"],
+        ))
+        self.assertTrue(omnios._has_zstd_magic(pkg))
+        info = omnios.read_pkginfo(pkg)
+        self.assertEqual(info["pkgname"], "zpkg")
+        self.assertEqual(info["depends"], ["libfoo"])
+        # Second read comes from the metadata cache.
+        cached = omnios.read_pkginfo(pkg)
+        self.assertEqual(cached["pkgver"], "2.0")
+
+    def test_cached_converted_dependency(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd required")
+        from omni import cli as cli_module
+        stage = self.tmp / "stage-dep"
+        (stage / "usr/bin").mkdir(parents=True)
+        (stage / "usr/bin/click").write_bytes(b"x")
+        pkg = Path(omnios.build_omnios_package(
+            stage, self.tmp / "deps", name="python-click", version="8.1.7",
+        ))
+        found = cli_module._cached_omnios_dependency("python-click", str(self.tmp / "deps"))
+        self.assertEqual(found, str(pkg))
+        self.assertIsNone(cli_module._cached_omnios_dependency("other", str(self.tmp / "deps")))
+
     def test_missing_dependency_can_be_skipped(self):
         stage = self.tmp / "stage"
         (stage / "usr/bin").mkdir(parents=True)

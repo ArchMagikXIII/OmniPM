@@ -2761,17 +2761,25 @@ def _install_omnios_package_file(
     )
 
 
-def _omnios_dep_available(dep: str, root: "object") -> bool:
-    """True when a dependency is installed or present in the OmniOS repos."""
+def _cached_omnios_dependency(name: str, out_dir: str) -> Optional[str]:
+    """Return an already converted dependency .omni from the cache dir."""
+    from pathlib import Path as _P
     from . import omnios
 
-    base = omnios._dep_base(dep)
-    if not base:
-        return True
-    return bool(
-        omnios.is_installed_omnios(base, root)
-        or omnios.local_package_info_omnios(base, root).get("exists")
-    )
+    cache = _P(out_dir)
+    if not cache.is_dir():
+        return None
+    best: Optional[str] = None
+    best_ver = ""
+    for pkg in sorted(cache.glob("*.omni")):
+        info = omnios.read_pkginfo(pkg)
+        if not info or omnios._dep_base(info.get("pkgname")) != name:
+            continue
+        ver = str(info.get("pkgver") or "")
+        if best is None or omnios._ver_key(ver) > omnios._ver_key(best_ver):
+            best = str(pkg)
+            best_ver = ver
+    return best
 
 
 def _fetch_foreign_package_for_omnios(name: str, dl_dir: str) -> Optional[str]:
@@ -2806,6 +2814,7 @@ def _prepare_omnios_converted_deps(
     root: "object",
     seen: Optional[set] = None,
     depth: int = 0,
+    available: Optional[set] = None,
 ) -> Tuple[List[str], List[str]]:
     """Convert missing dependencies of a converted .omni package to .omni files."""
     from pathlib import Path as _P
@@ -2816,6 +2825,8 @@ def _prepare_omnios_converted_deps(
         return [], []
     if seen is None:
         seen = set()
+    if available is None:
+        available = omnios.available_package_names(root)
     info = omnios.read_pkginfo(_P(pkg_path))
     own = str((info or {}).get("pkgname") or "")
     if own and own not in seen:
@@ -2831,27 +2842,32 @@ def _prepare_omnios_converted_deps(
         if dep in seen:
             continue
         seen.add(dep)
-        if _omnios_dep_available(dep, root):
+        if dep in available:
             continue
-        dl_dir = os.path.expanduser("~/.cache/omnipkg/omnios-deps")
-        source = _fetch_foreign_package_for_omnios(dep, dl_dir)
-        if not source:
-            missing.append(dep)
-            continue
-        res = convert_to_omnios(source, out_dir=out_dir)
-        if not res.ok or not res.target_package:
-            missing.append(dep)
-            continue
-        print(
-            f"omni: converted missing dependency {dep}: "
-            f"{os.path.basename(res.target_package)}"
-        )
+        cached_pkg = _cached_omnios_dependency(dep, out_dir)
+        if cached_pkg:
+            converted = cached_pkg
+        else:
+            dl_dir = os.path.expanduser("~/.cache/omnipkg/omnios-deps")
+            source = _fetch_foreign_package_for_omnios(dep, dl_dir)
+            if not source:
+                missing.append(dep)
+                continue
+            res = convert_to_omnios(source, out_dir=out_dir)
+            if not res.ok or not res.target_package:
+                missing.append(dep)
+                continue
+            converted = str(res.target_package)
+            print(
+                f"omni: converted missing dependency {dep}: "
+                f"{os.path.basename(converted)}"
+            )
         sub_pkgs, sub_missing = _prepare_omnios_converted_deps(
-            str(res.target_package), out_dir=out_dir, root=root, seen=seen,
-            depth=depth + 1,
+            converted, out_dir=out_dir, root=root, seen=seen,
+            depth=depth + 1, available=available,
         )
         local_pkgs.extend(sub_pkgs)
-        local_pkgs.append(str(res.target_package))
+        local_pkgs.append(converted)
         missing.extend(sub_missing)
     return local_pkgs, missing
 

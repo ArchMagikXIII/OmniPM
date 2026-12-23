@@ -69,8 +69,62 @@ def parse_pkginfo(text: str) -> Dict[str, object]:
     return info
 
 
-def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
-    """Read .PKGINFO from a .omni file without extracting the payload."""
+_PKGINFO_CACHE: Dict[tuple, Optional[Dict[str, object]]] = {}
+
+
+def _copy_pkginfo(info: Dict[str, object]) -> Dict[str, object]:
+    out = dict(info)
+    out["depends"] = list(info.get("depends") or [])
+    out["provides"] = list(info.get("provides") or [])
+    return out
+
+
+def _has_zstd_magic(pkg_path: Path) -> bool:
+    try:
+        with open(pkg_path, "rb") as f:
+            return f.read(4) == b"\x28\xb5\x2f\xfd"
+    except OSError:
+        return False
+
+
+def _read_pkginfo_with_zstd(pkg_path: Path, tool: str) -> Optional[Dict[str, object]]:
+    """Read .PKGINFO from a zstd stream, stopping as soon as it is found."""
+    cmd = [tool, str(pkg_path)] if tool == "zstdcat" else [tool, "-dc", str(pkg_path)]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    try:
+        if proc.stdout is None:
+            return None
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            for member in tf:
+                if _norm(member.name) == ".PKGINFO":
+                    f = tf.extractfile(member)
+                    if f is None:
+                        return None
+                    return parse_pkginfo(f.read().decode("utf-8", "replace"))
+    except (tarfile.TarError, OSError, EOFError, RuntimeError):
+        return None
+    finally:
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        else:
+            proc.wait()
+    return None
+
+
+def _read_pkginfo_native(pkg_path: Path) -> Optional[Dict[str, object]]:
     try:
         with _tar_open(pkg_path) as tf:
             for member in tf.getmembers():
@@ -82,6 +136,26 @@ def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
     except (tarfile.TarError, OSError, EOFError, RuntimeError):
         return None
     return None
+
+
+def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
+    """Read .PKGINFO from a .omni file without extracting the payload."""
+    pkg_path = Path(pkg_path)
+    try:
+        st = pkg_path.stat()
+    except OSError:
+        return None
+    tool = _zstd_binary()
+    key = (os.path.abspath(str(pkg_path)), st.st_mtime_ns, st.st_size, tool)
+    if key in _PKGINFO_CACHE:
+        cached = _PKGINFO_CACHE[key]
+        return _copy_pkginfo(cached) if cached is not None else None
+    if tool is not None and _has_zstd_magic(pkg_path):
+        info = _read_pkginfo_with_zstd(pkg_path, tool)
+    else:
+        info = _read_pkginfo_native(pkg_path)
+    _PKGINFO_CACHE[key] = info
+    return _copy_pkginfo(info) if info is not None else None
 
 
 def _zstd_binary() -> Optional[str]:
@@ -289,15 +363,50 @@ def _dep_base(name: object) -> str:
     return m.group(1) if m else text
 
 
+def available_package_names(root: Path = Path("/"), fetch_remote: bool = True) -> set:
+    """Return installed and repo package names (including provides)."""
+    names = {_dep_base(n) for n in load_db(root)}
+    for info in _iter_repo_packages(root, fetch_remote=fetch_remote):
+        name = _dep_base(info.get("pkgname"))
+        if name:
+            names.add(name)
+        for prov in info.get("provides") or []:
+            pname = _dep_base(prov)
+            if pname:
+                names.add(pname)
+    return names
+
+
 def local_package_info_omnios(package: str, root: Path = Path("/"),
                               fetch_remote: bool = True) -> Dict[str, object]:
     want = _dep_base(package)
-    for info in _iter_repo_packages(root, fetch_remote=fetch_remote):
-        if _dep_base(info.get("pkgname")) == want or any(
-            _dep_base(p) == want for p in (info.get("provides") or [])
-        ):
-            return {"name": package, "exists": True, "repo": info.get("repo"),
-                    "manager": "omni", "version": info.get("pkgver"), "file": info.get("file")}
+    dirs = repo_dirs(root, fetch_remote=fetch_remote)
+    # Check matching filenames first so a lookup can avoid reading all archives.
+    direct: List[Path] = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        exact = d / f"{want}.omni"
+        if exact.is_file():
+            direct.append(exact)
+        direct.extend(sorted(d.glob(f"{want}-*.omni")))
+    for pkg in direct:
+        info = read_pkginfo(pkg)
+        if info and _dep_base(info.get("pkgname")) == want:
+            return {"name": package, "exists": True, "repo": str(pkg.parent),
+                    "manager": "omni", "version": info.get("pkgver"), "file": str(pkg)}
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for pkg in sorted(d.glob("*.omni")):
+            info = read_pkginfo(pkg)
+            if not info:
+                continue
+            if _dep_base(info.get("pkgname")) == want or any(
+                _dep_base(p) == want for p in (info.get("provides") or [])
+            ):
+                return {"name": package, "exists": True, "repo": str(d),
+                        "manager": "omni", "version": info.get("pkgver"), "file": str(pkg)}
     return {"name": package, "exists": False, "repo": None, "manager": "omni"}
 
 
@@ -357,12 +466,10 @@ def _ver_key(version: object) -> tuple:
     return tuple(parts) + (0,) * (6 - len(parts)) if len(parts) < 6 else tuple(parts)
 
 
-def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
-            allow_missing: bool = False) -> List[Dict[str, object]]:
-    """Topologically ordered install plan (deps first). Raises KeyError."""
-    db = load_db(root)
+def _repo_package_index(root: Path, fetch_remote: bool = True) -> Dict[str, Dict[str, object]]:
+    """Repo package name/provides index; newest version wins per name."""
     pkgs: Dict[str, Dict[str, object]] = {}
-    for info in _iter_repo_packages(root):
+    for info in _iter_repo_packages(root, fetch_remote=fetch_remote):
         # Repos can accumulate old builds; the newest version wins so a
         # rebuilt/downgraded package is not shadowed by a stale .omni.
         pkgname = str(info["pkgname"])
@@ -375,6 +482,14 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
             pname = _dep_base(prov)
             if pname:
                 by_name.setdefault(pname, info)
+    return by_name
+
+
+def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
+            allow_missing: bool = False) -> List[Dict[str, object]]:
+    """Topologically ordered install plan (deps first). Raises KeyError."""
+    db = load_db(root)
+    by_name: Dict[str, Dict[str, object]] = _repo_package_index(root)
 
     plan: List[Dict[str, object]] = []
     seen: set = set()
@@ -512,6 +627,7 @@ def build_omnios_package(
     depends: Iterable[str] = (),
     provides: Iterable[str] = (),
     install_script: Optional[str] = None,
+    compress_level: int = 3,
 ) -> str:
     """Pack a staging tree into an OmniOS `.omni` package.
 
@@ -545,6 +661,12 @@ def build_omnios_package(
         clean_provides.append(text)
     if not shutil.which("zstd"):
         raise RuntimeError("zstd is required to build OmniOS .omni packages")
+    try:
+        level = int(compress_level)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid zstd compression level: {compress_level!r}")
+    if level < 1 or level > 19:
+        raise ValueError(f"zstd compression level must be 1..19: {compress_level!r}")
     staging = Path(staging)
     out_dir = Path(out_dir or ".")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -575,7 +697,7 @@ def build_omnios_package(
         with tarfile.open(tmp_tar, "w", format=tarfile.PAX_FORMAT) as tf:
             _add_tree(tf, staging)
         subprocess.run(
-            ["zstd", "-19", "-T0", "-q", "-f", "-o", str(out_path), str(tmp_tar)],
+            ["zstd", f"-{level}", "-T0", "-q", "-f", "-o", str(out_path), str(tmp_tar)],
             check=True,
         )
     finally:
