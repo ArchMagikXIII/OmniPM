@@ -708,7 +708,7 @@ def plan_updates(
         try:
             from . import omnios
 
-            index = omnios._repo_package_index(_P("/"))
+            index = omnios._repo_package_index(_P("/"), refresh_remote=True)
             base_name = omnios._dep_base
             newer = lambda new, old: omnios._ver_key(new) > omnios._ver_key(old)
         except Exception:

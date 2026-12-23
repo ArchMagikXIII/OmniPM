@@ -149,6 +149,14 @@ def flush_pkginfo_cache() -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, separators=(",", ":"))
+        if os.geteuid() == 0:
+            # The sudo helper writes the user's cache; keep it user-owned.
+            try:
+                st = path.stat()
+                os.chown(tmp, st.st_uid, st.st_gid)
+                os.chmod(tmp, st.st_mode & 0o7777)
+            except OSError:
+                pass
         os.replace(tmp, path)
     except OSError:
         try:
@@ -247,10 +255,14 @@ def _read_pkginfo_with_zstd(pkg_path: Path, tool: str) -> Optional[Dict[str, obj
 
 
 def _read_pkginfo_direct(pkg_path: Path) -> Optional[Dict[str, object]]:
-    """Read .PKGINFO with tarfile directly (fast when tarfile supports the format)."""
+    """Read .PKGINFO with tarfile directly (fast when tarfile supports the format).
+
+    Stream mode stops right after .PKGINFO instead of decompressing the
+    whole payload to list every member.
+    """
     try:
-        with tarfile.open(pkg_path) as tf:
-            for member in tf.getmembers():
+        with tarfile.open(pkg_path, "r|*") as tf:
+            for member in tf:
                 if _norm(member.name) == ".PKGINFO":
                     f = tf.extractfile(member)
                     if f is None:
@@ -382,7 +394,8 @@ def _remote_cache_dir(root: Path, url: str) -> Path:
     return root / CACHE_REL / _url_key(url)
 
 
-def repo_dirs(root: Path, fetch_remote: bool = True) -> List[Path]:
+def repo_dirs(root: Path, fetch_remote: bool = True,
+              refresh_remote: bool = False) -> List[Path]:
     """Local repo directories from <root>/etc/omni/repos.conf (+ ISO repo)."""
     _ensure_disk_cache_for_root(root)
     dirs: List[Path] = []
@@ -397,7 +410,7 @@ def repo_dirs(root: Path, fetch_remote: bool = True) -> List[Path]:
                     print(f"omni: refusing insecure repo URL (use https://): {line}", file=sys.stderr)
                     continue
                 if fetch_remote:
-                    cached = _fetch_repo(root, line)
+                    cached = _fetch_repo(root, line, refresh=refresh_remote)
                     if cached:
                         dirs.append(cached)
                 else:
@@ -414,18 +427,19 @@ def repo_dirs(root: Path, fetch_remote: bool = True) -> List[Path]:
     return dirs
 
 
-def _fetch_repo(root: Path, url: str) -> Optional[Path]:
+def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
     if not url.lower().startswith("https://"):
         print(f"omni: refusing insecure repo URL (use https://): {url}", file=sys.stderr)
         return None
     candidates = _remote_cache_dirs(root, url)
     # A fresh readable cache (system or per-user) avoids the network.
-    for cache in candidates:
-        cached = list(cache.glob("*.omni")) if cache.is_dir() else []
-        if cached:
-            newest = max(p.stat().st_mtime for p in cached)
-            if time.time() - newest < _REMOTE_CACHE_TTL:
-                return cache
+    if not refresh:
+        for cache in candidates:
+            cached = list(cache.glob("*.omni")) if cache.is_dir() else []
+            if cached:
+                newest = max(p.stat().st_mtime for p in cached)
+                if time.time() - newest < _REMOTE_CACHE_TTL:
+                    return cache
     # Try writable cache dirs in order (the system cache is root-only, so
     # non-root users fall back to ~/.cache/omnipkg/omni-repos).
     for cache in candidates:
@@ -443,11 +457,16 @@ def _fetch_repo(root: Path, url: str) -> Optional[Path]:
             )
             with urllib.request.urlopen(req, timeout=15) as r:
                 names = r.read().decode().splitlines()
+            listed: List[tuple] = []
             for name in names:
                 name = name.strip()
                 if not name.endswith(".omni"):
                     continue
                 dest = cache / Path(name).name
+                listed.append((name, dest))
+            for name, dest in listed:
+                if dest.is_file():
+                    continue
                 tmp = dest.with_suffix(dest.suffix + ".part")
                 try:
                     req = urllib.request.Request(
@@ -462,6 +481,15 @@ def _fetch_repo(root: Path, url: str) -> Optional[Path]:
                     except OSError:
                         pass
                     raise
+            # Drop cached packages that the repo index no longer lists.
+            keep = {dest.name for _name, dest in listed}
+            if keep:
+                for old in cache.glob("*.omni"):
+                    if old.name not in keep:
+                        try:
+                            old.unlink()
+                        except OSError:
+                            pass
             return cache
         except Exception:
             cached = list(cache.glob("*.omni")) if cache.is_dir() else []
@@ -470,8 +498,13 @@ def _fetch_repo(root: Path, url: str) -> Optional[Path]:
     return _existing_remote_cache(root, url)
 
 
-def _iter_repo_packages(root: Path, fetch_remote: bool = True) -> Iterable[Dict[str, object]]:
-    for d in repo_dirs(root, fetch_remote=fetch_remote):
+def _iter_repo_packages(root: Path, fetch_remote: bool = True,
+                        refresh_remote: bool = False,
+                        dirs: Optional[List[Path]] = None) -> Iterable[Dict[str, object]]:
+    if dirs is None:
+        dirs = repo_dirs(root, fetch_remote=fetch_remote,
+                         refresh_remote=refresh_remote)
+    for d in dirs:
         if not d.is_dir():
             continue
         for pkg in sorted(d.glob("*.omni")):
@@ -609,10 +642,41 @@ def _ver_key(version: object) -> tuple:
     return tuple(parts) + (0,) * (6 - len(parts)) if len(parts) < 6 else tuple(parts)
 
 
-def _repo_package_index(root: Path, fetch_remote: bool = True) -> Dict[str, Dict[str, object]]:
+_REPO_INDEX_CACHE: Dict[tuple, Dict[str, Dict[str, object]]] = {}
+
+
+def _repo_dirs_signature(dirs: List[Path]) -> tuple:
+    """Cheap snapshot of repo dirs/files; changes when a .omni is added or replaced."""
+    sig = []
+    for d in dirs:
+        try:
+            st = d.stat()
+        except OSError:
+            continue
+        files = []
+        for pkg in sorted(d.glob("*.omni")):
+            try:
+                pst = pkg.stat()
+            except OSError:
+                continue
+            files.append((pkg.name, pst.st_mtime_ns, pst.st_size))
+        sig.append((str(d), st.st_mtime_ns, tuple(files)))
+    return tuple(sig)
+
+
+def _repo_package_index(root: Path, fetch_remote: bool = True,
+                        refresh_remote: bool = False) -> Dict[str, Dict[str, object]]:
     """Repo package name/provides index; newest version wins per name."""
+    root_key = os.path.abspath(str(root))
+    dirs = repo_dirs(root, fetch_remote=fetch_remote,
+                     refresh_remote=refresh_remote)
+    key = (root_key, fetch_remote, _repo_dirs_signature(dirs))
+    cached = _REPO_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
     pkgs: Dict[str, Dict[str, object]] = {}
-    for info in _iter_repo_packages(root, fetch_remote=fetch_remote):
+    for info in _iter_repo_packages(root, fetch_remote=fetch_remote,
+                                    refresh_remote=refresh_remote, dirs=dirs):
         # Repos can accumulate old builds; the newest version wins so a
         # rebuilt/downgraded package is not shadowed by a stale .omni.
         pkgname = str(info["pkgname"])
@@ -625,6 +689,10 @@ def _repo_package_index(root: Path, fetch_remote: bool = True) -> Dict[str, Dict
             pname = _dep_base(prov)
             if pname:
                 by_name.setdefault(pname, info)
+    for old_key in [k for k in _REPO_INDEX_CACHE
+                    if k[0] == root_key and k[1] == fetch_remote and k != key]:
+        del _REPO_INDEX_CACHE[old_key]
+    _REPO_INDEX_CACHE[key] = by_name
     return by_name
 
 
@@ -650,6 +718,16 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
             # force applies only to explicitly requested (top) packages.
             if info is None or (not (force and top)
                                 and str(db[name].get("version", "")) == str(info.get("pkgver", ""))):
+                seen.add(name)
+                return
+            installed_ver = str(db[name].get("version", ""))
+            repo_ver = str(info.get("pkgver", ""))
+            if not (force and top) and _ver_key(installed_ver) > _ver_key(repo_ver):
+                print(
+                    f"omni: refusing to downgrade {name} from {installed_ver} "
+                    f"to {repo_ver}; use --force",
+                    file=sys.stderr,
+                )
                 seen.add(name)
                 return
         if info is None:
@@ -890,19 +968,31 @@ def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
 
 
 def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False) -> int:
+    db = load_db(root)
+    file_owners: Dict[str, List[str]] = {}
+
+    def add_owner(owner: str, files: Iterable[object]) -> None:
+        for rel in files or []:
+            key = _norm(str(rel))
+            owners = file_owners.setdefault(key, [])
+            if owner not in owners:
+                owners.append(owner)
+
+    def drop_owner(owner: str) -> None:
+        for owners in file_owners.values():
+            if owner in owners:
+                owners.remove(owner)
+
+    for owner, entry in db.items():
+        if isinstance(entry, dict):
+            add_owner(owner, entry.get("files") or [])
+
     for info in plan:
         pkg = Path(str(info["file"]))
         name = str(info["pkgname"])
         version = str(info.get("pkgver", ""))
         _check_pkg_arch(info, root)
-        db = load_db(root)
         upgrading = name in db
-        owners: Dict[str, str] = {}
-        for owner, entry in db.items():
-            if owner == name:
-                continue
-            for rel in entry.get("files", []) or []:
-                owners.setdefault(_norm(str(rel)), owner)
         backup_dir = Path(tempfile.mkdtemp(prefix="omni-rollback-"))
         backups: Dict[str, tuple] = {}
         created_dirs: List[Path] = []
@@ -962,9 +1052,12 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         ensure_parent(target_dir / "x")
                         target_dir.mkdir(parents=True, exist_ok=True)
                         continue
-                    if rel in owners and not force:
+                    conflicting = next(
+                        (o for o in file_owners.get(rel, []) if o != name), None
+                    )
+                    if conflicting is not None and not force:
                         raise ValueError(
-                            f"omni: refusing to overwrite {rel} owned by {owners[rel]} "
+                            f"omni: refusing to overwrite {rel} owned by {conflicting} "
                             "(use --force to override)"
                         )
                     dest = root / rel
@@ -1000,6 +1093,15 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                     os.chmod(dest, m.mode)
                     installed_files.append(rel)
                 _run_scriptlet(tf, "post_upgrade" if upgrading else "post_install", version, root)
+            old_entry = db.get(name)
+            drop_owner(name)
+            if isinstance(old_entry, dict):
+                for rel in old_entry.get("files") or []:
+                    key = _norm(str(rel))
+                    owners = file_owners.get(key)
+                    if owners is not None and not any(o != name for o in owners):
+                        file_owners.pop(key, None)
+            add_owner(name, installed_files)
             db[name] = {"version": version, "depends": info.get("depends", []),
                         "provides": info.get("provides", []), "files": installed_files,
                         "repo": info.get("repo")}

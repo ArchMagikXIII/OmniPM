@@ -767,3 +767,104 @@ class TestOmniOSInstallFixes(unittest.TestCase):
             ["app"], root="/", dry_run=False, force=True
         )
         self.assertIn("[OmniOS packages]", buf.getvalue())
+
+    def test_repo_package_index_is_memoized_and_invalidates(self):
+        _make_pkg(self.repo, "first", "1.0", files={"usr/bin/f": b"x"})
+        with mock.patch.object(
+            omnios, "_iter_repo_packages", wraps=omnios._iter_repo_packages
+        ) as scan:
+            first = omnios._repo_package_index(self.root)
+            second = omnios._repo_package_index(self.root)
+            self.assertEqual(scan.call_count, 1)
+            self.assertEqual(set(first), set(second))
+            _make_pkg(self.repo, "second", "1.0", files={"usr/bin/s": b"y"})
+            third = omnios._repo_package_index(self.root)
+            self.assertEqual(scan.call_count, 2)
+            self.assertIn("second", third)
+
+    def test_flush_pkginfo_cache_keeps_user_owner_when_root(self):
+        self.addCleanup(omnios.set_pkginfo_cache_path, None)
+        self.addCleanup(omnios._PKGINFO_CACHE.clear)
+        cache_file = self.tmp / "owned-cache.json"
+        cache_file.write_text("{}", encoding="utf-8")
+        _make_pkg(self.repo, "ownerpkg", "1.0", files={"usr/bin/o": b"x"})
+        pkg = self.repo / "ownerpkg-1.0.omni"
+        omnios.set_pkginfo_cache_path(str(cache_file))
+        omnios.read_pkginfo(pkg)
+        calls = []
+        with (
+            mock.patch.object(omnios.os, "geteuid", return_value=0),
+            mock.patch.object(
+                omnios.os, "chown", side_effect=lambda *a: calls.append(a)
+            ),
+        ):
+            omnios.flush_pkginfo_cache()
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(str(calls[0][0]).endswith(".tmp"))
+        self.assertEqual(calls[0][1:], (os.getuid(), os.getgid()))
+
+    def test_fetch_repo_refresh_downloads_only_new_and_prunes_old(self):
+        class FakeResp:
+            def __init__(self, data):
+                self.data = data
+                self.pos = 0
+
+            def read(self, size=-1):
+                out = self.data[self.pos:self.pos + size]
+                self.pos += len(out)
+                return out
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        index = ["old-1.0.omni\n"]
+        fetched = []
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("/index.txt"):
+                return FakeResp("".join(index).encode())
+            fetched.append(url.rsplit("/", 1)[-1])
+            return FakeResp(b"payload")
+
+        url = "https://example.invalid/repo"
+        with mock.patch.object(
+            omnios.urllib.request, "urlopen", side_effect=fake_urlopen
+        ):
+            cache = Path(omnios._fetch_repo(self.root, url))
+            self.assertTrue((cache / "old-1.0.omni").is_file())
+            index[:] = ["new-1.0.omni\n"]
+            cached = Path(omnios._fetch_repo(self.root, url))
+            self.assertFalse((cached / "new-1.0.omni").exists())
+            fetched.clear()
+            refreshed = Path(omnios._fetch_repo(self.root, url, refresh=True))
+        self.assertEqual(fetched, ["new-1.0.omni"])
+        self.assertTrue((refreshed / "new-1.0.omni").is_file())
+        self.assertFalse((refreshed / "old-1.0.omni").exists())
+
+    def test_install_packages_refuses_downgrade(self):
+        _make_pkg(self.repo, "down", "1.0", files={"usr/bin/down": b"old"})
+        (self.root / "var/lib/omni").mkdir(parents=True, exist_ok=True)
+        (self.root / "var/lib/omni/installed.json").write_text(
+            json.dumps({"down": {"version": "2.0", "files": []}})
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            rc = omnios.install_packages(["down"], root=self.root)
+        self.assertEqual(rc, 0)
+        self.assertIn("refusing to downgrade", buf.getvalue())
+        self.assertFalse((self.root / "usr/bin/down").exists())
+
+    def test_batch_install_tracks_file_owners(self):
+        _make_pkg(self.repo, "one", "1.0", files={"usr/bin/shared": b"one"})
+        _make_pkg(self.repo, "two", "1.0", files={"usr/bin/shared": b"two"})
+        self.assertEqual(omnios.install_packages(["one"], root=self.root), 0)
+        with self.assertRaises(ValueError):
+            omnios.install_packages(["two"], root=self.root)
+        self.assertEqual((self.root / "usr/bin/shared").read_bytes(), b"one")
+        _make_pkg(self.repo, "one", "2.0", files={"usr/bin/shared": b"one2"})
+        self.assertEqual(omnios.install_packages(["one"], root=self.root), 0)
+        self.assertEqual((self.root / "usr/bin/shared").read_bytes(), b"one2")
