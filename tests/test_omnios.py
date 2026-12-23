@@ -625,3 +625,145 @@ class TestOmniOSInstallFixes(unittest.TestCase):
             any(".cache/omnipkg/omni-repos" in str(d) for d in dirs),
             [str(d) for d in dirs],
         )
+
+    def test_pkginfo_disk_cache_prunes_stale_entries(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd required")
+        self.addCleanup(omnios.set_pkginfo_cache_path, None)
+        self.addCleanup(omnios._PKGINFO_CACHE.clear)
+        _make_pkg(self.repo, "kept", "1.0", files={"usr/bin/kept": b"x"})
+        pkg = self.repo / "kept-1.0.omni"
+        info = omnios.read_pkginfo(pkg)
+        st = pkg.stat()
+        cache_file = self.tmp / "prune-cache.json"
+        data = {
+            str(pkg): {
+                "mtime_ns": st.st_mtime_ns, "size": st.st_size,
+                "tool": None, "info": info,
+            },
+            str(self.tmp / "missing.omni"): {
+                "mtime_ns": 1, "size": 1, "tool": None, "info": info,
+            },
+            str(pkg) + ".old": {
+                "mtime_ns": 123, "size": 456, "tool": None, "info": info,
+            },
+        }
+        cache_file.write_text(json.dumps(data), encoding="utf-8")
+        omnios._PKGINFO_CACHE.clear()
+        omnios.set_pkginfo_cache_path(str(cache_file))
+        keys = list(omnios._PKGINFO_CACHE)
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0][0], str(pkg))
+        omnios.flush_pkginfo_cache()
+        saved = json.loads(cache_file.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved), {str(pkg)})
+
+    def test_pkginfo_cache_drops_old_key_for_changed_file(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd required")
+        self.addCleanup(omnios.set_pkginfo_cache_path, None)
+        self.addCleanup(omnios._PKGINFO_CACHE.clear)
+        stage = self.tmp / "stage-chg"
+        (stage / "usr/bin").mkdir(parents=True)
+        (stage / "usr/bin/chg").write_bytes(b"one")
+        pkg = Path(omnios.build_omnios_package(
+            stage, self.tmp / "out-chg", name="chg", version="1.0",
+        ))
+        self.assertEqual(omnios.read_pkginfo(pkg)["pkgver"], "1.0")
+        (stage / "usr/bin/chg").write_bytes(b"two-two")
+        rebuilt = Path(omnios.build_omnios_package(
+            stage, self.tmp / "out-chg2", name="chg", version="2.0",
+        ))
+        os.replace(rebuilt, pkg)
+        self.assertEqual(omnios.read_pkginfo(pkg)["pkgver"], "2.0")
+        path_keys = [k for k in omnios._PKGINFO_CACHE if k[0] == os.path.abspath(str(pkg))]
+        self.assertEqual(len(path_keys), 1)
+
+    def test_omnios_update_plan_marks_newer_repo_version(self):
+        from omni import updates
+        from omni.detect import SystemInfo
+
+        info = SystemInfo(
+            distro_family="omnios", package_managers=["omni"], primary_manager="omni"
+        )
+        db = {
+            "app": {"version": "1.0", "files": [], "repo": str(self.repo)},
+            "libx": {"version": "1.0", "files": [], "repo": str(self.repo)},
+        }
+        index = {
+            "app": {
+                "pkgname": "app", "pkgver": "2.0", "depends": ["libx>=1.0"],
+                "provides": [], "repo": str(self.repo),
+            },
+            "libx": {
+                "pkgname": "libx", "pkgver": "1.0", "depends": [],
+                "provides": [], "repo": str(self.repo),
+            },
+        }
+        with (
+            mock.patch.object(omnios, "load_db", return_value=db),
+            mock.patch.object(omnios, "_repo_package_index", return_value=index),
+        ):
+            decisions = updates.plan_updates(info, converted=[], origins={})
+        by_name = {d.name: d for d in decisions}
+        self.assertEqual(by_name["app"].action, "upgrade")
+        self.assertEqual(by_name["app"].candidate_version, "2.0")
+        self.assertEqual(by_name["libx"].action, "current")
+
+    def test_omnios_update_plan_blocks_missing_dependency(self):
+        from omni import updates
+        from omni.detect import SystemInfo
+
+        info = SystemInfo(
+            distro_family="omnios", package_managers=["omni"], primary_manager="omni"
+        )
+        db = {"app": {"version": "1.0", "files": [], "repo": str(self.repo)}}
+        index = {
+            "app": {
+                "pkgname": "app", "pkgver": "2.0", "depends": ["ghost"],
+                "provides": [], "repo": str(self.repo),
+            },
+        }
+        with (
+            mock.patch.object(omnios, "load_db", return_value=db),
+            mock.patch.object(omnios, "_repo_package_index", return_value=index),
+        ):
+            decisions = updates.plan_updates(info, converted=[], origins={})
+        self.assertEqual(decisions[0].action, "blocked")
+        self.assertIn("ghost", decisions[0].reason)
+
+    def test_cli_update_runs_omnios_upgrades(self):
+        import types as _types
+        from omni import cli as cli_module
+        from omni.detect import SystemInfo
+        from omni.updates import UpdateDecision
+
+        info = SystemInfo(
+            distro_family="omnios", package_managers=["omni"], primary_manager="omni"
+        )
+        decision = UpdateDecision(
+            name="app", installed_version="1.0", action="upgrade",
+            candidate_version="2.0", source_kind="omni", repo=str(self.repo),
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(cli_module, "detect_system", return_value=info),
+            mock.patch.object(
+                cli_module, "_build_update_plan",
+                return_value=([decision], ["Update plan:"]),
+            ),
+            mock.patch.object(cli_module, "_update_steps", return_value=[]),
+            mock.patch.object(cli_module, "_self_update_available", return_value=False),
+            mock.patch.object(cli_module, "_has_converted_installs", return_value=False),
+            mock.patch.object(cli_module, "_native_installed_packages", return_value=[]),
+            mock.patch.object(
+                cli_module, "_omnios_install_command", return_value=0
+            ) as install_cmd,
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = cli_module.cmd_update(_types.SimpleNamespace(yes=True, plan=False))
+        self.assertEqual(rc, 0, buf.getvalue())
+        install_cmd.assert_called_once_with(
+            ["app"], root="/", dry_run=False, force=True
+        )
+        self.assertIn("[OmniOS packages]", buf.getvalue())

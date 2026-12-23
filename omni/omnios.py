@@ -92,27 +92,42 @@ def pkginfo_cache_path(root: Path = Path("/")) -> Path:
 
 
 def _load_pkginfo_disk_cache(path: Path) -> None:
+    global _PKGINFO_DISK_DIRTY
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
     if not isinstance(data, dict):
         return
+    pruned = False
     for abs_path, entry in data.items():
         if not isinstance(entry, dict):
+            pruned = True
             continue
         try:
             mtime_ns = int(entry["mtime_ns"])
             size = int(entry["size"])
         except (KeyError, TypeError, ValueError):
+            pruned = True
+            continue
+        abs_text = str(abs_path)
+        try:
+            st = os.stat(abs_text)
+        except OSError:
+            pruned = True
+            continue
+        if st.st_mtime_ns != mtime_ns or st.st_size != size:
+            pruned = True
             continue
         tool = entry.get("tool")
         info = entry.get("info")
         if isinstance(info, dict):
             clean = {str(k): v for k, v in info.items() if isinstance(k, str)}
-            _PKGINFO_CACHE[(str(abs_path), mtime_ns, size, tool)] = _copy_pkginfo(clean)
+            _PKGINFO_CACHE[(abs_text, mtime_ns, size, tool)] = _copy_pkginfo(clean)
         else:
-            _PKGINFO_CACHE[(str(abs_path), mtime_ns, size, tool)] = None
+            _PKGINFO_CACHE[(abs_text, mtime_ns, size, tool)] = None
+    if pruned:
+        _PKGINFO_DISK_DIRTY = True
 
 
 def flush_pkginfo_cache() -> None:
@@ -262,6 +277,9 @@ def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
     info = _read_pkginfo_direct(pkg_path)
     if info is None and tool is not None and _has_zstd_magic(pkg_path):
         info = _read_pkginfo_with_zstd(pkg_path, tool)
+    abs_path = key[0]
+    for old_key in [k for k in _PKGINFO_CACHE if k[0] == abs_path and k != key]:
+        del _PKGINFO_CACHE[old_key]
     _PKGINFO_CACHE[key] = info
     _PKGINFO_DISK_DIRTY = True
     return _copy_pkginfo(info) if info is not None else None

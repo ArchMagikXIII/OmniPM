@@ -701,6 +701,90 @@ def plan_updates(
             )
         return decisions
 
+    # OmniOS: one repo scan gives every candidate; compare with the same
+    # version order the OmniOS backend uses.
+    if family == "omnios":
+        from pathlib import Path as _P
+        try:
+            from . import omnios
+
+            index = omnios._repo_package_index(_P("/"))
+            base_name = omnios._dep_base
+            newer = lambda new, old: omnios._ver_key(new) > omnios._ver_key(old)
+        except Exception:
+            index = {}
+            base_name = _dep_name
+            newer = lambda new, old: version_key(str(new)) > version_key(str(old))
+        available = set(installed_names) | {str(n) for n in index}
+        for pkg in installed:
+            info = index.get(pkg.name)
+            if not info:
+                decisions.append(
+                    UpdateDecision(
+                        name=pkg.name,
+                        installed_version=pkg.version,
+                        action="current",
+                        source_kind="omni",
+                        repo=pkg.repo,
+                        reason="no package in OmniOS repos",
+                    )
+                )
+                continue
+            candidate_version = str(info.get("pkgver") or "")
+            if not candidate_version or not newer(candidate_version, pkg.version):
+                decisions.append(
+                    UpdateDecision(
+                        name=pkg.name,
+                        installed_version=pkg.version,
+                        action="current",
+                        source_kind="omni",
+                        repo=str(info.get("repo") or pkg.repo or "omni"),
+                        reason="no newer version in OmniOS repos",
+                    )
+                )
+                continue
+            depends: List[str] = []
+            for dep in info.get("depends") or []:
+                name = base_name(dep)
+                if name and name not in depends:
+                    depends.append(name)
+            provides: List[str] = []
+            for prov in info.get("provides") or []:
+                name = base_name(prov)
+                if name and name not in provides:
+                    provides.append(name)
+            candidate = Candidate(
+                version=candidate_version,
+                source_kind="omni",
+                repo=str(info.get("repo") or pkg.repo or "omni"),
+                manager="omni",
+                depends=depends,
+                provides=provides,
+            )
+            missing = [
+                d for d in depends
+                if d != pkg.name and d not in provides and d not in available
+            ]
+            if missing:
+                action = "blocked"
+                reason = "missing dependency " + ", ".join(missing[:3])
+            else:
+                action = "upgrade"
+                reason = "newer version available"
+            decisions.append(
+                UpdateDecision(
+                    name=pkg.name,
+                    installed_version=pkg.version,
+                    action=action,
+                    candidate_version=candidate_version,
+                    source_kind="omni",
+                    repo=candidate.repo,
+                    reason=reason,
+                    candidate=candidate,
+                )
+            )
+        return decisions
+
     # Other families: the native package manager's update step handles these
     # from its own configured repos.
     for pkg in installed:

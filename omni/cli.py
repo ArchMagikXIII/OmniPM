@@ -2188,8 +2188,17 @@ def cmd_update(args: argparse.Namespace) -> int:
     self_available = _self_update_available()
     has_converted = _has_converted_installs()
     native_packages = _native_installed_packages()
+    omnios_upgrades = [
+        d.name for d in _plan_decisions
+        if getattr(d, "source_kind", "") == "omni"
+        and getattr(d, "action", "") == "upgrade"
+    ] if getattr(info, "distro_family", "") == "omnios" else []
 
-    if not steps and not self_available and not has_converted and not native_packages:
+    if (
+        not steps and not self_available and not has_converted
+        and not native_packages and not omnios_upgrades
+        and getattr(info, "distro_family", "") != "omnios"
+    ):
         print("No supported package managers detected to update.")
         return 1
 
@@ -2232,6 +2241,13 @@ def cmd_update(args: argparse.Namespace) -> int:
             if p.returncode != 0:
                 step_ok = False
         results.append((name, step_ok))
+
+    if omnios_upgrades:
+        print("\n[OmniOS packages]")
+        rc = _omnios_install_command(
+            omnios_upgrades, root="/", dry_run=False, force=True
+        )
+        results.append(("OmniOS packages", rc == 0))
 
     if has_converted:
         print("\n[Converted packages]")
