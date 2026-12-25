@@ -799,22 +799,6 @@ def _parse_index_meta(text: str) -> Dict[str, Dict[str, object]]:
     return meta
 
 
-def _parse_sha256sums(text: str) -> Dict[str, str]:
-    """Parse a standard SHA256SUMS file into {basename: lowercase_sha256}."""
-    sums: Dict[str, str] = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split(None, 1)
-        if len(parts) != 2 or not _SHA256_RE.match(parts[0]):
-            continue
-        base = _sanitize_index_filename(parts[1])
-        if base is not None:
-            sums[base] = parts[0].lower()
-    return sums
-
-
 def _trusted_keys(root: Path) -> List[Path]:
     """Return trusted repo signing key files under <root>/etc/omni/keys/."""
     key_dir = root / KEYS_REL

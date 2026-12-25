@@ -140,11 +140,6 @@ def _run(cmd: List[str], cwd: Optional[str] = None, input_data: Optional[bytes] 
     return p.returncode, p.stdout or b"", p.stderr or b""
 
 
-def _run_text(cmd: List[str], cwd: Optional[str] = None) -> Tuple[int, str, str]:
-    code, out, err = _run(cmd, cwd=cwd)
-    return code, out.decode("utf-8", "ignore"), err.decode("utf-8", "ignore")
-
-
 def _which(name: str) -> bool:
     return shutil.which(name) is not None
 

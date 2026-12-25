@@ -158,17 +158,6 @@ def is_repo_in_family(repo: Optional[str], family: str) -> bool:
     return repo_family(repo) == family
 
 
-def family_repo_prefixes(family: str) -> List[str]:
-    """Return Repology repo-name prefixes for a distro family."""
-    return {
-        "debian": ["debian_", "ubuntu_", "raspbian"],
-        "arch": ["arch", "aur"],
-        "fedora": ["fedora_"],
-        "void": ["void"],
-        "suse": ["opensuse"],
-    }.get(family, [])
-
-
 def repo_preference_key(repo: Optional[str], family: str) -> Tuple[int, int, int, str]:
     """Sort key preferring stable releases over unstable/backports/rawhide."""
     r = (repo or "").strip().lower()

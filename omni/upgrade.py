@@ -225,6 +225,11 @@ def normalize_repo_url(url: str) -> str:
     m = _GITHUB_RE.match(text)
     if m:
         owner, repo, ref = m.group(1), m.group(2), m.group(3) or "HEAD"
+        # A published release usually carries manifest.json; a checkout does not.
+        if ref == "HEAD":
+            tag = _release_with_manifest_tag(owner, repo)
+            if tag:
+                return _GITHUB_RELEASE_DOWNLOAD.format(owner=owner, repo=repo, tag=tag)
         return _GITHUB_RAW.format(owner=owner, repo=repo, ref=ref)
     m = _GITHUB_RELEASE_TAG_RE.match(text)
     if m:
@@ -237,6 +242,30 @@ def normalize_repo_url(url: str) -> str:
         if tag:
             return _GITHUB_RELEASE_DOWNLOAD.format(owner=owner, repo=repo, tag=tag)
     return text
+
+
+def _release_with_manifest_tag(owner: str, repo: str) -> Optional[str]:
+    """Tag of the newest release asset set that contains manifest.json, or None."""
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=10",
+        headers={"User-Agent": f"OmniPM/{__version__}", "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if not isinstance(data, list):
+        return None
+    for release in data:
+        if not isinstance(release, dict):
+            continue
+        assets = release.get("assets") or []
+        if any(a.get("name") == "manifest.json" for a in assets if isinstance(a, dict)):
+            tag = str(release.get("tag_name") or "").strip()
+            if tag:
+                return tag
+    return None
 
 
 def _latest_release_tag(owner: str, repo: str) -> Optional[str]:
