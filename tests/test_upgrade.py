@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -257,6 +258,99 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         self.assertIn("does not match the reviewed upgrade plan", str(ctx.exception))
         # The mismatch must be caught before any download or backup happens.
         self.assertFalse((self.root / "var/lib/omni/upgrade-backups").exists())
+
+    def test_unsigned_remote_repo_refusal_hints_remedy(self):
+        from urllib.error import HTTPError
+
+        class FakeResp:
+            def __init__(self, data):
+                self._buf = io.BytesIO(data)
+
+            def read(self, size=-1):
+                return self._buf.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("/index.txt"):
+                return FakeResp(b"foo-1.0.omni\n")
+            raise HTTPError(url, 404, "Not Found", {}, None)
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen),
+            contextlib.redirect_stderr(err),
+        ):
+            result = omnios._fetch_repo(self.root, "https://repo.example/omni")
+        self.assertIsNone(result)
+        message = err.getvalue()
+        self.assertIn("refusing unverified repo", message)
+        self.assertIn("index.txt.sig", message)
+        self.assertIn("OMNI_ALLOW_UNSIGNED_REPOS=1", message)
+
+    def test_sign_repo_script_produces_verifiable_index(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl required")
+        repo = self.tmp / "pkgrepo"
+        repo.mkdir()
+        (repo / "foo-1.0.omni").write_bytes(b"payload-a")
+        (repo / "bar-2.0.omni").write_bytes(b"payload-b")
+        priv = self.tmp / "release.pem"
+        pub = self.tmp / "release.pub"
+        subprocess.run(
+            ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+             "-out", str(priv)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+            check=True, capture_output=True,
+        )
+        script = Path(__file__).resolve().parents[1] / "scripts" / "sign-repo.py"
+        proc = subprocess.run(
+            [sys.executable, str(script), str(repo), "--key", str(priv), "--pubkey", str(pub)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        index_bytes = (repo / "index.txt").read_bytes()
+        sig_bytes = (repo / "index.txt.sig").read_bytes()
+        parsed = omnios._parse_index_lines(index_bytes.decode(), "https://repo.example/omni")
+        self.assertEqual(len(parsed), 2)
+        self.assertTrue(all(sha is not None for _base, sha in parsed))
+
+        upgrade.install_trusted_key(self.root, pub)
+
+        class FakeResp:
+            def __init__(self, data):
+                self._buf = io.BytesIO(data)
+
+            def read(self, size=-1):
+                return self._buf.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("index.txt.sig"):
+                return FakeResp(sig_bytes)
+            raise FileNotFoundError(url)
+
+        with mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen):
+            ok, status, sig_name, _sig = omnios._verify_repo_index(
+                self.root, "https://repo.example/omni", index_bytes
+            )
+        self.assertTrue(ok, status)
+        self.assertEqual(sig_name, "index.txt.sig")
 
     def test_trusted_key_install_and_manifest_fetch_errors(self):
         from urllib.error import HTTPError

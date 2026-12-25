@@ -884,6 +884,12 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                 f"omni: refusing unverified repo {url}: {sig_status}",
                 file=sys.stderr,
             )
+            print(
+                "omni: publish index.txt.sig (minisign/openssl/gpg) next to index.txt "
+                "and trust the public key in /etc/omni/keys (`omni upgrade --key <pub>`), "
+                "or set OMNI_ALLOW_UNSIGNED_REPOS=1 for an unsigned/local repo.",
+                file=sys.stderr,
+            )
             return None
         parsed = _parse_index_lines(index_bytes.decode("utf-8", "replace"), url)
         missing_hashes = [base for base, sha in parsed if sha is None]
