@@ -66,6 +66,7 @@ class Candidate:
     provides: List[str] = field(default_factory=list)
     url: Optional[str] = None
     release: Optional[str] = None
+    sha256: Optional[str] = None
 
 
 @dataclass
@@ -735,12 +736,27 @@ def plan_updates(
             from . import omnios
 
             index = omnios._repo_package_index(_P("/"), refresh_remote=True)
+            repo_errors = omnios.last_repo_errors()
             base_name = omnios._dep_base
             newer = lambda new, old: omnios._ver_key(new) > omnios._ver_key(old)
-        except Exception:
+            sha256_file = omnios._sha256_file
+        except Exception as e:
             index = {}
+            repo_errors = {"omnios-repo": str(e)}
             base_name = _dep_name
             newer = lambda new, old: version_key(str(new)) > version_key(str(old))
+            sha256_file = None
+        for repo_url, err_msg in repo_errors.items():
+            decisions.append(
+                UpdateDecision(
+                    name=repo_url,
+                    installed_version="",
+                    action="blocked",
+                    source_kind="omni",
+                    repo=repo_url,
+                    reason=f"repo verification failed: {err_msg}",
+                )
+            )
         available = set(installed_names) | {str(n) for n in index}
         for pkg in installed:
             conv_entry = pkg.converted
@@ -795,6 +811,13 @@ def plan_updates(
                 name = base_name(prov)
                 if name and name not in provides:
                     provides.append(name)
+            cand_sha: Optional[str] = None
+            pkg_file = info.get("file")
+            if sha256_file is not None and pkg_file:
+                try:
+                    cand_sha = sha256_file(_P(str(pkg_file)))
+                except OSError:
+                    cand_sha = None
             candidate = Candidate(
                 version=candidate_version,
                 source_kind="omni",
@@ -802,6 +825,7 @@ def plan_updates(
                 manager="omni",
                 depends=depends,
                 provides=provides,
+                sha256=cand_sha,
             )
             missing = [
                 d for d in depends

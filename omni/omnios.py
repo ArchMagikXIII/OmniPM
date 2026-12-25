@@ -403,6 +403,16 @@ def _tar_open(pkg_path: Path) -> Iterator[tarfile.TarFile]:
 # --------------------------------------------------------------------------
 
 _REMOTE_CACHE_TTL = 6 * 3600
+_LAST_REPO_ERRORS: Dict[str, str] = {}
+
+
+def last_repo_errors() -> Dict[str, str]:
+    """Return errors recorded during the most recent remote repo fetches."""
+    return dict(_LAST_REPO_ERRORS)
+
+
+def _record_repo_error(url: str, message: str) -> None:
+    _LAST_REPO_ERRORS[url] = message
 
 
 def _url_key(url: str) -> str:
@@ -410,10 +420,13 @@ def _url_key(url: str) -> str:
 
 
 def _remote_cache_dirs(root: Path, url: str) -> List[Path]:
-    """Candidate cache dirs for a remote repo, system first then per-user."""
+    """Candidate cache dirs for a remote repo, system first then per-user.
+
+    When running as root, never use a per-user writable cache directory.
+    """
     key = _url_key(url)
     dirs = [root / CACHE_REL / key]
-    if root.resolve() == Path("/").resolve():
+    if os.geteuid() != 0 and root.resolve() == Path("/").resolve():
         try:
             user_cache = Path.home() / ".cache/omnipkg/omni-repos" / key
         except RuntimeError:
@@ -442,6 +455,8 @@ def repo_dirs(root: Path, fetch_remote: bool = True,
               refresh_remote: bool = False) -> List[Path]:
     """Local repo directories from <root>/etc/omni/repos.conf (+ ISO repo)."""
     _ensure_disk_cache_for_root(root)
+    if fetch_remote:
+        _LAST_REPO_ERRORS.clear()
     dirs: List[Path] = []
     conf = root / REPOS_CONF
     if conf.is_file():
@@ -602,12 +617,27 @@ def _parse_sha256sums(text: str) -> Dict[str, str]:
 def _trusted_keys(root: Path) -> List[Path]:
     """Return trusted repo signing key files under <root>/etc/omni/keys/."""
     key_dir = root / KEYS_REL
-    if not key_dir.is_dir():
+    if not key_dir.is_dir() or key_dir.is_symlink():
         return []
+    if os.geteuid() == 0:
+        try:
+            dst = key_dir.lstat()
+            if dst.st_uid != 0 or (dst.st_mode & 0o022) != 0:
+                return []
+        except OSError:
+            return []
     allowed = {".pub", ".pem", ".gpg", ".kbx", ".asc", ".key"}
     keys: List[Path] = []
     for p in sorted(key_dir.iterdir()):
-        if p.name.startswith(".") or not p.is_file():
+        if p.name.startswith(".") or p.is_symlink():
+            continue
+        try:
+            st = p.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if os.geteuid() == 0 and (st.st_uid != 0 or (st.st_mode & 0o022) != 0):
             continue
         if p.suffix.lower() in allowed:
             keys.append(p)
@@ -673,19 +703,43 @@ def _verify_sig_with_keys(index_path: Path, sig_path: Path, sig_name: str,
     return False
 
 
-def _verify_repo_index(root: Path, base_url: str, index_bytes: bytes) -> Tuple[bool, str]:
-    """Verify detached signature on index.txt when trusted keys or strict mode require it."""
+_SIG_NAMES = ("index.txt.minisig", "index.txt.asc", "index.txt.gpg", "index.txt.sig")
+
+
+def _remote_policy(root: Path) -> Tuple[bool, bool, bool]:
+    """Return (require_sig, require_sha, allow_unsigned) for remote repos."""
     keys = _trusted_keys(root)
-    require_sig = bool(keys) or _env_truthy("OMNI_REQUIRE_SIGNATURE")
+    req_sig_env = _env_truthy("OMNI_REQUIRE_SIGNATURE")
+    req_sha_env = _env_truthy("OMNI_REQUIRE_SHA256")
+    allow_unsigned = (
+        _env_truthy("OMNI_ALLOW_UNSIGNED_REPOS")
+        and not keys
+        and not req_sig_env
+        and not req_sha_env
+    )
+    return (not allow_unsigned), (not allow_unsigned), allow_unsigned
+
+
+def _verify_repo_index(
+    root: Path, base_url: str, index_bytes: bytes
+) -> Tuple[bool, str, Optional[str], Optional[bytes]]:
+    """Verify detached signature on index.txt.
+
+    Verification is ON by default for remote repos; only explicit
+    ``OMNI_ALLOW_UNSIGNED_REPOS=1`` (with no trusted keys and no
+    ``OMNI_REQUIRE_*`` flags) allows unsigned repos.
+    """
+    keys = _trusted_keys(root)
+    require_sig, _require_sha, _allow_unsigned = _remote_policy(root)
     if not require_sig:
-        return True, "unsigned"
+        return True, "unsigned", None, None
     if not keys:
-        return False, f"no trusted signing keys found in {root / KEYS_REL}"
+        return False, f"no trusted signing keys found in {root / KEYS_REL}", None, None
     with tempfile.TemporaryDirectory(prefix="omni-sig-") as td:
         idx_path = Path(td) / "index.txt"
         idx_path.write_bytes(index_bytes)
         saw_sig = False
-        for sig_name in ("index.txt.minisig", "index.txt.asc", "index.txt.gpg", "index.txt.sig"):
+        for sig_name in _SIG_NAMES:
             try:
                 req = urllib.request.Request(
                     f"{base_url}/{sig_name}", headers={"User-Agent": "OmniPM"}
@@ -698,30 +752,103 @@ def _verify_repo_index(root: Path, base_url: str, index_bytes: bytes) -> Tuple[b
             sig_path = Path(td) / sig_name
             sig_path.write_bytes(sig_bytes)
             if _verify_sig_with_keys(idx_path, sig_path, sig_name, keys):
-                return True, f"verified ({sig_name})"
+                return True, f"verified ({sig_name})", sig_name, sig_bytes
         if not saw_sig:
-            return False, "missing detached signature for index.txt"
-        return False, "signature verification failed for index.txt"
+            return False, "missing detached signature for index.txt", None, None
+        return False, "signature verification failed for index.txt", None, None
+
+
+def _save_verified_index(cache: Path, index_bytes: bytes, sig_name: str,
+                         sig_bytes: bytes) -> None:
+    """Persist the signed index and detached signature in the repo cache."""
+    idx_file = cache / ".index.txt"
+    idx_tmp = cache / ".index.txt.part"
+    idx_tmp.write_bytes(index_bytes)
+    os.replace(idx_tmp, idx_file)
+    for old_sig in _SIG_NAMES:
+        p = cache / f".{old_sig}"
+        if old_sig != sig_name and p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    sig_file = cache / f".{sig_name}"
+    sig_tmp = cache / f".{sig_name}.part"
+    sig_tmp.write_bytes(sig_bytes)
+    os.replace(sig_tmp, sig_file)
+
+
+def _verify_cached_repo(root: Path, cache: Path, url: str) -> Tuple[bool, str]:
+    """Verify a cached remote repo's saved index signature and package SHA256s."""
+    keys = _trusted_keys(root)
+    if not keys:
+        return False, f"no trusted signing keys found in {root / KEYS_REL}"
+    idx_file = cache / ".index.txt"
+    if not idx_file.is_file() or idx_file.is_symlink():
+        return False, "cached repo has no saved index.txt"
+    sig_file: Optional[Path] = None
+    sig_name: Optional[str] = None
+    for cand in _SIG_NAMES:
+        p = cache / f".{cand}"
+        if p.is_file() and not p.is_symlink():
+            sig_file = p
+            sig_name = cand
+            break
+    if sig_file is None or sig_name is None:
+        return False, "cached repo has no saved index signature"
+    if not _verify_sig_with_keys(idx_file, sig_file, sig_name, keys):
+        return False, "cached index signature verification failed"
+    try:
+        index_text = idx_file.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return False, f"cannot read cached index: {e}"
+    parsed = _parse_index_lines(index_text, url)
+    expected: Dict[str, str] = {}
+    for base, sha in parsed:
+        if sha is None:
+            return False, f"cached index entry {base} lacks inline SHA256"
+        expected[base] = sha
+    # Every .omni present in the cache must be listed in the signed index and match its SHA256.
+    pkgs = sorted(cache.glob("*.omni"))
+    if not pkgs and expected:
+        return False, "cached repo has no packages"
+    for pkg in pkgs:
+        want = expected.get(pkg.name)
+        if want is None:
+            return False, f"cached package {pkg.name} is not in signed index"
+        try:
+            if _sha256_file(pkg) != want:
+                return False, f"cached package {pkg.name} failed SHA256 check"
+        except OSError as e:
+            return False, f"cannot hash cached package {pkg.name}: {e}"
+    return True, "verified"
 
 
 def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
     if not url.lower().startswith("https://"):
-        print(f"omni: refusing insecure repo URL (use https://): {url}", file=sys.stderr)
+        msg = f"refusing insecure repo URL (use https://): {url}"
+        _record_repo_error(url, msg)
+        print(f"omni: {msg}", file=sys.stderr)
         return None
     candidates = _remote_cache_dirs(root, url)
-    require_sha = _env_truthy("OMNI_REQUIRE_SHA256")
-    # A fresh readable cache (system or per-user) avoids the network unless
-    # strict verification is explicitly required.
-    if not refresh and not require_sha and not _env_truthy("OMNI_REQUIRE_SIGNATURE"):
+    require_sig, require_sha, allow_unsigned = _remote_policy(root)
+    # A fresh readable cache avoids the network ONLY when it passes full
+    # verification (signature + inline SHA256s), or when unsigned repos were
+    # explicitly allowed.
+    if not refresh:
         for cache in candidates:
             cached = list(cache.glob("*.omni")) if cache.is_dir() else []
             if cached:
                 newest = max(p.stat().st_mtime for p in cached)
                 if time.time() - newest < _REMOTE_CACHE_TTL:
-                    return cache
-    # Try writable cache dirs in order (the system cache is root-only, so
-    # non-root users fall back to ~/.cache/omnipkg/omni-repos). Keep a stale
-    # cache as fallback, but try every candidate before using it.
+                    if allow_unsigned:
+                        _LAST_REPO_ERRORS.pop(url, None)
+                        return cache
+                    ok, _reason = _verify_cached_repo(root, cache, url)
+                    if ok:
+                        _LAST_REPO_ERRORS.pop(url, None)
+                        return cache
+    # Try writable cache dirs in order (root uses system cache only).
     base_url = url.rstrip("/")
     fallback: Optional[Path] = None
     last_error: Optional[Exception] = None
@@ -747,44 +874,33 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
             last_error = e
             continue
         fetched_index = True
-        sig_ok, sig_status = _verify_repo_index(root, base_url, index_bytes)
+        sig_ok, sig_status, sig_name, sig_bytes = _verify_repo_index(
+            root, base_url, index_bytes
+        )
         if not sig_ok:
+            _record_repo_error(url, sig_status)
             print(
                 f"omni: refusing unverified repo {url}: {sig_status}",
                 file=sys.stderr,
             )
             return None
         parsed = _parse_index_lines(index_bytes.decode("utf-8", "replace"), url)
-        # If inline hashes are missing, try an optional SHA256SUMS file.
-        if any(sha is None for _base, sha in parsed):
-            try:
-                req = urllib.request.Request(
-                    base_url + "/SHA256SUMS", headers={"User-Agent": "OmniPM"}
-                )
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    sums_bytes = _read_limited(r, _MAX_INDEX_BYTES, "SHA256SUMS")
-                sums = _parse_sha256sums(sums_bytes.decode("utf-8", "replace"))
-                parsed = [
-                    (base, sha if sha is not None else sums.get(base))
-                    for base, sha in parsed
-                ]
-            except Exception:
-                pass
         missing_hashes = [base for base, sha in parsed if sha is None]
         if missing_hashes:
             if require_sha:
-                print(
-                    f"omni: refusing repo {url}: {len(missing_hashes)} package(s) "
-                    "lack SHA256 checksums (OMNI_REQUIRE_SHA256=1)",
-                    file=sys.stderr,
+                msg = (
+                    f"{len(missing_hashes)} package(s) lack inline SHA256 checksums "
+                    "in signed index.txt"
                 )
+                _record_repo_error(url, msg)
+                print(f"omni: refusing repo {url}: {msg}", file=sys.stderr)
                 return None
-            if sig_status == "unsigned":
-                print(
-                    f"omni: warning: repo {url} has {len(missing_hashes)} package(s) "
-                    "without SHA256 checksums or a signed index",
-                    file=sys.stderr,
-                )
+            print(
+                f"omni: warning: repo {url} has {len(missing_hashes)} package(s) "
+                "without inline SHA256 checksums or a signed index "
+                "(OMNI_ALLOW_UNSIGNED_REPOS=1)",
+                file=sys.stderr,
+            )
         listed: List[Tuple[str, Path, Optional[str]]] = [
             (base, cache / base, sha) for base, sha in parsed
         ]
@@ -799,15 +915,15 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                             need_download = False
                     except OSError:
                         pass
-                elif not refresh:
-                    need_download = False
-                else:
+                elif allow_unsigned:
                     try:
                         headers["If-Modified-Since"] = email.utils.formatdate(
                             dest.stat().st_mtime, usegmt=True
                         )
                     except OSError:
                         pass
+                    if not refresh:
+                        need_download = False
             if not need_download:
                 continue
             tmp = dest.with_suffix(dest.suffix + ".part")
@@ -852,9 +968,22 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                     tmp.unlink()
                 except OSError:
                     pass
-        # Drop cached packages that the repo index no longer lists, but only
-        # after every listed package downloaded cleanly.
+        if download_failed and not allow_unsigned:
+            msg = f"package download/verification failed: {last_error}"
+            _record_repo_error(url, msg)
+            print(f"omni: refusing repo {url}: {msg}", file=sys.stderr)
+            return None
         if not download_failed:
+            if sig_name is not None and sig_bytes is not None:
+                try:
+                    _save_verified_index(cache, index_bytes, sig_name, sig_bytes)
+                except OSError as e:
+                    if require_sig:
+                        msg = f"could not save verified index metadata: {e}"
+                        _record_repo_error(url, msg)
+                        print(f"omni: refusing repo {url}: {msg}", file=sys.stderr)
+                        return None
+            # Drop cached packages that the repo index no longer lists.
             keep = {dest.name for _base, dest, _sha in listed}
             if keep:
                 for old in cache.glob("*.omni"):
@@ -865,19 +994,46 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                             pass
         cached = list(cache.glob("*.omni")) if cache.is_dir() else []
         if cached:
+            _LAST_REPO_ERRORS.pop(url, None)
             return cache
         if not listed:
+            _LAST_REPO_ERRORS.pop(url, None)
             return cache
         # Nothing usable yet; try the next writable cache dir.
     if fallback is not None:
-        if not fetched_index and last_error is not None:
-            print(
-                f"omni: warning: could not refresh repo {url}: {last_error}; "
-                "using cached packages",
-                file=sys.stderr,
-            )
-        return fallback
-    return _existing_remote_cache(root, url)
+        if allow_unsigned:
+            if not fetched_index and last_error is not None:
+                print(
+                    f"omni: warning: could not refresh repo {url}: {last_error}; "
+                    "using cached packages",
+                    file=sys.stderr,
+                )
+            return fallback
+        ok, reason = _verify_cached_repo(root, fallback, url)
+        if ok:
+            if not fetched_index and last_error is not None:
+                print(
+                    f"omni: warning: could not refresh repo {url}: {last_error}; "
+                    "using verified cached packages",
+                    file=sys.stderr,
+                )
+            return fallback
+        msg = f"could not refresh ({last_error}) and cached repo failed verification: {reason}"
+        _record_repo_error(url, msg)
+        print(f"omni: refusing repo {url}: {msg}", file=sys.stderr)
+        return None
+    if allow_unsigned:
+        return _existing_remote_cache(root, url)
+    existing = _existing_remote_cache(root, url)
+    if existing is not None:
+        ok, reason = _verify_cached_repo(root, existing, url)
+        if ok:
+            return existing
+        _record_repo_error(url, f"cached repo failed verification: {reason}")
+        return None
+    if last_error is not None:
+        _record_repo_error(url, str(last_error))
+    return None
 
 
 def _iter_repo_packages(root: Path, fetch_remote: bool = True,
@@ -1177,7 +1333,9 @@ def _repo_package_index(root: Path, fetch_remote: bool = True,
 
 def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
             allow_missing: bool = False,
-            expected_versions: Optional[Dict[str, str]] = None) -> List[Dict[str, object]]:
+            expected_versions: Optional[Dict[str, str]] = None,
+            expected_hashes: Optional[Dict[str, str]] = None,
+            deps_are_top: bool = True) -> List[Dict[str, object]]:
     """Topologically ordered install plan (deps first). Raises KeyError/ValueError."""
     db = load_db(root)
     by_name: Dict[str, Dict[str, object]] = _repo_package_index(root)
@@ -1239,7 +1397,7 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
         plan.append(info)
 
     for n in names:
-        visit(n, [], top=True)
+        visit(n, [], top=deps_are_top)
     if expected_versions:
         planned = {str(item.get("pkgname") or ""): str(item.get("pkgver") or "") for item in plan}
         for pkgname, want in expected_versions.items():
@@ -1255,6 +1413,24 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
                     f"omni: planned version for {pkgname} changed from {want_s} "
                     f"to {planned[pkgname]}; re-run omni update"
                 )
+    if expected_hashes:
+        planned_files = {
+            str(item.get("pkgname") or ""): str(item.get("file") or "")
+            for item in plan
+        }
+        for pkgname, want_sha in expected_hashes.items():
+            fpath = planned_files.get(pkgname)
+            if not fpath:
+                raise ValueError(
+                    f"omni: planned package {pkgname} is no longer in the install plan; "
+                    "re-run omni update"
+                )
+            actual_sha = _sha256_file(Path(fpath))
+            if actual_sha != str(want_sha).lower():
+                raise ValueError(
+                    f"omni: planned package {pkgname} changed digest from "
+                    f"{want_sha} to {actual_sha}; re-run omni update"
+                )
     return plan
 
 
@@ -1264,9 +1440,9 @@ def _safe_scriptlet_path(root: Path, name: str) -> Optional[Path]:
     return root / SCRIPTLETS_REL / f"{name}.install"
 
 
-def _run_scriptlet_text(script: str, func: str, version: str, root: Path) -> None:
+def _run_scriptlet_text(script: str, func: str, version: str, root: Path) -> int:
     if not script:
-        return
+        return 0
     script = script + f"\n{func} {version!r}\n"
     use_chroot = root != Path("/")
     if use_chroot:
@@ -1313,8 +1489,10 @@ def _run_scriptlet_text(script: str, func: str, version: str, root: Path) -> Non
             if detail:
                 msg += f": {detail.splitlines()[-1]}"
             print(msg, file=sys.stderr)
+        return proc.returncode
     except (OSError, subprocess.SubprocessError) as e:
         print(f"omni: warning: {func} scriptlet could not run: {e}", file=sys.stderr)
+        return 1
     finally:
         try:
             path.unlink()
@@ -1341,11 +1519,32 @@ def _run_scriptlet(tar: tarfile.TarFile, func: str, version: str, root: Path) ->
 def _safe_members(tf: tarfile.TarFile, root: Path) -> List[tarfile.TarInfo]:
     out = []
     root_resolved = root.resolve()
-    for m in tf.getmembers():
+    raw_members = tf.getmembers()
+    symlink_paths: set = set()
+    for m in raw_members:
+        name = posixpath.normpath(_norm(m.name))
+        if name and m.issym():
+            symlink_paths.add(name)
+    for m in raw_members:
         name = _norm(m.name)
         if not name:
             continue
-        dest = (root_resolved / name)
+        norm_name = posixpath.normpath(name)
+        if norm_name in ("..", ".") or norm_name.startswith("../") or norm_name.startswith("/"):
+            raise ValueError(f"omni: refusing unsafe path in package: {m.name}")
+        # Prevent intra-package symlink parent escape: member 1 = symlink
+        # usr/foo -> /etc, member 2 = regular file usr/foo/bar.
+        cur = posixpath.dirname(norm_name)
+        while cur and cur != ".":
+            if cur in symlink_paths:
+                raise ValueError(
+                    f"omni: refusing package path traversing intra-package symlink {cur}: {m.name}"
+                )
+            nxt = posixpath.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        dest = root_resolved / norm_name
         if root_resolved not in dest.resolve().parents and dest.resolve() != root_resolved:
             raise ValueError(f"omni: refusing unsafe path in package: {m.name}")
         if m.islnk() or m.issym():
@@ -1550,7 +1749,6 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
             _norm(str(rel))
             for rel in (old_entry.get("files") or [])
         } if isinstance(old_entry, dict) else set()
-        is_base_upgrade = bool(isinstance(old_entry, dict) and old_entry.get("base"))
         backup_dir = Path(tempfile.mkdtemp(prefix="omni-rollback-"))
         backups: Dict[str, tuple] = {}
         created_dirs: List[Path] = []
@@ -1627,7 +1825,6 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                     if (
                         (dest.is_symlink() or dest.exists())
                         and rel not in old_files
-                        and not is_base_upgrade
                         and not force
                     ):
                         raise ValueError(
@@ -1651,6 +1848,10 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         continue
                     dest = root / rel
                     ensure_parent(dest)
+                    parent_resolved = dest.parent.resolve()
+                    root_resolved = root.resolve()
+                    if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
+                        raise ValueError(f"omni: refusing escaping parent path during extract: {rel}")
                     backup_dest(rel, dest)
                     dest.unlink(missing_ok=True)
                     if m.issym():
@@ -1734,12 +1935,15 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
 
 def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False,
                      force: bool = False,
-                     expected_versions: Optional[Dict[str, str]] = None) -> int:
+                     expected_versions: Optional[Dict[str, str]] = None,
+                     expected_hashes: Optional[Dict[str, str]] = None) -> int:
     """Resolve and install packages. Returns a process-style exit code."""
     root = Path(root)
     try:
         plan = resolve(
-            names, root, force=force, expected_versions=expected_versions
+            names, root, force=force,
+            expected_versions=expected_versions,
+            expected_hashes=expected_hashes,
         )
     except KeyError as e:
         print(str(e))
@@ -1790,7 +1994,10 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
         if base and base not in deps:
             deps.append(base)
     try:
-        dep_plan = resolve(deps, root, allow_missing=allow_missing_deps) if deps else []
+        dep_plan = (
+            resolve(deps, root, allow_missing=allow_missing_deps, deps_are_top=False)
+            if deps else []
+        )
     except KeyError as e:
         print(str(e))
         unreadable = unreadable_repo_packages(root)
@@ -1878,6 +2085,13 @@ def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = Fa
         return sorted(blockers)
 
     for name in names:
+        if _dep_base(name) in BASE_PACKAGES:
+            print(
+                f"omni: refusing to remove {name}: it is part of the OmniOS "
+                "base system and is not managed by omni"
+            )
+            rc = 1
+            continue
         entry = db.get(name)
         if not entry:
             print(f"omni: {name}: not installed")
@@ -1904,7 +2118,16 @@ def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = Fa
             except OSError:
                 script_text = None
         if script_text is not None:
-            _run_scriptlet_text(script_text, "pre_remove", version, root)
+            pre_rc = _run_scriptlet_text(script_text, "pre_remove", version, root)
+            if pre_rc not in (None, 0) and not force:
+                print(
+                    f"omni: pre_remove failed for {name} (exit {pre_rc}); "
+                    "aborting removal (use --force to override)",
+                    file=sys.stderr,
+                )
+                removing.discard(name)
+                rc = 1
+                continue
         other_files: set = set()
         for other, oentry in db.items():
             if other == name or not isinstance(oentry, dict):
@@ -1932,7 +2155,9 @@ def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = Fa
                     file=sys.stderr,
                 )
         if script_text is not None:
-            _run_scriptlet_text(script_text, "post_remove", version, root)
+            post_rc = _run_scriptlet_text(script_text, "post_remove", version, root)
+            if post_rc not in (None, 0):
+                rc = 1
         if scriptlet_path is not None:
             try:
                 scriptlet_path.unlink(missing_ok=True)

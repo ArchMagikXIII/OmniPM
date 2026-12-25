@@ -2205,6 +2205,12 @@ def cmd_update(args: argparse.Namespace) -> int:
         for d in omnios_upgrade_decisions
         if getattr(d, "candidate_version", None)
     }
+    omnios_expected_hashes = {
+        d.name: str(d.candidate.sha256)
+        for d in omnios_upgrade_decisions
+        if getattr(d, "candidate", None) is not None
+        and getattr(d.candidate, "sha256", None)
+    }
 
     if (
         not steps and not self_available and not has_converted
@@ -2256,12 +2262,16 @@ def cmd_update(args: argparse.Namespace) -> int:
 
     if omnios_upgrades:
         print("\n[OmniOS packages]")
+        extra_kwargs: dict[str, Any] = {}
+        if omnios_expected_hashes:
+            extra_kwargs["expected_hashes"] = omnios_expected_hashes
         rc = _omnios_install_command(
             omnios_upgrades,
             root="/",
             dry_run=False,
             force=False,
             expected_versions=omnios_expected_versions or None,
+            **extra_kwargs,
         )
         results.append(("OmniOS packages", rc == 0))
 
@@ -2614,18 +2624,22 @@ def _omnios_needs_root(root: Optional[str]) -> bool:
 
 
 _OMNIOS_PRIVILEGED_CODE = (
-    "import json, sys, tarfile\n"
+    "import json, os, sys, tarfile\n"
     "from pathlib import Path\n"
     "sys.path.insert(0, sys.argv[3])\n"
-    "from omni import omnios\n"
     "payload = json.loads(sys.argv[1])\n"
+    "for env_key, env_val in (payload.get('strict_env') or {}).items():\n"
+    "    if env_key in ('OMNI_REQUIRE_SIGNATURE', 'OMNI_REQUIRE_SHA256'):\n"
+    "        os.environ[env_key] = str(env_val)\n"
+    "from omni import omnios\n"
     "action = sys.argv[2]\n"
     "root = Path(payload.get('root') or '/')\n"
     "try:\n"
     "    if action == 'packages':\n"
     "        rc = omnios.install_packages(payload['names'], root=root, "
     "dry_run=payload.get('dry_run', False), force=payload.get('force', False), "
-    "expected_versions=payload.get('expected_versions'))\n"
+    "expected_versions=payload.get('expected_versions'), "
+    "expected_hashes=payload.get('expected_hashes'))\n"
     "    elif action == 'local':\n"
     "        rc = omnios.install_local_package(Path(payload['path']), root=root, "
     "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
@@ -2656,8 +2670,15 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
     if shutil.which("sudo") is None:
         print("Root privileges or sudo are needed to change the OmniOS system.")
         return 1
-    # Never forward a user-writable pkginfo cache into the root process;
-    # root uses /var/cache/omni/pkginfo-cache.json and verifies ownership.
+    # Forward strict verification flags across sudo (which strips env vars).
+    # Never forward OMNI_ALLOW_UNSIGNED_REPOS or user-writable pkginfo cache paths.
+    strict_env = {
+        key: os.environ[key]
+        for key in ("OMNI_REQUIRE_SIGNATURE", "OMNI_REQUIRE_SHA256")
+        if key in os.environ
+    }
+    if strict_env:
+        payload = {**payload, "strict_env": strict_env}
     proc = subprocess.run(
         [
             "sudo",
@@ -2675,6 +2696,7 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
 def _omnios_install_command(
     names: List[str], *, root: Optional[str] = "/", dry_run: bool = False,
     force: bool = False, expected_versions: Optional[dict[str, str]] = None,
+    expected_hashes: Optional[dict[str, str]] = None,
 ) -> int:
     """Install OmniOS repo packages, using sudo when the live root needs it."""
     if not dry_run and _omnios_needs_root(root):
@@ -2684,6 +2706,8 @@ def _omnios_install_command(
         }
         if expected_versions:
             payload["expected_versions"] = dict(expected_versions)
+        if expected_hashes:
+            payload["expected_hashes"] = dict(expected_hashes)
         return _run_omnios_privileged("packages", payload)
     from pathlib import Path as _P
     from . import omnios
@@ -2692,6 +2716,7 @@ def _omnios_install_command(
         return omnios.install_packages(
             list(names), root=_P(root or "/"), dry_run=dry_run, force=force,
             expected_versions=expected_versions,
+            expected_hashes=expected_hashes,
         )
     except (ValueError, RuntimeError, OSError) as e:
         print(str(e))
