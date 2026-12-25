@@ -19,6 +19,14 @@ jobs:
         run: python -m py_compile omni/*.py
       - name: Run tests
         run: python -m unittest discover -s tests -v
+      - name: Generation upgrade tests (signed manifest must not be skipped)
+        run: |
+          set -o pipefail
+          python -m unittest tests.test_upgrade -v 2>&1 | tee /tmp/test-upgrade.log
+          if grep -q "skipped" /tmp/test-upgrade.log; then
+            echo "upgrade tests were skipped (openssl missing) - refusing to pass CI on a skipped signature check"
+            exit 1
+          fi
       - name: CLI smoke test
         run: python -m omni --help
       - name: Build wheel (verifies packaged data)

@@ -236,3 +236,40 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         data = json.loads(out.getvalue())
         self.assertEqual(data["install_file"], "foo.install")
         self.assertIn("post_install()", data["install_script"])
+
+    def test_execute_upgrade_refuses_manifest_mismatch(self):
+        manifest = {
+            "generation": 1,
+            "omnios_commit": "commit-a",
+            "packages": [
+                {"name": "app", "version": "1.0", "file": "app-1.0.omni", "sha256": "b" * 64}
+            ],
+        }
+        plan = upgrade.plan_upgrade(
+            self.root,
+            manifest,
+            manifest_sha256="c" * 64,
+            repo_url="https://example.invalid/release",
+        )
+        swapped = {**manifest, "omnios_commit": "commit-b"}
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.execute_upgrade(self.root, plan, swapped)
+        self.assertIn("does not match the reviewed upgrade plan", str(ctx.exception))
+        # The mismatch must be caught before any download or backup happens.
+        self.assertFalse((self.root / "var/lib/omni/upgrade-backups").exists())
+
+    def test_rollback_refuses_backup_outside_allowed_dir(self):
+        outsider = self.tmp / "outside-backup"
+        outsider.mkdir()
+        (outsider / "generation.json").write_text(
+            json.dumps({"generation": 0}), encoding="utf-8"
+        )
+        upgrade.save_generation(self.root, {
+            "generation": 1,
+            "omnios_commit": "deadbeef",
+            "backup": str(outsider),
+        })
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.rollback_generation(self.root)
+        self.assertIn("refusing backup outside", str(ctx.exception))
+        self.assertEqual(upgrade.load_generation(self.root)["generation"], 1)
