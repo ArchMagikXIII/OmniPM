@@ -41,6 +41,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Tuple
@@ -502,6 +503,48 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_HASH_CACHE_NAME = ".hashes.json"
+
+
+def _cached_sha256(path: Path) -> str:
+    """SHA256 of a cached package, reusing a size+mtime keyed digest.
+
+    Repo syncs re-verify every cached package; hashing a 175 MB kernel on each
+    run is wasted work when the file has not changed since the last check.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return _sha256_file(path)
+    cache_file = path.parent / _HASH_CACHE_NAME
+    known: Dict[str, object] = {}
+    try:
+        loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            known = loaded
+    except (OSError, ValueError):
+        known = {}
+    entry = known.get(path.name)
+    size, mtime = int(st.st_size), int(st.st_mtime_ns)
+    if (
+        isinstance(entry, list)
+        and len(entry) == 3
+        and entry[0] == size
+        and entry[1] == mtime
+        and isinstance(entry[2], str)
+    ):
+        return entry[2]
+    digest = _sha256_file(path)
+    known[path.name] = [size, mtime, digest]
+    try:
+        tmp = cache_file.with_name(cache_file.name + ".tmp")
+        tmp.write_text(json.dumps(known), encoding="utf-8")
+        os.replace(tmp, cache_file)
+    except OSError:
+        pass
+    return digest
+
+
 def _read_limited(resp: object, max_bytes: int, label: str) -> bytes:
     chunks: List[bytes] = []
     total = 0
@@ -818,11 +861,88 @@ def _verify_cached_repo(root: Path, cache: Path, url: str) -> Tuple[bool, str]:
         if want is None:
             return False, f"cached package {pkg.name} is not in signed index"
         try:
-            if _sha256_file(pkg) != want:
+            if _cached_sha256(pkg) != want:
                 return False, f"cached package {pkg.name} failed SHA256 check"
         except OSError as e:
             return False, f"cannot hash cached package {pkg.name}: {e}"
     return True, "verified"
+
+
+def _download_jobs() -> int:
+    """Worker count for parallel repo downloads (OMNI_DOWNLOAD_JOBS overrides)."""
+    raw = os.environ.get("OMNI_DOWNLOAD_JOBS", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return min(int(raw), 32)
+    return max(1, min(8, os.cpu_count() or 2))
+
+
+def _download_one_package(base_url: str, base: str, dest: Path,
+                          expected_sha: Optional[str],
+                          headers: Dict[str, str]) -> Optional[str]:
+    """Download one repo package into dest atomically (SHA256-verified).
+
+    Returns None on success (or an unchanged 304) and an error string on failure.
+    """
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    try:
+        dl_url = f"{base_url}/{urllib.parse.quote(base, safe='')}"
+        req = urllib.request.Request(dl_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=120) as r:
+            if getattr(r, "status", None) == 304 and dest.is_file():
+                return None
+            with open(tmp, "wb") as f:
+                written = _copy_limited(r, f, _MAX_PACKAGE_BYTES, base)
+        if written == 0:
+            raise OSError(f"empty package file: {base}")
+        if expected_sha is not None:
+            actual_sha = _sha256_file(tmp)
+            if actual_sha != expected_sha:
+                raise ValueError(
+                    f"SHA256 mismatch for {base}: expected {expected_sha}, got {actual_sha}"
+                )
+        os.replace(tmp, dest)
+        return None
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and dest.is_file():
+            return None
+        err: Optional[str] = str(e)
+    except Exception as e:
+        err = str(e)
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    return err or "download failed"
+
+
+def _download_packages(base_url: str,
+                       items: List[Tuple[str, Path, Optional[str], Dict[str, str]]]
+                       ) -> List[Tuple[str, str]]:
+    """Download repo packages concurrently; returns (name, error) for failures."""
+    failures: List[Tuple[str, str]] = []
+    if not items:
+        return failures
+    jobs = min(_download_jobs(), len(items))
+    if jobs <= 1:
+        for base, dest, sha, headers in items:
+            err = _download_one_package(base_url, base, dest, sha, headers)
+            if err:
+                failures.append((base, err))
+        return failures
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {
+            pool.submit(_download_one_package, base_url, base, dest, sha, headers): base
+            for base, dest, sha, headers in items
+        }
+        for fut in as_completed(futures):
+            base = futures[fut]
+            try:
+                err = fut.result()
+            except Exception as e:  # pragma: no cover - defensive
+                err = str(e)
+            if err:
+                failures.append((base, err))
+    return failures
 
 
 def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
@@ -911,14 +1031,14 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
         listed: List[Tuple[str, Path, Optional[str]]] = [
             (base, cache / base, sha) for base, sha in parsed
         ]
-        download_failed = False
+        pending: List[Tuple[str, Path, Optional[str], Dict[str, str]]] = []
         for base, dest, expected_sha in listed:
             need_download = True
             headers = {"User-Agent": "OmniPM"}
             if dest.is_file():
                 if expected_sha is not None:
                     try:
-                        if _sha256_file(dest) == expected_sha:
+                        if _cached_sha256(dest) == expected_sha:
                             need_download = False
                     except OSError:
                         pass
@@ -933,48 +1053,16 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                         need_download = False
             if not need_download:
                 continue
-            tmp = dest.with_suffix(dest.suffix + ".part")
-            try:
-                dl_url = f"{base_url}/{urllib.parse.quote(base, safe='')}"
-                req = urllib.request.Request(dl_url, headers=headers)
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    if getattr(r, "status", None) == 304 and dest.is_file():
-                        continue
-                    with open(tmp, "wb") as f:
-                        written = _copy_limited(r, f, _MAX_PACKAGE_BYTES, base)
-                if written == 0:
-                    raise OSError(f"empty package file: {base}")
-                if expected_sha is not None:
-                    actual_sha = _sha256_file(tmp)
-                    if actual_sha != expected_sha:
-                        raise ValueError(
-                            f"SHA256 mismatch for {base}: expected {expected_sha}, got {actual_sha}"
-                        )
-                os.replace(tmp, dest)
-            except urllib.error.HTTPError as e:
-                if e.code == 304 and dest.is_file():
-                    continue
-                download_failed = True
-                last_error = e
+            pending.append((base, dest, expected_sha, headers))
+        failures = _download_packages(base_url, pending)
+        download_failed = bool(failures)
+        if failures:
+            last_error = failures[0][1]
+            for base, err in failures:
                 print(
-                    f"omni: warning: could not download {base} from {url}: {e}",
+                    f"omni: warning: could not download {base} from {url}: {err}",
                     file=sys.stderr,
                 )
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-            except Exception as e:
-                download_failed = True
-                last_error = e
-                print(
-                    f"omni: warning: could not download {base} from {url}: {e}",
-                    file=sys.stderr,
-                )
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
         if download_failed and not allow_unsigned:
             msg = f"package download/verification failed: {last_error}"
             _record_repo_error(url, msg)

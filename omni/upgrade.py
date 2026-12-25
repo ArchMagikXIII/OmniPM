@@ -17,7 +17,6 @@ import shutil
 import subprocess
 import tempfile
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -498,6 +497,7 @@ def _download_manifest_packages(
     cache.mkdir(parents=True, exist_ok=True)
     base_url = repo_url.rstrip("/")
     downloaded: Dict[str, Path] = {}
+    pending: List[Tuple[str, Path, Optional[str], Dict[str, str]]] = []
     for name, fname, expected_sha in items:
         dest = cache / fname
         if dest.is_file():
@@ -507,27 +507,18 @@ def _download_manifest_packages(
                     continue
             except OSError:
                 pass
-        tmp = dest.with_suffix(dest.suffix + ".part")
-        dl_url = f"{base_url}/{urllib.parse.quote(fname, safe='')}"
-        req = urllib.request.Request(dl_url, headers={"User-Agent": f"OmniPM/{__version__}"})
-        try:
-            with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-                written = omnios._copy_limited(r, f, omnios._MAX_PACKAGE_BYTES, fname)
-            if written == 0:
-                raise ValueError(f"omni: empty download for {fname}")
-            actual = omnios._sha256_file(tmp)
-            if actual != expected_sha:
-                raise ValueError(
-                    f"omni: SHA256 mismatch for {fname}: expected {expected_sha}, got {actual}"
-                )
-            os.replace(tmp, dest)
-            downloaded[name] = dest
-        except Exception:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
+        pending.append((fname, dest, expected_sha, {"User-Agent": f"OmniPM/{__version__}"}))
+    failures = omnios._download_packages(base_url, pending)
+    if failures:
+        fname, err = failures[0]
+        raise ValueError(
+            err if "SHA256 mismatch" in err else f"omni: could not download {fname}: {err}"
+        )
+    by_filename = {fname: name for name, fname, _sha in items}
+    for fname, _dest, _sha, _headers in pending:
+        name = by_filename.get(fname)
+        if name is not None:
+            downloaded[name] = cache / fname
     return downloaded
 
 

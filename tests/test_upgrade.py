@@ -259,6 +259,80 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         # The mismatch must be caught before any download or backup happens.
         self.assertFalse((self.root / "var/lib/omni/upgrade-backups").exists())
 
+    def test_cached_sha256_reuses_digest_until_file_changes(self):
+        pkg = self.tmp / "pkg-1.0.omni"
+        pkg.write_bytes(b"hello")
+        want = hashlib.sha256(b"hello").hexdigest()
+        self.assertEqual(omnios._cached_sha256(pkg), want)
+        self.assertTrue((self.tmp / omnios._HASH_CACHE_NAME).is_file())
+        # Second call must not re-read the file.
+        with mock.patch.object(omnios, "_sha256_file", side_effect=AssertionError("rehashed")):
+            self.assertEqual(omnios._cached_sha256(pkg), want)
+        # A changed file is hashed again.
+        pkg.write_bytes(b"hello world")
+        self.assertEqual(
+            omnios._cached_sha256(pkg), hashlib.sha256(b"hello world").hexdigest()
+        )
+
+    def test_parallel_repo_downloads(self):
+        import time
+
+        cache = self.tmp / "cache"
+        cache.mkdir()
+        payloads = {f"pkg{i}-1.0.omni": f"data-{i}".encode() for i in range(6)}
+        shas = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+
+        class SlowResp:
+            def __init__(self, data):
+                self._buf = io.BytesIO(data)
+
+            def read(self, size=-1):
+                time.sleep(0.15)
+                return self._buf.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            name = url.rsplit("/", 1)[-1]
+            if name in payloads:
+                return SlowResp(payloads[name])
+            raise FileNotFoundError(url)
+
+        items = [
+            (name, cache / name, shas[name], {"User-Agent": "test"}) for name in payloads
+        ]
+        start = time.monotonic()
+        with (
+            mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen),
+            mock.patch.dict(os.environ, {"OMNI_DOWNLOAD_JOBS": "6"}),
+        ):
+            failures = omnios._download_packages("https://repo.example/omni", items)
+        elapsed = time.monotonic() - start
+        self.assertEqual(failures, [])
+        for name, data in payloads.items():
+            self.assertEqual((cache / name).read_bytes(), data)
+        self.assertEqual(list(cache.glob("*.part")), [])
+        # Six 0.15s downloads should overlap: well under the 0.9s serial time.
+        self.assertLess(elapsed, 0.7, f"downloads were not parallel ({elapsed:.2f}s)")
+
+        # A checksum mismatch is reported per package rather than raising.
+        mismatched = [
+            (name, cache / name, "0" * 64, {"User-Agent": "test"})
+            for name in list(payloads)[:1]
+        ]
+        with (
+            mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen),
+            mock.patch.dict(os.environ, {"OMNI_DOWNLOAD_JOBS": "4"}),
+        ):
+            failures = omnios._download_packages("https://repo.example/omni", mismatched)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("SHA256 mismatch", failures[0][1])
+
     def test_unsigned_remote_repo_refusal_hints_remedy(self):
         from urllib.error import HTTPError
 
