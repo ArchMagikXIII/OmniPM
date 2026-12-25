@@ -432,6 +432,44 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             upgrade.generate_release_key(self.root, private_path=junk)
         self.assertIn("not a usable private key", str(ctx.exception))
 
+    def test_upgrade_plan_carries_omnipm_pin_and_pin_helpers(self):
+        pin = "abcdef1234567890"
+        manifest = {
+            "generation": 1,
+            "omnios_commit": "commit-a",
+            "omnipm_pin": pin,
+            "packages": [
+                {"name": "app", "version": "1.0", "file": "app-1.0.omni", "sha256": "b" * 64}
+            ],
+        }
+        plan = upgrade.plan_upgrade(
+            self.root, manifest, manifest_sha256="c" * 64,
+            repo_url="https://example.invalid/release",
+        )
+        self.assertEqual(plan.omnipm_pin, pin)
+        self.assertIn("OmniPM pin: abcdef123456", "\n".join(upgrade.format_upgrade_plan(plan)))
+
+        with mock.patch.object(cli_module, "_omnipm_commit", return_value=pin):
+            self.assertTrue(cli_module._omnipm_pin_satisfied(pin))
+        with mock.patch.object(cli_module, "_omnipm_commit", return_value="0" * 40):
+            self.assertFalse(cli_module._omnipm_pin_satisfied(pin))
+        with mock.patch.object(cli_module, "_omnipm_commit", return_value=None):
+            self.assertFalse(cli_module._omnipm_pin_satisfied(pin))
+        self.assertTrue(cli_module._omnipm_pin_satisfied(""))
+
+        calls = []
+        with mock.patch.object(cli_module, "_pipx_manages_omnipkg", return_value=True), mock.patch.object(
+            cli_module.subprocess, "run",
+            side_effect=lambda cmd, **kw: calls.append(cmd) or mock.Mock(returncode=0),
+        ):
+            rc = cli_module._update_omnipm_to_commit(pin)
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            calls,
+            [["pipx", "install",
+              f"git+https://github.com/ArchMagikXIII/OmniPM.git@{pin}", "--force"]],
+        )
+
     def test_lazy_repo_fetch_downloads_only_needed_packages(self):
         if not shutil.which("openssl"):
             self.skipTest("openssl required")
@@ -698,6 +736,17 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             upgrade.normalize_repo_url("https://repo.example/omni/"),
             "https://repo.example/omni",
         )
+        self.assertEqual(
+            upgrade.normalize_repo_url("https://github.com/o/r/releases/tag/repo"),
+            "https://github.com/o/r/releases/download/repo",
+        )
+        with mock.patch.object(
+            upgrade, "_latest_release_tag", return_value="repo"
+        ):
+            self.assertEqual(
+                upgrade.normalize_repo_url("https://github.com/o/r/releases/latest"),
+                "https://github.com/o/r/releases/download/repo",
+            )
 
         # With no trusted key the error must name the key dir and how to add one.
         with self.assertRaises(ValueError) as ctx:

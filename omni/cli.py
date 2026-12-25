@@ -1905,6 +1905,47 @@ def _remote_main_version() -> Optional[str]:
     return m.group(1).strip() if m else None
 
 
+def _omnipm_commit() -> Optional[str]:
+    """Current OmniPM git commit when running from a checkout, else None."""
+    repo = _source_checkout()
+    if not repo:
+        return None
+    try:
+        cp = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except Exception:
+        return None
+    return cp.stdout.strip() if cp.returncode == 0 else None
+
+
+def _omnipm_pin_satisfied(pin: str) -> bool:
+    """True when the running OmniPM is already the commit the manifest pins."""
+    pin = (pin or "").strip().lower()
+    if not pin:
+        return True
+    commit = (_omnipm_commit() or "").lower()
+    if not commit:
+        return False
+    return commit == pin or commit.startswith(pin)
+
+
+def _update_omnipm_to_commit(pin: str) -> int:
+    """Install the pinned OmniPM commit from GitHub with pipx or pip."""
+    target = f"git+https://github.com/{_SELF_UPDATE_REPO}.git@{pin}"
+    if _pipx_manages_omnipkg():
+        p = subprocess.run(["pipx", "install", target, "--force"], text=True)
+    else:
+        p = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--upgrade", target], text=True
+        )
+    if p.returncode != 0:
+        return p.returncode
+    print(f"OmniPM updated to pinned commit {pin[:12]}.")
+    return 0
+
+
 def _install_from_github_main(version: str) -> int:
     """Install the current GitHub main branch with pipx or pip."""
     pipx_managed = _pipx_manages_omnipkg()
@@ -2485,7 +2526,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             return 1
         normalized = _upgrade.normalize_repo_url(repo_url)
         if normalized != repo_url:
-            print(f"[omni] Using raw content URL for GitHub repo: {normalized}")
+            print(f"[omni] Using GitHub URL: {normalized}")
             repo_url = normalized
         _raw, manifest, digest = _upgrade._fetch_verified_manifest(root, repo_url)
         plan = _upgrade.plan_upgrade(
@@ -2498,6 +2539,20 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
 
     for line in _upgrade.format_upgrade_plan(plan):
         print(line)
+    pin = getattr(plan, "omnipm_pin", "") or ""
+    if pin and not _omnipm_pin_satisfied(pin):
+        if getattr(args, "plan", False):
+            print(
+                f"[omni] OmniPM would be updated to the pinned commit {pin[:12]} "
+                "from GitHub (https://github.com/" + _SELF_UPDATE_REPO + ")."
+            )
+        else:
+            print(f"[omni] Updating OmniPM to the pinned commit {pin[:12]} from GitHub...")
+            if _update_omnipm_to_commit(pin) != 0:
+                print(
+                    "[omni] Could not update OmniPM to the pinned commit; "
+                    "continuing with the current version."
+                )
     if getattr(args, "plan", False):
         return 0
     if not plan.upgrades and not plan.installs and not plan.kernel_change:
@@ -2766,11 +2821,25 @@ def _is_omnios_host(info=None) -> bool:
     try:
         info = info or detect_system()
     except Exception:
-        return False
-    return (
+        info = None
+    if info is not None and (
         getattr(info, "distro_family", "") == "omnios"
         or getattr(info, "primary_manager", "") == "omni"
-    )
+    ):
+        return True
+    # Fall back to OmniOS install markers: a system installed from an OmniOS
+    # image has /etc/omni and the OmniOS package database even when its
+    # os-release does not set ID=omnios.
+    try:
+        from pathlib import Path as _P
+
+        return (
+            _P("/var/lib/omni/installed.json").exists()
+            or _P("/etc/omni/repos.conf").exists()
+            or _P("/etc/omni/generation.json").exists()
+        )
+    except OSError:
+        return False
 
 
 def _omni_native_host() -> bool:

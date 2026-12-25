@@ -50,6 +50,7 @@ class UpgradePlan:
     kernel_change: Optional[Tuple[str, str]] = None
     reboot_reasons: List[str] = field(default_factory=list)
     min_omnipm_version: Optional[str] = None
+    omnipm_pin: str = ""
     download_count: int = 0
     boot_free_bytes: Optional[int] = None
 
@@ -202,14 +203,55 @@ _GITHUB_RAW = "https://raw.githubusercontent.com/{owner}/{repo}/{ref}"
 _KEY_SUFFIX_HINT = ", ".join(sorted(omnios.KEY_SUFFIXES))
 
 
+_GITHUB_RELEASE_TAG_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([^/]+)/([^/]+)/releases/tag/([^/]+)$"
+)
+_GITHUB_RELEASE_LATEST_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([^/]+)/([^/]+)/releases/latest$"
+)
+_GITHUB_RELEASE_DOWNLOAD = "https://github.com/{owner}/{repo}/releases/download/{tag}"
+
+
 def normalize_repo_url(url: str) -> str:
-    """Turn a GitHub page URL into the raw base URL that serves manifest.json."""
+    """Turn a GitHub page URL into a base URL that actually serves manifest.json.
+
+    - ``github.com/<owner>/<repo>[/tree/<ref>]`` -> raw.githubusercontent.com
+    - ``github.com/<owner>/<repo>/releases/tag/<tag>`` (a release *page*,
+      which 404s for asset paths) -> ``.../releases/download/<tag>``
+    - ``github.com/<owner>/<repo>/releases/latest`` -> the latest tag's
+      download base (via the GitHub API when it can be reached)
+    """
     text = (url or "").strip().rstrip("/")
     m = _GITHUB_RE.match(text)
-    if not m:
-        return text
-    owner, repo, ref = m.group(1), m.group(2), m.group(3) or "HEAD"
-    return _GITHUB_RAW.format(owner=owner, repo=repo, ref=ref)
+    if m:
+        owner, repo, ref = m.group(1), m.group(2), m.group(3) or "HEAD"
+        return _GITHUB_RAW.format(owner=owner, repo=repo, ref=ref)
+    m = _GITHUB_RELEASE_TAG_RE.match(text)
+    if m:
+        owner, repo, tag = m.groups()
+        return _GITHUB_RELEASE_DOWNLOAD.format(owner=owner, repo=repo, tag=tag)
+    m = _GITHUB_RELEASE_LATEST_RE.match(text)
+    if m:
+        owner, repo = m.groups()
+        tag = _latest_release_tag(owner, repo)
+        if tag:
+            return _GITHUB_RELEASE_DOWNLOAD.format(owner=owner, repo=repo, tag=tag)
+    return text
+
+
+def _latest_release_tag(owner: str, repo: str) -> Optional[str]:
+    """Tag name of the newest GitHub release for a repository, or None."""
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{owner}/{repo}/releases/latest",
+        headers={"User-Agent": f"OmniPM/{__version__}", "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    tag = str(data.get("tag_name") or "").strip() if isinstance(data, dict) else ""
+    return tag or None
 
 
 def install_trusted_key(root: Path, key_file: Path) -> Path:
@@ -333,10 +375,23 @@ def _fetch_verified_manifest(root: Path, repo_url: str) -> Tuple[bytes, Dict[str
         with urllib.request.urlopen(req, timeout=15) as r:
             manifest_bytes = omnios._read_limited(r, omnios._MAX_INDEX_BYTES, "manifest.json")
     except urllib.error.HTTPError as e:
+        hint = ""
+        if "/releases/tag/" in manifest_url:
+            hint = (
+                " A release *page* (…/releases/tag/<tag>) does not serve assets; use "
+                "…/releases/download/<tag> or …/releases/latest."
+            )
+        elif manifest_url.startswith("https://raw.githubusercontent.com/"):
+            parts = manifest_url.split("/")
+            if len(parts) > 5:
+                hint = (
+                    " A repository checkout has no release manifest; use the published asset "
+                    f"base: https://github.com/{parts[3]}/{parts[4]}/releases/download/<tag>."
+                )
         raise ValueError(
             f"omni: {manifest_url} returned HTTP {e.code} {e.reason}. The --repo URL must be a "
             "release directory that serves manifest.json and a detached signature "
-            f"({', '.join(_MANIFEST_SIG_NAMES)})."
+            f"({', '.join(_MANIFEST_SIG_NAMES)}).{hint}"
         ) from e
     except OSError as e:
         raise ValueError(f"omni: could not fetch {manifest_url}: {e}") from e
@@ -488,6 +543,7 @@ def plan_upgrade(
         kernel_change=kernel_change,
         reboot_reasons=reboot_reasons,
         min_omnipm_version=valid.get("min_omnipm_version"),
+        omnipm_pin=valid.get("omnipm_pin") or "",
         download_count=len(upgrades) + len(installs),
         boot_free_bytes=_boot_free_bytes(root),
     )
@@ -501,6 +557,10 @@ def format_upgrade_plan(plan: UpgradePlan) -> List[str]:
         f"Manifest SHA256: {plan.manifest_sha256}",
         f"Repo: {plan.repo_url}",
     ]
+    if plan.omnipm_pin:
+        lines.append(
+            f"OmniPM pin: {plan.omnipm_pin[:12]} (this generation expects that OmniPM commit)"
+        )
     if plan.upgrades:
         lines.append(f"Package upgrades ({len(plan.upgrades)}):")
         for name, old_ver, new_ver, _f, _s in plan.upgrades[:30]:
