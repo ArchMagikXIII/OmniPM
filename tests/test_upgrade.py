@@ -195,6 +195,47 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             self.assertEqual(rolled["generation"], 0)
             self.assertEqual(omnios.load_db(self.root)["app"]["version"], "1.0")
 
+    def test_sudo_helper_installs_upgrade_key(self):
+        pub = self.tmp / "release.pub"
+        pub.write_text("dummy-key\n", encoding="utf-8")
+        payload = {"root": str(self.root), "path": str(pub)}
+        proc = subprocess.run(
+            [
+                sys.executable, "-c", cli_module._OMNIOS_PRIVILEGED_CODE,
+                json.dumps(payload), "upgrade_key", cli_module._omni_package_parent(),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Installed trusted signing key", proc.stdout)
+        self.assertTrue((self.root / "etc/omni/keys/release.pub").is_file())
+
+    def test_cli_repo_add_list_remove(self):
+        import types
+        from omni import cli as cli_module
+
+        args = types.SimpleNamespace(
+            repo_action="add", target="https://example.invalid/repo",
+            root=str(self.root),
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cli_module.cmd_repo(args), 0)
+        conf = self.root / "etc/omni/repos.conf"
+        self.assertIn("https://example.invalid/repo", conf.read_text(encoding="utf-8"))
+
+        args.repo_action = "list"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cli_module.cmd_repo(args), 0)
+        self.assertIn("https://example.invalid/repo", buf.getvalue())
+
+        args.repo_action = "remove"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cli_module.cmd_repo(args), 0)
+        self.assertNotIn("https://example.invalid/repo", conf.read_text(encoding="utf-8"))
+
     def test_cli_upgrade_refuses_non_omnios_host(self):
         fake_info = SystemInfo(
             distro_family="arch", package_managers=["pacman"], primary_manager="pacman"

@@ -433,7 +433,9 @@ class TestOmniOSInstallFixes(unittest.TestCase):
             mock.patch.object(cli_module.shutil, "which", return_value="/usr/bin/sudo"),
             mock.patch.object(cli_module.subprocess, "run", side_effect=fake_run),
         ):
-            rc = cli_module._omnios_install_command(["tool"], root="/", force=False)
+            rc = cli_module._omnios_install_command(
+                ["tool"], root="/", force=False, allow_replace=True
+            )
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 1)
         cmd = calls[0]
@@ -442,6 +444,7 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         payload = json.loads(cmd[cmd.index("-c") + 2])
         self.assertEqual(payload["names"], ["tool"])
         self.assertEqual(payload["root"], "/")
+        self.assertTrue(payload["allow_replace"])
         self.assertNotIn("pkginfo_cache", payload)
 
     def test_remove_omnios_package(self):
@@ -828,6 +831,7 @@ class TestOmniOSInstallFixes(unittest.TestCase):
             dry_run=False,
             force=False,
             expected_versions={"app": "2.0"},
+            allow_replace=True,
         )
         self.assertIn("[OmniOS packages]", buf.getvalue())
 
@@ -1194,6 +1198,33 @@ class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
         self.assertIn("unowned existing file", str(ctx.exception))
         self.assertEqual(target.read_bytes(), b"system-original")
         self.assertFalse(marker.exists())
+
+    def test_allow_replace_takes_over_owned_and_unowned_files(self):
+        self._make_raw_pkg("owner", "1.0", files={"usr/bin/shared": b"one"})
+        self._make_raw_pkg("taker", "1.0", files={"usr/bin/shared": b"two"})
+        self.assertEqual(omnios.install_packages(["owner"], root=self.root), 0)
+        with self.assertRaises(ValueError):
+            omnios.install_packages(["taker"], root=self.root)
+        self.assertEqual(
+            omnios.install_packages(["taker"], root=self.root, allow_replace=True), 0
+        )
+        shared = self.root / "usr/bin/shared"
+        self.assertEqual(shared.read_bytes(), b"two")
+        db = omnios.load_db(self.root)
+        self.assertNotIn("usr/bin/shared", db["owner"]["files"])
+        self.assertIn("usr/bin/shared", db["taker"]["files"])
+        self.assertEqual(omnios.remove_packages(["owner"], root=self.root), 0)
+        self.assertTrue(shared.exists())
+
+        existing = self.root / "usr/bin/basefile"
+        existing.write_bytes(b"base")
+        self._make_raw_pkg("taker2", "1.0", files={"usr/bin/basefile": b"new"})
+        with self.assertRaises(ValueError):
+            omnios.install_packages(["taker2"], root=self.root)
+        self.assertEqual(
+            omnios.install_packages(["taker2"], root=self.root, allow_replace=True), 0
+        )
+        self.assertEqual(existing.read_bytes(), b"new")
 
     def test_rollback_restores_file_and_removes_created_dirs(self):
         existing = self.root / "usr/bin/shared"

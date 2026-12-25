@@ -2334,6 +2334,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             dry_run=False,
             force=False,
             expected_versions=omnios_expected_versions or None,
+            allow_replace=True,
             **extra_kwargs,
         )
         results.append(("OmniOS packages", rc == 0))
@@ -2379,22 +2380,42 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         )
         return 1
 
+    needs_root = _omnios_needs_root(root)
     try:
         key_file = getattr(args, "key", None)
         if key_file == "":
-            priv, dest = _upgrade.generate_release_key(root)
-            print(f"Generated release signing key:")
-            print(f"  private key: {priv} (keep it secret, mode 0600)")
-            print(f"  public key:  {dest} (installed as a trusted key)")
-            print(f"Sign a release with: openssl dgst -sha256 -sign {priv} -out index.txt.sig index.txt")
+            if needs_root:
+                rc = _run_omnios_privileged("upgrade_keygen", {
+                    "root": str(root),
+                    "private_path": str(_P.cwd() / "omnios-release.pem"),
+                })
+                if rc != 0:
+                    return rc
+            else:
+                priv, dest = _upgrade.generate_release_key(root)
+                print(f"Generated release signing key:")
+                print(f"  private key: {priv} (keep it secret, mode 0600)")
+                print(f"  public key:  {dest} (installed as a trusted key)")
+                print(f"Sign a release with: openssl dgst -sha256 -sign {priv} -out index.txt.sig index.txt")
         elif key_file:
-            dest = _upgrade.install_trusted_key(root, _P(key_file))
-            print(f"Installed trusted signing key: {dest}")
+            if needs_root:
+                rc = _run_omnios_privileged("upgrade_key", {
+                    "root": str(root), "path": str(_P(key_file).resolve()),
+                })
+                if rc != 0:
+                    return rc
+            else:
+                dest = _upgrade.install_trusted_key(root, _P(key_file))
+                print(f"Installed trusted signing key: {dest}")
         if getattr(args, "rollback", False):
+            if needs_root:
+                return _run_omnios_privileged("upgrade_rollback", {"root": str(root)})
             state = _upgrade.rollback_generation(root)
             print(f"Rolled back to generation {state.get('generation')}.")
             return 0
         if getattr(args, "adopt", False):
+            if needs_root:
+                return _run_omnios_privileged("upgrade_adopt", {"root": str(root)})
             state = _upgrade.adopt_current_generation(root)
             print(
                 f"Adopted current OmniOS system as generation {state['generation']} "
@@ -2442,6 +2463,13 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             print("Aborted.")
             return 0
     try:
+        if needs_root:
+            return _run_omnios_privileged("upgrade_apply", {
+                "root": str(root),
+                "repo_url": repo_url,
+                "manifest_sha256": plan.manifest_sha256,
+                "force": bool(getattr(args, "force", False)),
+            })
         state = _upgrade.execute_upgrade(
             root, plan, manifest, force=bool(getattr(args, "force", False))
         )
@@ -2481,13 +2509,22 @@ def cmd_repo(args: argparse.Namespace) -> int:
         print(f"omni repo {action} needs a directory or https:// URL")
         return 1
     try:
+        needs_root = _omnios_needs_root(root)
         if action == "add":
+            if needs_root:
+                return _run_omnios_privileged(
+                    "repo_add", {"root": str(root), "target": target}
+                )
             entry, added = _omnios.add_repo(root, target)
             print(f"Added repo: {entry}" if added else f"Repo already configured: {entry}")
             if not entry.lower().startswith("https://") and not _P(entry).is_dir():
                 print(f"omni: warning: {entry} is not a directory on this host", file=sys.stderr)
             return 0
         if action == "remove":
+            if needs_root:
+                return _run_omnios_privileged(
+                    "repo_remove", {"root": str(root), "target": target}
+                )
             if not _omnios.remove_repo(root, target):
                 print(f"Repo not found in {conf}: {target}")
                 return 1
@@ -2822,50 +2859,120 @@ def _omnios_needs_root(root: Optional[str]) -> bool:
     return str(root or "/").strip() in ("", "/") and os.geteuid() != 0
 
 
-_OMNIOS_PRIVILEGED_CODE = (
-    "import json, os, sys, tarfile\n"
-    "from pathlib import Path\n"
-    "sys.path.insert(0, sys.argv[3])\n"
-    "payload = json.loads(sys.argv[1])\n"
-    "for env_key, env_val in (payload.get('strict_env') or {}).items():\n"
-    "    if env_key in ('OMNI_REQUIRE_SIGNATURE', 'OMNI_REQUIRE_SHA256'):\n"
-    "        os.environ[env_key] = str(env_val)\n"
-    "from omni import omnios\n"
-    "action = sys.argv[2]\n"
-    "root = Path(payload.get('root') or '/')\n"
-    "try:\n"
-    "    if action == 'packages':\n"
-    "        rc = omnios.install_packages(payload['names'], root=root, "
-    "dry_run=payload.get('dry_run', False), force=payload.get('force', False), "
-    "expected_versions=payload.get('expected_versions'), "
-    "expected_hashes=payload.get('expected_hashes'))\n"
-    "    elif action == 'local':\n"
-    "        rc = omnios.install_local_package(Path(payload['path']), root=root, "
-    "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
-    "    elif action == 'locals':\n"
-    "        rc = omnios.install_local_packages([Path(p) for p in payload['paths']], "
-    "root=root, dry_run=payload.get('dry_run', False), "
-    "force=payload.get('force', False), "
-    "allow_missing_deps=payload.get('allow_missing_deps', False))\n"
-    "    elif action == 'remove':\n"
-    "        rc = omnios.remove_packages(payload['names'], root=root, "
-    "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
-    "    else:\n"
-    "        raise SystemExit(2)\n"
-    "except (ValueError, RuntimeError, OSError, KeyError, tarfile.TarError) as e:\n"
-    "    msg = str(e)\n"
-    "    print(msg if msg.startswith('omni:') else f'omni: {msg}', file=sys.stderr)\n"
-    "    rc = 1\n"
-    "try:\n"
-    "    omnios.flush_pkginfo_cache()\n"
-    "except Exception as e:\n"
-    "    print(f'omni: warning: could not save pkginfo cache: {e}', file=sys.stderr)\n"
-    "raise SystemExit(rc)\n"
-)
+_OMNIOS_PRIVILEGED_CODE = r'''
+import json, os, sys, tarfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[3])
+payload = json.loads(sys.argv[1])
+for env_key, env_val in (payload.get("strict_env") or {}).items():
+    if env_key in ("OMNI_REQUIRE_SIGNATURE", "OMNI_REQUIRE_SHA256"):
+        os.environ[env_key] = str(env_val)
+from omni import omnios
+action = sys.argv[2]
+root = Path(payload.get("root") or "/")
+rc = 0
+try:
+    if action == "packages":
+        rc = omnios.install_packages(
+            payload["names"], root=root,
+            dry_run=payload.get("dry_run", False),
+            force=payload.get("force", False),
+            expected_versions=payload.get("expected_versions"),
+            expected_hashes=payload.get("expected_hashes"),
+            allow_replace=payload.get("allow_replace", False),
+        )
+    elif action == "local":
+        rc = omnios.install_local_package(
+            Path(payload["path"]), root=root,
+            dry_run=payload.get("dry_run", False),
+            force=payload.get("force", False),
+            allow_replace=payload.get("allow_replace", False),
+        )
+    elif action == "locals":
+        rc = omnios.install_local_packages(
+            [Path(p) for p in payload["paths"]], root=root,
+            dry_run=payload.get("dry_run", False),
+            force=payload.get("force", False),
+            allow_missing_deps=payload.get("allow_missing_deps", False),
+            allow_replace=payload.get("allow_replace", False),
+        )
+    elif action == "remove":
+        rc = omnios.remove_packages(
+            payload["names"], root=root,
+            dry_run=payload.get("dry_run", False),
+            force=payload.get("force", False),
+        )
+    elif action == "upgrade_key":
+        from omni import upgrade
+        dest = upgrade.install_trusted_key(root, Path(payload["path"]))
+        print(f"Installed trusted signing key: {dest}")
+    elif action == "upgrade_keygen":
+        from omni import upgrade
+        priv, dest = upgrade.generate_release_key(
+            root,
+            private_path=Path(payload["private_path"]) if payload.get("private_path") else None,
+        )
+        uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+        if uid and gid:
+            try:
+                os.chown(priv, int(uid), int(gid))
+            except OSError:
+                pass
+        print("Generated release signing key:")
+        print(f"  private key: {priv} (keep it secret, mode 0600)")
+        print(f"  public key:  {dest} (installed as a trusted key)")
+        print(f"Sign a release with: openssl dgst -sha256 -sign {priv} -out index.txt.sig index.txt")
+    elif action == "upgrade_adopt":
+        from omni import upgrade
+        state = upgrade.adopt_current_generation(root)
+        print(
+            f"Adopted current OmniOS system as generation {state['generation']} "
+            f"(kernel: {state.get('kernel') or 'unknown'})."
+        )
+    elif action == "upgrade_rollback":
+        from omni import upgrade
+        state = upgrade.rollback_generation(root)
+        print(f"Rolled back to generation {state.get('generation')}.")
+    elif action == "upgrade_apply":
+        from omni import upgrade
+        _raw, manifest, digest = upgrade._fetch_verified_manifest(root, payload["repo_url"])
+        if digest != payload["manifest_sha256"]:
+            raise ValueError("omni: manifest changed since the plan; re-run omni upgrade")
+        plan = upgrade.plan_upgrade(
+            root, manifest, manifest_sha256=digest,
+            repo_url=payload["repo_url"], force=payload.get("force", False),
+        )
+        state = upgrade.execute_upgrade(
+            root, plan, manifest, force=payload.get("force", False)
+        )
+        print(f"Upgraded to OmniOS generation {state['generation']} ({state['omnios_commit']}).")
+        if plan.reboot_reasons:
+            print("Reboot recommended: " + ", ".join(plan.reboot_reasons))
+    elif action == "repo_add":
+        entry, added = omnios.add_repo(root, payload["target"])
+        print(f"Added repo: {entry}" if added else f"Repo already configured: {entry}")
+        if not entry.lower().startswith("https://") and not (root / entry.lstrip("/")).is_dir():
+            print(f"omni: warning: {entry} is not a directory on this host", file=sys.stderr)
+    elif action == "repo_remove":
+        if not omnios.remove_repo(root, payload["target"]):
+            raise ValueError(f"Repo not found in {root / omnios.REPOS_CONF}: {payload['target']}")
+        print(f"Removed repo: {payload['target']}")
+    else:
+        raise SystemExit(2)
+except (ValueError, RuntimeError, OSError, KeyError, tarfile.TarError) as e:
+    msg = str(e)
+    print(msg if msg.startswith("omni:") else f"omni: {msg}", file=sys.stderr)
+    rc = 1
+try:
+    omnios.flush_pkginfo_cache()
+except Exception as e:
+    print(f"omni: warning: could not save pkginfo cache: {e}", file=sys.stderr)
+raise SystemExit(rc)
+'''
 
 
 def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
-    """Run an OmniOS install/remove action under sudo on the real root."""
+    """Run an OmniOS system action under sudo on the real root."""
     if shutil.which("sudo") is None:
         print("Root privileges or sudo are needed to change the OmniOS system.")
         return 1
@@ -2895,13 +3002,14 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
 def _omnios_install_command(
     names: List[str], *, root: Optional[str] = "/", dry_run: bool = False,
     force: bool = False, expected_versions: Optional[dict[str, str]] = None,
-    expected_hashes: Optional[dict[str, str]] = None,
+    expected_hashes: Optional[dict[str, str]] = None, allow_replace: bool = False,
 ) -> int:
     """Install OmniOS repo packages, using sudo when the live root needs it."""
     if not dry_run and _omnios_needs_root(root):
         payload: dict[str, Any] = {
             "names": list(names), "root": root or "/",
             "dry_run": dry_run, "force": force,
+            "allow_replace": allow_replace,
         }
         if expected_versions:
             payload["expected_versions"] = dict(expected_versions)
@@ -2916,6 +3024,7 @@ def _omnios_install_command(
             list(names), root=_P(root or "/"), dry_run=dry_run, force=force,
             expected_versions=expected_versions,
             expected_hashes=expected_hashes,
+            allow_replace=allow_replace,
         )
     except (ValueError, RuntimeError, OSError) as e:
         print(str(e))
