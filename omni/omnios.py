@@ -453,6 +453,90 @@ def _remote_cache_dir(root: Path, url: str) -> Path:
     return root / CACHE_REL / _url_key(url)
 
 
+def repo_conf_entries(root: Path = Path("/")) -> List[str]:
+    """Configured OmniOS repo entries (directories and URLs) in file order."""
+    conf = Path(root) / REPOS_CONF
+    if not conf.is_file():
+        return []
+    entries: List[str] = []
+    for raw in conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+        text = raw.strip()
+        if not text or text.startswith("#"):
+            continue
+        if "://" in text:
+            text = text.split()[0]
+        entries.append(text)
+    return entries
+
+
+def _entry_token(line: str) -> str:
+    stripped = line.strip()
+    return stripped.split()[0] if "://" in stripped else stripped
+
+
+def _rewrite_repo_conf(root: Path, lines: List[str]) -> None:
+    conf = Path(root) / REPOS_CONF
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    body = "".join(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
+    tmp = conf.with_name(conf.name + ".tmp")
+    tmp.write_text(body, encoding="utf-8")
+    os.replace(tmp, conf)
+
+
+def add_repo(root: Path, target: str) -> Tuple[str, bool]:
+    """Add a local repo directory or https:// URL to <root>/etc/omni/repos.conf.
+
+    Returns (stored_entry, added).
+    """
+    text = (target or "").strip()
+    if not text:
+        raise ValueError("omni: empty repo target")
+    if "://" in text:
+        entry = text.split()[0]
+        if not entry.lower().startswith("https://"):
+            raise ValueError(f"omni: refusing insecure repo URL (use https://): {entry}")
+    else:
+        if not Path(text).is_absolute():
+            raise ValueError(f"omni: repo directory must be an absolute path: {text}")
+        entry = text
+    if entry in repo_conf_entries(root):
+        return entry, False
+    conf = Path(root) / REPOS_CONF
+    lines = (
+        conf.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if conf.is_file() else []
+    )
+    if not lines:
+        lines = [
+            "# OmniOS package repositories: one directory (or http(s) URL) per line.",
+            "# The live ISO / Calamares installer adds /opt/omnios/repo automatically.",
+        ]
+    lines.append(entry)
+    _rewrite_repo_conf(root, lines)
+    return entry, True
+
+
+def remove_repo(root: Path, target: str) -> bool:
+    """Remove one repo entry from <root>/etc/omni/repos.conf. True when removed."""
+    token = _entry_token(target or "")
+    if not token:
+        return False
+    conf = Path(root) / REPOS_CONF
+    if not conf.is_file():
+        return False
+    kept: List[str] = []
+    removed = False
+    for raw in conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#") and _entry_token(stripped) == token:
+            removed = True
+            continue
+        kept.append(raw)
+    if removed:
+        _rewrite_repo_conf(root, kept)
+    return removed
+
+
 def repo_dirs(root: Path, fetch_remote: bool = True,
               refresh_remote: bool = False) -> List[Path]:
     """Local repo directories from <root>/etc/omni/repos.conf (+ ISO repo)."""
@@ -1816,7 +1900,8 @@ def _is_conffile(rel: str) -> bool:
     return _norm(rel).startswith("etc/")
 
 
-def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False) -> int:
+def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False,
+                  allow_replace: bool = False) -> int:
     _refuse_base_packages(plan)
     db = load_db(root)
     for info in plan:
@@ -1834,6 +1919,22 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
         for owners in file_owners.values():
             if owner in owners:
                 owners.remove(owner)
+
+    def take_over(rel: str, other: str) -> None:
+        """Drop a replaced file from the previous owner's DB entry."""
+        entry = db.get(other)
+        if isinstance(entry, dict):
+            entry["files"] = [
+                f for f in entry.get("files") or []
+                if _norm(str(f)) != rel
+            ]
+            hashes = entry.get("file_hashes")
+            if isinstance(hashes, dict):
+                for key in [k for k in hashes if _norm(str(k)) == rel]:
+                    hashes.pop(key, None)
+        owners = file_owners.get(rel)
+        if owners is not None and other in owners:
+            owners.remove(other)
 
     for owner, entry in db.items():
         if isinstance(entry, dict):
@@ -1913,14 +2014,22 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                     if m.isdir():
                         continue
                     rel = _norm(m.name)
-                    conflicting = next(
-                        (o for o in file_owners.get(rel, []) if o != name), None
-                    )
-                    if conflicting is not None and not force:
-                        raise ValueError(
-                            f"omni: refusing to overwrite {rel} owned by {conflicting} "
-                            "(use --force to override)"
-                        )
+                    conflicting_owners = [
+                        o for o in file_owners.get(rel, []) if o != name
+                    ]
+                    if conflicting_owners:
+                        if not force and not allow_replace:
+                            raise ValueError(
+                                f"omni: refusing to overwrite {rel} owned by "
+                                f"{conflicting_owners[0]} (use --force to override)"
+                            )
+                        for other in conflicting_owners:
+                            print(
+                                f"omni: warning: replacing /{rel} owned by {other} "
+                                f"with {name}-{version}",
+                                file=sys.stderr,
+                            )
+                            take_over(rel, other)
                     dest = root / rel
                     if dest.is_dir() and not dest.is_symlink():
                         raise ValueError(
@@ -1932,9 +2041,15 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         and rel not in old_files
                         and not force
                     ):
-                        raise ValueError(
-                            f"omni: refusing to overwrite unowned existing file {rel} "
-                            "(use --force to override)"
+                        if not allow_replace:
+                            raise ValueError(
+                                f"omni: refusing to overwrite unowned existing file {rel} "
+                                "(use --force to override)"
+                            )
+                        print(
+                            f"omni: warning: replacing existing file /{rel} "
+                            f"with {name}-{version}",
+                            file=sys.stderr,
                         )
                 install_script = _read_install_script(tf)
                 if install_script is not None:
@@ -2120,7 +2235,8 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
 def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False,
                      force: bool = False,
                      expected_versions: Optional[Dict[str, str]] = None,
-                     expected_hashes: Optional[Dict[str, str]] = None) -> int:
+                     expected_hashes: Optional[Dict[str, str]] = None,
+                     allow_replace: bool = False) -> int:
     """Resolve and install packages. Returns a process-style exit code."""
     root = Path(root)
     try:
@@ -2146,11 +2262,12 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
     print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
     if dry_run:
         return 0
-    return _execute_plan(plan, root, force=force)
+    return _execute_plan(plan, root, force=force, allow_replace=allow_replace)
 
 
 def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool = False,
-                          force: bool = False, allow_missing_deps: bool = False) -> int:
+                          force: bool = False, allow_missing_deps: bool = False,
+                          allow_replace: bool = False) -> int:
     """Install an explicit `.omni` file plus its repo dependencies."""
     root = Path(root)
     pkg_path = Path(pkg_path)
@@ -2199,17 +2316,19 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
     print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
     if dry_run:
         return 0
-    return _execute_plan(plan, root, force=force)
+    return _execute_plan(plan, root, force=force, allow_replace=allow_replace)
 
 
 def install_local_packages(pkg_paths: Iterable[Path], root: Path = Path("/"),
                            dry_run: bool = False, force: bool = False,
-                           allow_missing_deps: bool = False) -> int:
+                           allow_missing_deps: bool = False,
+                           allow_replace: bool = False) -> int:
     """Install several `.omni` files in order (dependencies first)."""
     for pkg_path in pkg_paths:
         rc = install_local_package(
             Path(pkg_path), root=root, dry_run=dry_run, force=force,
             allow_missing_deps=allow_missing_deps,
+            allow_replace=allow_replace,
         )
         if rc != 0:
             return rc

@@ -175,13 +175,17 @@ Notes:
 omni update                    # whole-system update (topgrade-style): self, system packages, .pacnew config merge, Flatpak user/system, Snap, pipx, npm globals, tldr, fwupd firmware, micro/OpenCode plugins, Ollama models, converted packages; ends with a per-step summary
 omni self-update               # update Omni itself: git pull for source checkouts, otherwise the newest GitHub release wheel (via pipx or pip)
 omni setup                     # install common build tools for source builds
-omni remove                    # list tracked installs (source builds + converted packages)
+omni remove                    # list tracked installs (source builds + converted packages, and the OmniOS DB on OmniOS)
+omni remove <pkg> --root /target --dry-run  # OmniOS: show an OmniOS-DB removal without doing it
 omni remove -U recent          # remove the last tracked install
 omni versions ripgrep          # list versions across Debian/Arch/Fedora/Void
 omni upgrade --plan            # OmniOS: show the signed generation upgrade plan (no changes)
 omni upgrade --adopt           # OmniOS: record the current install as generation 0
 omni upgrade -y                # OmniOS: apply the signed manifest upgrade to the next generation
 omni upgrade --rollback        # OmniOS: restore the DB and generation marker from the last backup
+omni repo add /opt/omnios/repo     # add a local repo directory (or an https:// repo) to /etc/omni/repos.conf
+omni repo list                     # show configured OmniOS repos with their kind (local/https/insecure)
+omni repo remove /opt/omnios/repo  # drop one repo entry
 omni upgrade --key                # generate a release signing keypair, trust its public half
 omni upgrade --key release.pub --repo https://host/omni  # trust a release key, then plan/fetch from that repo
 omni convert package.deb --install  # convert a .deb into a native Arch package and install it

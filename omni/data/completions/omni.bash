@@ -4,7 +4,7 @@ _omni_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmds="search install translate detect info versions mappings update upgrade remove setup self-update version convert base-provides"
+  cmds="search install translate detect info versions mappings update upgrade repo remove setup self-update version convert base-provides"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
     return 0
@@ -31,6 +31,9 @@ _omni_completions() {
       ;;
     upgrade)
       COMPREPLY=( $(compgen -W "--plan --yes -y --root --repo --key --adopt --rollback --force" -- "${cur}") )
+      ;;
+    repo)
+      COMPREPLY=( $(compgen -W "list add remove --root" -- "${cur}") )
       ;;
   esac
   return 0

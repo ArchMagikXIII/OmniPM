@@ -2454,6 +2454,52 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_repo(args: argparse.Namespace) -> int:
+    """Manage OmniOS package repositories in <root>/etc/omni/repos.conf."""
+    from pathlib import Path as _P
+    from . import omnios as _omnios
+
+    root = _P(getattr(args, "root", None) or "/")
+    action = getattr(args, "repo_action", None) or "list"
+    conf = root / _omnios.REPOS_CONF
+    if action == "list":
+        entries = _omnios.repo_conf_entries(root)
+        if not entries:
+            print(f"No OmniOS repos configured in {conf}.")
+            return 0
+        for entry in entries:
+            if entry.lower().startswith("https://"):
+                kind = "https"
+            elif "://" in entry:
+                kind = "insecure"
+            else:
+                kind = "local"
+            print(f"{kind:<8} {entry}")
+        return 0
+    target = getattr(args, "target", None)
+    if not target:
+        print(f"omni repo {action} needs a directory or https:// URL")
+        return 1
+    try:
+        if action == "add":
+            entry, added = _omnios.add_repo(root, target)
+            print(f"Added repo: {entry}" if added else f"Repo already configured: {entry}")
+            if not entry.lower().startswith("https://") and not _P(entry).is_dir():
+                print(f"omni: warning: {entry} is not a directory on this host", file=sys.stderr)
+            return 0
+        if action == "remove":
+            if not _omnios.remove_repo(root, target):
+                print(f"Repo not found in {conf}: {target}")
+                return 1
+            print(f"Removed repo: {target}")
+            return 0
+    except (ValueError, OSError) as e:
+        print(str(e))
+        return 1
+    print(f"Unknown repo action: {action}")
+    return 1
+
+
 def cmd_self_update(args: argparse.Namespace) -> int:
     """Update Omni itself.
 
@@ -4030,14 +4076,15 @@ def cmd_remove(args: argparse.Namespace) -> int:
             for pkg_name, rec in (data.get("packages") or {}).items():
                 native_pkgs.append((str(pkg_name), str(rec.get("version") or "")))
         omnios_pkgs: List[tuple[str, str]] = []
-        if _is_omnios_host():
+        list_root = getattr(args, "root", None)
+        if _is_omnios_host() or list_root:
             try:
                 from pathlib import Path as _P
                 from . import omnios as _omnios
 
                 omnios_pkgs = [
                     (str(n), str((e or {}).get("version", "")))
-                    for n, e in _omnios.load_db(_P("/")).items()
+                    for n, e in _omnios.load_db(_P(list_root or "/")).items()
                 ]
             except Exception:
                 omnios_pkgs = []
@@ -4056,13 +4103,19 @@ def cmd_remove(args: argparse.Namespace) -> int:
         print("\nUse: omni remove <name>  or  omni remove -U recent")
         return 0
 
-    if target and not recent and _is_omnios_host():
+    remove_root = getattr(args, "root", None)
+    if target and not recent and (_is_omnios_host() or remove_root):
         try:
+            from pathlib import Path as _P
             from . import omnios as _omnios
 
-            if _omnios.is_installed_omnios(target):
+            target_root = _P(remove_root or "/")
+            if _omnios.is_installed_omnios(target, target_root):
                 return _omnios_remove_command(
-                    [target], force=bool(getattr(args, "force", False))
+                    [target],
+                    root=str(target_root),
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                    force=bool(getattr(args, "force", False)),
                 )
         except Exception:
             pass
@@ -4368,11 +4421,22 @@ def build_parser() -> argparse.ArgumentParser:
     ug.add_argument("--force", action="store_true", help="Allow generation downgrade")
     ug.set_defaults(func=cmd_upgrade)
 
+    rp = sub.add_parser("repo", help="Manage OmniOS package repositories (/etc/omni/repos.conf)")
+    rp.add_argument(
+        "repo_action", nargs="?", choices=("list", "add", "remove"), default="list",
+        help="list (default), add or remove a repo entry",
+    )
+    rp.add_argument("target", nargs="?", help="Local repo directory (absolute) or https:// URL")
+    rp.add_argument("--root", help="OmniOS root prefix holding etc/omni/repos.conf")
+    rp.set_defaults(func=cmd_repo)
+
     r = sub.add_parser("remove", help="Remove a tracked source-build or converted package install")
     r.add_argument("name", nargs="?", help="Project or converted package name to remove (or omit to list tracked installs)")
     r.add_argument("-U", "--url", help="Source URL or package name to remove, or 'recent' for the last tracked install")
     r.add_argument("--recent", action="store_true", help="Remove the most recent tracked source install")
     r.add_argument("--force", action="store_true", help="Override OmniOS reverse-dependency removal checks")
+    r.add_argument("--root", help="OmniOS root prefix holding var/lib/omni/installed.json")
+    r.add_argument("--dry-run", action="store_true", help="Show what would be removed without changing anything")
     r.set_defaults(func=cmd_remove)
 
     st = sub.add_parser("setup", help="Install common build tools for source builds (cmake/meson/make/cargo/go/python)")
@@ -4438,6 +4502,8 @@ def _normalize_argv(argv: List[str]) -> List[str]:
         "list": "versions",
         "update": "update",
         "upgrade": "upgrade",
+        "repo": "repo",
+        "repos": "repo",
         "u": "update",
         "remove": "remove",
         "uninstall": "remove",

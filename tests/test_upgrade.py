@@ -259,6 +259,61 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         # The mismatch must be caught before any download or backup happens.
         self.assertFalse((self.root / "var/lib/omni/upgrade-backups").exists())
 
+    def test_repo_command_add_list_remove(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = cli_module.main(["repo", "add", "/srv/local-repo", "--root", str(self.root)])
+        self.assertEqual(rc, 0)
+        self.assertIn("Added repo: /srv/local-repo", out.getvalue())
+        self.assertIn("/srv/local-repo", omnios.repo_conf_entries(self.root))
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = cli_module.main(["repo", "add", "/srv/local-repo", "--root", str(self.root)])
+        self.assertEqual(rc, 0)
+        self.assertIn("already configured", out.getvalue())
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = cli_module.main(
+                ["repo", "add", "http://insecure.example/omni", "--root", str(self.root)]
+            )
+        self.assertEqual(rc, 1)
+        self.assertNotIn("http://insecure.example/omni", omnios.repo_conf_entries(self.root))
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = cli_module.main(["repo", "list", "--root", str(self.root)])
+        self.assertEqual(rc, 0)
+        self.assertIn("local    /srv/local-repo", out.getvalue())
+
+        for expected_rc in (0, 1):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = cli_module.main(
+                    ["repo", "remove", "/srv/local-repo", "--root", str(self.root)]
+                )
+            self.assertEqual(rc, expected_rc)
+        self.assertNotIn("/srv/local-repo", omnios.repo_conf_entries(self.root))
+
+    def test_omni_remove_root_and_dry_run(self):
+        self._make_pkg("systemd", "257.1", {"usr/lib/systemd/systemd": b"s"})
+        (self.root / "etc/omni/repos.conf").write_text(f"{self.repo}\n", encoding="utf-8")
+        self.assertEqual(omnios.install_packages(["systemd"], root=self.root), 0)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = cli_module.main(["remove", "systemd", "--root", str(self.root), "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("systemd", out.getvalue())
+        self.assertIn("systemd", omnios.load_db(self.root))
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = cli_module.main(["remove", "systemd", "--root", str(self.root)])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("systemd", omnios.load_db(self.root))
+
     def test_generate_release_key_installs_public_key(self):
         if not shutil.which("openssl"):
             self.skipTest("openssl required")

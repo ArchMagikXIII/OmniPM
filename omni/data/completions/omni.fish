@@ -1,6 +1,6 @@
 # fish completion for omni
 complete -c omni -f
-complete -c omni -n "__fish_use_subcommand" -a "search install translate detect info versions mappings update upgrade remove setup self-update version convert base-provides" -d "omni command"
+complete -c omni -n "__fish_use_subcommand" -a "search install translate detect info versions mappings update upgrade repo remove setup self-update version convert base-provides" -d "omni command"
 complete -c omni -n "__fish_seen_subcommand_from search" -l local -d "Search local/native package manager"
 complete -c omni -n "__fish_seen_subcommand_from search" -l native -d "Filter to detected native distro"
 complete -c omni -n "__fish_seen_subcommand_from search" -l to -d "Target family"
@@ -11,6 +11,10 @@ complete -c omni -n "__fish_seen_subcommand_from install" -l system -d "System-w
 complete -c omni -n "__fish_seen_subcommand_from translate" -l from -d "Source ecosystem"
 complete -c omni -n "__fish_seen_subcommand_from translate" -l to -d "Target ecosystem"
 complete -c omni -n "__fish_seen_subcommand_from translate" -l profile -a "default dev runtime"
+complete -c omni -n "__fish_seen_subcommand_from repo" -a "list add remove" -d "Repo action"
+complete -c omni -n "__fish_seen_subcommand_from repo" -l root -d "OmniOS root prefix"
+complete -c omni -n "__fish_seen_subcommand_from remove" -l root -d "OmniOS root prefix"
+complete -c omni -n "__fish_seen_subcommand_from remove" -l dry-run -d "Show what would be removed"
 complete -c omni -n "__fish_seen_subcommand_from remove" -s U -l url -d "Remove by URL or recent"
 complete -c omni -n "__fish_seen_subcommand_from install" -l deb -d "Fetch from Debian by name"
 complete -c omni -n "__fish_seen_subcommand_from install" -l rpm -d "Fetch from Fedora by name"

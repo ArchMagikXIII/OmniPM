@@ -603,7 +603,9 @@ def execute_upgrade(
     # the signed manifest itself (never via converted foreign packages).
     pkg_paths = [downloaded[name] for name, _f, _s in needed]
     for path in pkg_paths:
-        rc = omnios.install_local_package(path, root=root, force=False)
+        rc = omnios.install_local_package(
+            path, root=root, force=False, allow_replace=True
+        )
         if rc != 0:
             raise RuntimeError(f"omni: failed installing {path.name} (backup saved at {backup_dir})")
 
