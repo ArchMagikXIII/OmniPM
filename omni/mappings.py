@@ -488,10 +488,6 @@ def find_canonical_detailed(
     return None, "unknown"
 
 
-def find_canonical(mappings: Dict[str, Dict[str, object]], name: str, family: Optional[str] = None) -> Optional[str]:
-    return find_canonical_detailed(mappings, name, family)[0]
-
-
 def _coerce_names(vals: object) -> List[str]:
     if isinstance(vals, list):
         return [str(x) for x in vals if str(x).strip()]

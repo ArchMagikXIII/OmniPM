@@ -5077,22 +5077,6 @@ def _select_arch_helpers(bodies: Dict[str, str], used_text: str) -> str:
     return "\n\n".join(by_name[name] for name in order)
 
 
-def _usable_install_bodies(bodies: Dict[str, str]) -> Tuple[Dict[str, str], List[str]]:
-    """Drop bodies referencing $1/$2 (Arch vs Debian/RPM argument semantics differ)."""
-    usable: Dict[str, str] = {}
-    skipped: List[str] = []
-    for name, body in bodies.items():
-        if name == _ARCH_INSTALL_HELPERS_KEY:
-            continue
-        if not body.strip() or _script_body_is_trivial(body):
-            continue
-        if "$1" in body or "$2" in body:
-            skipped.append(name)
-            continue
-        usable[name] = body
-    return usable, skipped
-
-
 _TEST_EQ1_RE = re.compile(
     r'\[\s*"?\$1"?\s*(?:-eq\s*1|=+\s*"?1"?)\s*\]|\btest\s+"?\$1"?\s+-eq\s+1\b'
 )
@@ -5599,16 +5583,6 @@ _ARCH_TO_DEB_ARCH = {
     "s390x": "s390x",
     "riscv64": "riscv64",
 }
-
-
-def read_arch_package_pkgver(pkg_path: str) -> Optional[str]:
-    """Read the pkgver from an Arch package's .PKGINFO (best-effort)."""
-    code, out, _err = _run_text(["bsdtar", "-xOf", os.path.abspath(pkg_path), ".PKGINFO"])
-    if code != 0 or not out:
-        return None
-    info = _parse_pkginfo(out)
-    ver = str(info.get("pkgver") or "").strip()
-    return ver or None
 
 
 # Known Arch soname majors provided by the mapped provider packages.

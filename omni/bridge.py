@@ -591,21 +591,6 @@ def list_installs() -> list[dict[str, Any]]:
     return installs if isinstance(installs, list) else []
 
 
-def _remove_path(p: str) -> bool:
-    if not p:
-        return False
-    if os.path.islink(p) or os.path.isfile(p):
-        try:
-            os.remove(p)
-            return True
-        except Exception:
-            return False
-    if os.path.isdir(p):
-        shutil.rmtree(p, ignore_errors=True)
-        return True
-    return False
-
-
 def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
     data = _load_manifest()
     installs = list(data.get("installs", []))

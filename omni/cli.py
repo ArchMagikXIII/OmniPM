@@ -4681,7 +4681,7 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--root", help="OmniOS root prefix holding etc/omni/repos.conf")
     rp.set_defaults(func=cmd_repo)
 
-    r = sub.add_parser("remove", help="Remove a tracked source-build or converted package install")
+    r = sub.add_parser("remove", help="Remove a package: OmniOS DB entry, Omni-native record, or tracked source/converted install")
     r.add_argument("name", nargs="?", help="Project or converted package name to remove (or omit to list tracked installs)")
     r.add_argument("-U", "--url", help="Source URL or package name to remove, or 'recent' for the last tracked install")
     r.add_argument("--recent", action="store_true", help="Remove the most recent tracked source install")
@@ -4694,7 +4694,7 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("-y", "--yes", action="store_true", help="Run without prompt")
     st.set_defaults(func=cmd_setup)
 
-    su = sub.add_parser("self-update", help="Update Omni (git pull / GitHub release)")
+    su = sub.add_parser("self-update", help="Update Omni itself (git pull in a checkout, else GitHub release, else main)")
     su.set_defaults(func=cmd_self_update)
 
     cv = sub.add_parser("convert", help="Convert a foreign package (.deb or .rpm -> Arch) into a host-native package")

@@ -116,16 +116,6 @@ def search_projects(term: str, limit: int = 50) -> Dict[str, List[Dict[str, Any]
     return out
 
 
-def project_packages_by_repo(
-    packages: List[Dict[str, Any]],
-    repos: Optional[List[str]] = None,
-) -> List[Dict[str, Any]]:
-    if not repos:
-        return packages
-    repo_set = set(repos)
-    return [p for p in packages if p.get("repo") in repo_set]
-
-
 def summarize_packages(packages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Return a compact summary of package entries."""
     out = []

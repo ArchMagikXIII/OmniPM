@@ -283,6 +283,35 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         self.assertEqual(data["install_file"], "foo.install")
         self.assertIn("post_install()", data["install_script"])
 
+    def test_execute_upgrade_installs_base_package_from_manifest(self):
+        pkg = self._make_pkg("glibc", "2.41", {"usr/lib64/libc.so.6": b"new"})
+        pkg_bytes = pkg.read_bytes()
+        pkg_sha = hashlib.sha256(pkg_bytes).hexdigest()
+        (self.root / "var/lib/omni").mkdir(parents=True, exist_ok=True)
+        (self.root / "var/lib/omni/installed.json").write_text(
+            json.dumps({"glibc": {"version": "2.40", "files": [], "base": True}})
+        )
+        manifest = {
+            "generation": 1,
+            "omnios_commit": "commit-a",
+            "packages": [
+                {"name": "glibc", "version": "2.41", "file": pkg.name, "sha256": pkg_sha}
+            ],
+        }
+        plan = upgrade.plan_upgrade(
+            self.root,
+            manifest,
+            manifest_sha256="c" * 64,
+            repo_url="https://example.invalid/release",
+        )
+        self.assertEqual(len(plan.upgrades), 1)
+        cache = self.root / omnios.CACHE_REL / omnios._url_key(plan.repo_url)
+        cache.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(pkg, cache / pkg.name)
+        state = upgrade.execute_upgrade(self.root, plan, manifest)
+        self.assertEqual(state["generation"], 1)
+        self.assertEqual((self.root / "usr/lib64/libc.so.6").read_bytes(), b"new")
+
     def test_execute_upgrade_refuses_manifest_mismatch(self):
         manifest = {
             "generation": 1,
@@ -724,10 +753,16 @@ class TestConffilesAndUpgrade(unittest.TestCase):
     def test_trusted_key_install_and_manifest_fetch_errors(self):
         from urllib.error import HTTPError
 
-        self.assertEqual(
-            upgrade.normalize_repo_url("https://github.com/ArchMagikXIII/OmniOS"),
-            "https://raw.githubusercontent.com/ArchMagikXIII/OmniOS/HEAD",
-        )
+        with mock.patch.object(upgrade, "_release_with_manifest_tag", return_value=None):
+            self.assertEqual(
+                upgrade.normalize_repo_url("https://github.com/ArchMagikXIII/OmniOS"),
+                "https://raw.githubusercontent.com/ArchMagikXIII/OmniOS/HEAD",
+            )
+        with mock.patch.object(upgrade, "_release_with_manifest_tag", return_value="repo"):
+            self.assertEqual(
+                upgrade.normalize_repo_url("https://github.com/ArchMagikXIII/OmniOS"),
+                "https://github.com/ArchMagikXIII/OmniOS/releases/download/repo",
+            )
         self.assertEqual(
             upgrade.normalize_repo_url("https://github.com/o/r/tree/main"),
             "https://raw.githubusercontent.com/o/r/main",
@@ -746,6 +781,21 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             self.assertEqual(
                 upgrade.normalize_repo_url("https://github.com/o/r/releases/latest"),
                 "https://github.com/o/r/releases/download/repo",
+            )
+        # A plain repo URL resolves to the newest release that ships manifest.json.
+        with mock.patch.object(
+            upgrade, "_release_with_manifest_tag", return_value="repo"
+        ):
+            self.assertEqual(
+                upgrade.normalize_repo_url("https://github.com/o/r"),
+                "https://github.com/o/r/releases/download/repo",
+            )
+        with mock.patch.object(
+            upgrade, "_release_with_manifest_tag", return_value=None
+        ):
+            self.assertEqual(
+                upgrade.normalize_repo_url("https://github.com/o/r"),
+                "https://raw.githubusercontent.com/o/r/HEAD",
             )
 
         # With no trusted key the error must name the key dir and how to add one.

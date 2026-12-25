@@ -38,32 +38,39 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def parse_pkginfo_text(text: str) -> dict:
+    """Parse .PKGINFO text into a dict (depends/provides are repeated keys)."""
+    info: dict = {}
+    for line in text.splitlines():
+        if "=" not in line or line.lstrip().startswith("#"):
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if key in ("depends", "provides"):
+            info.setdefault(key, []).extend(value.split())
+        else:
+            info[key] = value
+    return info
+
+
+def _pkginfo_from_tar(tf) -> dict:
+    for member in tf:
+        if member.name not in (".PKGINFO", "./.PKGINFO"):
+            continue
+        f = tf.extractfile(member)
+        if f is None:
+            return {}
+        return parse_pkginfo_text(f.read().decode("utf-8", "replace"))
+    return {}
+
+
 def read_pkginfo(pkg: Path) -> dict:
     """Best-effort .PKGINFO read from a .omni (gzip/zstd/plain tar)."""
-    info: dict = {}
     try:
         with tarfile.open(pkg, "r|*") as tf:
-            for member in tf:
-                if member.name not in (".PKGINFO", "./.PKGINFO"):
-                    continue
-                f = tf.extractfile(member)
-                if f is None:
-                    break
-                for line in f.read().decode("utf-8", "replace").splitlines():
-                    if "=" not in line or line.lstrip().startswith("#"):
-                        continue
-                    key, _, value = line.partition("=")
-                    key, value = key.strip(), value.strip()
-                    if key == "depends":
-                        info.setdefault("depends", []).extend(value.split())
-                    elif key == "provides":
-                        info.setdefault("provides", []).extend(value.split())
-                    else:
-                        info[key] = value
-                break
+            return _pkginfo_from_tar(tf)
     except (tarfile.TarError, OSError, EOFError):
         return {}
-    return info
 
 
 def _zstd_pkginfo(pkg: Path) -> dict:
@@ -76,30 +83,13 @@ def _zstd_pkginfo(pkg: Path) -> dict:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return {}
-    info: dict = {}
     try:
-        assert proc.stdout is not None
+        if proc.stdout is None:
+            return {}
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-            for member in tf:
-                if member.name not in (".PKGINFO", "./.PKGINFO"):
-                    continue
-                f = tf.extractfile(member)
-                if f is None:
-                    break
-                for line in f.read().decode("utf-8", "replace").splitlines():
-                    if "=" not in line or line.lstrip().startswith("#"):
-                        continue
-                    key, _, value = line.partition("=")
-                    key, value = key.strip(), value.strip()
-                    if key == "depends":
-                        info.setdefault("depends", []).extend(value.split())
-                    elif key == "provides":
-                        info.setdefault("provides", []).extend(value.split())
-                    else:
-                        info[key] = value
-                break
+            return _pkginfo_from_tar(tf)
     except (tarfile.TarError, OSError, EOFError):
-        return info
+        return {}
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -109,7 +99,6 @@ def _zstd_pkginfo(pkg: Path) -> dict:
         except OSError:
             pass
         proc.wait()
-    return info
 
 
 def build_index(repo: Path, with_meta: bool = True) -> int:

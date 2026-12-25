@@ -169,14 +169,6 @@ def family_repo_prefixes(family: str) -> List[str]:
     }.get(family, [])
 
 
-def family_to_repology_repos(family: str) -> List[str]:
-    """Backward-compatible helper returning repo prefixes for a family.
-
-    These are prefixes, not an exhaustive/version-pinned repo list.
-    """
-    return family_repo_prefixes(family)
-
-
 def repo_preference_key(repo: Optional[str], family: str) -> Tuple[int, int, int, str]:
     """Sort key preferring stable releases over unstable/backports/rawhide."""
     r = (repo or "").strip().lower()
