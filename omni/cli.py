@@ -2482,7 +2482,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             return 1
         normalized = _upgrade.normalize_repo_url(repo_url)
         if normalized != repo_url:
-            print(f"[omni] Using raw content URL for GitHub repo: {normalized}")
+            print(f"[omni] Using GitHub URL: {normalized}")
             repo_url = normalized
         _raw, manifest, digest = _upgrade._fetch_verified_manifest(root, repo_url)
         plan = _upgrade.plan_upgrade(
