@@ -566,7 +566,7 @@ def _download_manifest_packages(
         dest = cache / fname
         if dest.is_file():
             try:
-                if omnios._sha256_file(dest) == expected_sha:
+                if omnios._cached_sha256(dest) == expected_sha:
                     downloaded[name] = dest
                     continue
             except OSError:
@@ -607,6 +607,24 @@ def execute_upgrade(
             f"(plan: generation {plan.target_generation} {plan.target_commit}, "
             f"manifest: generation {validated['generation']} {validated['omnios_commit']})"
         )
+    manifest_pkgs = {p["name"]: p for p in validated["packages"]}
+    planned_pkgs = [
+        (name, new, fname, sha) for name, _old, new, fname, sha in plan.upgrades
+    ] + [(name, new, fname, sha) for name, new, fname, sha in plan.installs]
+    for name, new, fname, sha in planned_pkgs:
+        item = manifest_pkgs.get(name)
+        if item is None or (item["version"], item["file"], item["sha256"]) != (new, fname, sha):
+            raise ValueError(
+                "omni: manifest does not match the reviewed upgrade plan "
+                f"(package list changed for {name})"
+            )
+    if plan.kernel_change:
+        kernel = validated.get("kernel") or {}
+        if kernel.get("version") != plan.kernel_change[1]:
+            raise ValueError(
+                "omni: manifest does not match the reviewed upgrade plan "
+                "(kernel changed)"
+            )
     if plan.min_omnipm_version and omnios._ver_key(__version__) < omnios._ver_key(plan.min_omnipm_version):
         raise ValueError(
             f"omni: manifest requires OmniPM >= {plan.min_omnipm_version} (running {__version__})"

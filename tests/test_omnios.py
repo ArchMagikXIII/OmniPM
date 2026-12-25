@@ -1459,6 +1459,16 @@ class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
         with self.assertRaises(ValueError):
             omnios._read_limited(BigResp(), 512, "index.txt")
 
+    def test_parse_index_ignores_duplicate_entries(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            entries = omnios._parse_index_lines(
+                "a" * 64 + "  app-1.0.omni\n" + "b" * 64 + "  app-1.0.omni\n",
+                "https://example.invalid/repo",
+            )
+        self.assertEqual(entries, [("app-1.0.omni", "a" * 64)])
+        self.assertIn("ignoring duplicate repo entry", err.getvalue())
+
     def test_expected_versions_rejects_drift(self):
         self._make_raw_pkg("drift", "3.0", files={"usr/bin/drift": b"3"})
         with self.assertRaises(ValueError) as ctx:

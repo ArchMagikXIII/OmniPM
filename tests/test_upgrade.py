@@ -300,6 +300,31 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         # The mismatch must be caught before any download or backup happens.
         self.assertFalse((self.root / "var/lib/omni/upgrade-backups").exists())
 
+    def test_execute_upgrade_refuses_changed_package_plan(self):
+        manifest = {
+            "generation": 1,
+            "omnios_commit": "commit-a",
+            "packages": [
+                {"name": "app", "version": "1.0", "file": "app-1.0.omni", "sha256": "b" * 64}
+            ],
+        }
+        plan = upgrade.plan_upgrade(
+            self.root,
+            manifest,
+            manifest_sha256="c" * 64,
+            repo_url="https://example.invalid/release",
+        )
+        swapped = {
+            **manifest,
+            "packages": [
+                {"name": "app", "version": "2.0", "file": "app-2.0.omni", "sha256": "d" * 64}
+            ],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.execute_upgrade(self.root, plan, swapped)
+        self.assertIn("package list changed for app", str(ctx.exception))
+        self.assertFalse((self.root / "var/lib/omni/upgrade-backups").exists())
+
     def test_repo_command_add_list_remove(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):

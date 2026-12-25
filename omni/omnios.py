@@ -620,12 +620,21 @@ def _cached_sha256(path: Path) -> str:
         return entry[2]
     digest = _sha256_file(path)
     known[path.name] = [size, mtime, digest]
+    tmp: Optional[Path] = None
     try:
-        tmp = cache_file.with_name(cache_file.name + ".tmp")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=cache_file.name + ".", suffix=".tmp", dir=str(cache_file.parent)
+        )
+        os.close(fd)
+        tmp = Path(tmp_name)
         tmp.write_text(json.dumps(known), encoding="utf-8")
         os.replace(tmp, cache_file)
     except OSError:
-        pass
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     return digest
 
 
@@ -685,6 +694,7 @@ def _parse_index_lines(text: str, url: str) -> List[Tuple[str, Optional[str]]]:
       - ``<file.omni>``
     """
     entries: List[Tuple[str, Optional[str]]] = []
+    seen: set = set()
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -722,6 +732,13 @@ def _parse_index_lines(text: str, url: str) -> List[Tuple[str, Optional[str]]]:
                 file=sys.stderr,
             )
             continue
+        if base in seen:
+            print(
+                f"omni: warning: ignoring duplicate repo entry {base!r} from {url}",
+                file=sys.stderr,
+            )
+            continue
+        seen.add(base)
         entries.append((base, expected_sha))
     return entries
 
@@ -967,13 +984,18 @@ def _download_one_package(base_url: str, base: str, dest: Path,
 
     Returns None on success (or an unchanged 304) and an error string on failure.
     """
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp: Optional[Path] = None
     try:
         dl_url = f"{base_url}/{urllib.parse.quote(base, safe='')}"
         req = urllib.request.Request(dl_url, headers=headers)
         with urllib.request.urlopen(req, timeout=120) as r:
             if getattr(r, "status", None) == 304 and dest.is_file():
                 return None
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=dest.name + ".", suffix=".part", dir=str(dest.parent)
+            )
+            os.close(fd)
+            tmp = Path(tmp_name)
             with open(tmp, "wb") as f:
                 written = _copy_limited(r, f, _MAX_PACKAGE_BYTES, base)
         if written == 0:
@@ -992,10 +1014,11 @@ def _download_one_package(base_url: str, base: str, dest: Path,
         err: Optional[str] = str(e)
     except Exception as e:
         err = str(e)
-    try:
-        tmp.unlink()
-    except OSError:
-        pass
+    if tmp is not None:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
     return err or "download failed"
 
 
