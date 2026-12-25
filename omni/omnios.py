@@ -1729,7 +1729,7 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
             allow_missing: bool = False,
             expected_versions: Optional[Dict[str, str]] = None,
             expected_hashes: Optional[Dict[str, str]] = None,
-            deps_are_top: bool = True) -> List[Dict[str, object]]:
+            deps_are_top: bool = True, allow_base: bool = False) -> List[Dict[str, object]]:
     """Topologically ordered install plan (deps first). Raises KeyError/ValueError."""
     db = load_db(root)
     by_name: Dict[str, Dict[str, object]] = _repo_package_index(root)
@@ -1747,10 +1747,11 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
                 # or stale cache contains a package of that name).
                 seen.add(name)
                 return
-            raise ValueError(
-                f"omni: refusing to install {name}: it is part of the OmniOS "
-                "base system and is not managed by omni"
-            )
+            if not allow_base:
+                raise ValueError(
+                    f"omni: refusing to install {name}: it is part of the OmniOS "
+                    "base system and is not managed by omni (use --allow-base to replace it)"
+                )
         info = by_name.get(name)
         if name in db and name not in chain:
             # Already installed: skip when no repo version exists (base
@@ -2092,11 +2093,14 @@ def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
         )
 
 
-def _refuse_base_packages(plan: List[Dict[str, object]]) -> None:
+def _refuse_base_packages(plan: List[Dict[str, object]],
+                          allow_base: bool = False) -> None:
     """Refuse packages that are (or claim to provide) an OmniOS base package."""
     for info in plan:
         name = _dep_base(info.get("pkgname"))
         if name in BASE_PACKAGES:
+            if allow_base:
+                continue
             raise ValueError(
                 f"omni: refusing to install {name}: it is part of the OmniOS "
                 "base system and is not managed by omni"
@@ -2150,8 +2154,8 @@ def _materialize_plan(plan: List[Dict[str, object]], root: Path) -> int:
 
 
 def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False,
-                  allow_replace: bool = False) -> int:
-    _refuse_base_packages(plan)
+                  allow_replace: bool = False, allow_base: bool = False) -> int:
+    _refuse_base_packages(plan, allow_base=allow_base)
     if _materialize_plan(plan, root) != 0:
         return 1
     db = load_db(root)
@@ -2195,6 +2199,9 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
         pkg = Path(str(info["file"]))
         name = str(info["pkgname"])
         version = str(info.get("pkgver", ""))
+        # A base-system package replaces files that the base seed did not track.
+        replacing_base = bool(allow_base and _dep_base(name) in BASE_PACKAGES)
+        may_replace = bool(force or allow_replace or replacing_base)
         upgrading = name in db
         old_entry = db.get(name)
         old_files = {
@@ -2269,7 +2276,7 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         o for o in file_owners.get(rel, []) if o != name
                     ]
                     if conflicting_owners:
-                        if not force and not allow_replace:
+                        if not may_replace:
                             raise ValueError(
                                 f"omni: refusing to overwrite {rel} owned by "
                                 f"{conflicting_owners[0]} (use --force to override)"
@@ -2290,13 +2297,18 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                     if (
                         (dest.is_symlink() or dest.exists())
                         and rel not in old_files
+                        and not may_replace
+                    ):
+                        raise ValueError(
+                            f"omni: refusing to overwrite unowned existing file {rel} "
+                            "(use --force to override)"
+                        )
+                    if (
+                        (dest.is_symlink() or dest.exists())
+                        and rel not in old_files
+                        and may_replace
                         and not force
                     ):
-                        if not allow_replace:
-                            raise ValueError(
-                                f"omni: refusing to overwrite unowned existing file {rel} "
-                                "(use --force to override)"
-                            )
                         print(
                             f"omni: warning: replacing existing file /{rel} "
                             f"with {name}-{version}",
@@ -2487,7 +2499,7 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
                      force: bool = False,
                      expected_versions: Optional[Dict[str, str]] = None,
                      expected_hashes: Optional[Dict[str, str]] = None,
-                     allow_replace: bool = False) -> int:
+                     allow_replace: bool = False, allow_base: bool = False) -> int:
     """Resolve and install packages. Returns a process-style exit code."""
     root = Path(root)
     try:
@@ -2495,6 +2507,7 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
             names, root, force=force,
             expected_versions=expected_versions,
             expected_hashes=expected_hashes,
+            allow_base=allow_base,
         )
     except KeyError as e:
         print(str(e))
@@ -2509,16 +2522,17 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
     if not plan:
         print("omni: nothing to do (all requested packages already installed)")
         return 0
-    _refuse_base_packages(plan)
+    _refuse_base_packages(plan, allow_base=allow_base)
     print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
     if dry_run:
         return 0
-    return _execute_plan(plan, root, force=force, allow_replace=allow_replace)
+    return _execute_plan(plan, root, force=force, allow_replace=allow_replace,
+                         allow_base=allow_base)
 
 
 def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool = False,
                           force: bool = False, allow_missing_deps: bool = False,
-                          allow_replace: bool = False) -> int:
+                          allow_replace: bool = False, allow_base: bool = False) -> int:
     """Install an explicit `.omni` file plus its repo dependencies."""
     root = Path(root)
     pkg_path = Path(pkg_path)
@@ -2563,23 +2577,25 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
     info["file"] = str(pkg_path)
     info["repo"] = str(pkg_path.parent)
     plan = dep_plan + [info]
-    _refuse_base_packages(plan)
+    _refuse_base_packages(plan, allow_base=allow_base)
     print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
     if dry_run:
         return 0
-    return _execute_plan(plan, root, force=force, allow_replace=allow_replace)
+    return _execute_plan(plan, root, force=force, allow_replace=allow_replace,
+                         allow_base=allow_base)
 
 
 def install_local_packages(pkg_paths: Iterable[Path], root: Path = Path("/"),
                            dry_run: bool = False, force: bool = False,
                            allow_missing_deps: bool = False,
-                           allow_replace: bool = False) -> int:
+                           allow_replace: bool = False,
+                           allow_base: bool = False) -> int:
     """Install several `.omni` files in order (dependencies first)."""
     for pkg_path in pkg_paths:
         rc = install_local_package(
             Path(pkg_path), root=root, dry_run=dry_run, force=force,
             allow_missing_deps=allow_missing_deps,
-            allow_replace=allow_replace,
+            allow_replace=allow_replace, allow_base=allow_base,
         )
         if rc != 0:
             return rc

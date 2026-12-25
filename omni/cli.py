@@ -847,6 +847,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             dry_run=bool(args.dry_run),
             force=bool(getattr(args, "force", False)),
             yes=bool(args.yes),
+            allow_base=bool(getattr(args, "allow_base", False)),
         )
 
     # OmniOS native install: omni itself is the package manager there
@@ -888,6 +889,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                     root=install_root,
                     dry_run=bool(args.dry_run),
                     force=bool(getattr(args, "force", False)),
+                    allow_base=bool(getattr(args, "allow_base", False)),
                 )
         # Not in OmniOS repos: warn when repo files exist but cannot be read.
         try:
@@ -2374,6 +2376,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             force=False,
             expected_versions=omnios_expected_versions or None,
             allow_replace=True,
+            allow_base=True,
             **extra_kwargs,
         )
         results.append(("OmniOS packages", rc == 0))
@@ -2933,6 +2936,7 @@ try:
             expected_versions=payload.get("expected_versions"),
             expected_hashes=payload.get("expected_hashes"),
             allow_replace=payload.get("allow_replace", False),
+            allow_base=payload.get("allow_base", False),
         )
     elif action == "local":
         rc = omnios.install_local_package(
@@ -2940,6 +2944,7 @@ try:
             dry_run=payload.get("dry_run", False),
             force=payload.get("force", False),
             allow_replace=payload.get("allow_replace", False),
+            allow_base=payload.get("allow_base", False),
         )
     elif action == "locals":
         rc = omnios.install_local_packages(
@@ -2948,6 +2953,7 @@ try:
             force=payload.get("force", False),
             allow_missing_deps=payload.get("allow_missing_deps", False),
             allow_replace=payload.get("allow_replace", False),
+            allow_base=payload.get("allow_base", False),
         )
     elif action == "remove":
         rc = omnios.remove_packages(
@@ -3059,13 +3065,14 @@ def _omnios_install_command(
     names: List[str], *, root: Optional[str] = "/", dry_run: bool = False,
     force: bool = False, expected_versions: Optional[dict[str, str]] = None,
     expected_hashes: Optional[dict[str, str]] = None, allow_replace: bool = False,
+    allow_base: bool = False,
 ) -> int:
     """Install OmniOS repo packages, using sudo when the live root needs it."""
     if not dry_run and _omnios_needs_root(root):
         payload: dict[str, Any] = {
             "names": list(names), "root": root or "/",
             "dry_run": dry_run, "force": force,
-            "allow_replace": allow_replace,
+            "allow_replace": allow_replace, "allow_base": allow_base,
         }
         if expected_versions:
             payload["expected_versions"] = dict(expected_versions)
@@ -3080,7 +3087,7 @@ def _omnios_install_command(
             list(names), root=_P(root or "/"), dry_run=dry_run, force=force,
             expected_versions=expected_versions,
             expected_hashes=expected_hashes,
-            allow_replace=allow_replace,
+            allow_replace=allow_replace, allow_base=allow_base,
         )
     except (ValueError, RuntimeError, OSError) as e:
         print(str(e))
@@ -3088,20 +3095,23 @@ def _omnios_install_command(
 
 
 def _omnios_install_local_command(
-    pkg_path: str, *, root: Optional[str] = "/", dry_run: bool = False, force: bool = False
+    pkg_path: str, *, root: Optional[str] = "/", dry_run: bool = False, force: bool = False,
+    allow_base: bool = False,
 ) -> int:
     """Install one .omni file, using sudo when the live root needs it."""
     if not dry_run and _omnios_needs_root(root):
         return _run_omnios_privileged(
             "local",
-            {"path": str(pkg_path), "root": root or "/", "dry_run": dry_run, "force": force},
+            {"path": str(pkg_path), "root": root or "/", "dry_run": dry_run,
+             "force": force, "allow_base": allow_base},
         )
     from pathlib import Path as _P
     from . import omnios
 
     try:
         return omnios.install_local_package(
-            _P(pkg_path), root=_P(root or "/"), dry_run=dry_run, force=force
+            _P(pkg_path), root=_P(root or "/"), dry_run=dry_run, force=force,
+            allow_base=allow_base,
         )
     except (ValueError, RuntimeError, OSError) as e:
         print(str(e))
@@ -3111,6 +3121,7 @@ def _omnios_install_local_command(
 def _omnios_install_local_files_command(
     pkg_paths: List[str], *, root: Optional[str] = "/", dry_run: bool = False,
     force: bool = False, allow_missing_deps: bool = False,
+    allow_base: bool = False,
 ) -> int:
     """Install several .omni files in order, using sudo when the live root needs it."""
     paths = [str(p) for p in pkg_paths]
@@ -3120,6 +3131,7 @@ def _omnios_install_local_files_command(
             {
                 "paths": paths, "root": root or "/", "dry_run": dry_run,
                 "force": force, "allow_missing_deps": allow_missing_deps,
+                "allow_base": allow_base,
             },
         )
     from pathlib import Path as _P
@@ -3129,6 +3141,7 @@ def _omnios_install_local_files_command(
         return omnios.install_local_packages(
             [_P(p) for p in paths], root=_P(root or "/"), dry_run=dry_run,
             force=force, allow_missing_deps=allow_missing_deps,
+            allow_base=allow_base,
         )
     except (ValueError, RuntimeError, OSError) as e:
         print(str(e))
@@ -3181,6 +3194,7 @@ def _install_omnios_package_file(
     dry_run: bool = False,
     force: bool = False,
     yes: bool = False,
+    allow_base: bool = False,
 ) -> int:
     """Install a local (or https) OmniOS `.omni` file with the OmniOS DB."""
     if not _omnios_install_target_allowed(root):
@@ -3202,7 +3216,8 @@ def _install_omnios_package_file(
             print(f"Download failed: {e}")
             return 1
     return _omnios_install_local_command(
-        str(pkg_path), root=root or "/", dry_run=dry_run, force=force
+        str(pkg_path), root=root or "/", dry_run=dry_run, force=force,
+        allow_base=allow_base,
     )
 
 
@@ -4094,6 +4109,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     dry_run=False,
                     force=bool(getattr(args, "force", False)),
                     yes=True,
+                    allow_base=bool(getattr(args, "allow_base", False)),
                 )
             print("Source is already an OmniOS package; no conversion needed.")
             return 0
@@ -4551,6 +4567,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--dry-run", action="store_true", help="Show what would be installed without executing")
     i.add_argument("-y", "--yes", action="store_true", help="Do not prompt before installing")
     i.add_argument("--force", action="store_true", help="Reinstall on OmniOS, or install Omni-native packages even when dependencies are missing (does not bypass conflicts)")
+    i.add_argument("--allow-base", action="store_true", help="Allow an explicit install to replace or update an OmniOS base package (glibc, glibc-common, filesystem)")
     i.set_defaults(func=cmd_install)
 
     info = sub.add_parser("info", help="Show cross-distro package info for a project")

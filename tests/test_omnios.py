@@ -566,6 +566,43 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         self.assertFalse((self.root / "usr/lib64/libc.so.6").exists())
         self.assertEqual(omnios.load_db(self.root), {})
 
+    def test_base_package_install_allowed_with_allow_base(self):
+        _make_pkg(self.repo, "glibc", "2.44-1", files={"usr/lib64/libc.so.6": b"good"})
+        libc = self.root / "usr/lib64/libc.so.6"
+        libc.parent.mkdir(parents=True, exist_ok=True)
+        libc.write_bytes(b"old-base")
+        self.assertEqual(
+            omnios.install_packages(["glibc"], root=self.root, allow_base=True), 0
+        )
+        self.assertEqual(libc.read_bytes(), b"good")
+        self.assertEqual(omnios.load_db(self.root)["glibc"]["version"], "2.44-1")
+
+    def test_allow_base_still_refuses_provides_spoofing(self):
+        _make_pkg(
+            self.repo, "fakelibc", "1.0", provides=["glibc=2.44"],
+            files={"usr/lib/fakelibc.so": b"bad"},
+        )
+        with self.assertRaises(ValueError) as ctx:
+            omnios.install_packages(["fakelibc"], root=self.root, allow_base=True)
+        self.assertIn("provides OmniOS base system package glibc", str(ctx.exception))
+        self.assertFalse((self.root / "usr/lib/fakelibc.so").exists())
+
+    def test_local_base_package_allowed_with_allow_base(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd required")
+        stage = self.tmp / "stage-glibc"
+        (stage / "usr/lib64").mkdir(parents=True)
+        (stage / "usr/lib64/libc.so.6").write_bytes(b"new-libc")
+        pkg = Path(omnios.build_omnios_package(
+            stage, self.tmp / "out-glibc", name="glibc", version="2.44-1",
+        ))
+        self.assertEqual(
+            omnios.install_local_package(pkg, root=self.root, allow_base=True), 0
+        )
+        self.assertEqual(
+            (self.root / "usr/lib64/libc.so.6").read_bytes(), b"new-libc"
+        )
+
     def test_base_dependency_is_provided_by_base_system(self):
         _make_pkg(self.repo, "tool", "1.0", depends=["glibc", "filesystem"],
                   files={"usr/bin/tool": b"x"})
@@ -832,6 +869,7 @@ class TestOmniOSInstallFixes(unittest.TestCase):
             force=False,
             expected_versions={"app": "2.0"},
             allow_replace=True,
+            allow_base=True,
         )
         self.assertIn("[OmniOS packages]", buf.getvalue())
 

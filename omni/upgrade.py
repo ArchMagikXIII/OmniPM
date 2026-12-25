@@ -638,12 +638,12 @@ def execute_upgrade(
     current = load_generation(root)
     backup_dir = _backup_state(root, current)
 
-    # Apply non-base packages in manifest order; base packages only come from
-    # the signed manifest itself (never via converted foreign packages).
+    # Apply packages in manifest order; base packages only come from the
+    # signed manifest itself (never via converted foreign packages).
     pkg_paths = [downloaded[name] for name, _f, _s in needed]
     for path in pkg_paths:
         rc = omnios.install_local_package(
-            path, root=root, force=False, allow_replace=True
+            path, root=root, force=False, allow_replace=True, allow_base=True
         )
         if rc != 0:
             raise RuntimeError(f"omni: failed installing {path.name} (backup saved at {backup_dir})")
