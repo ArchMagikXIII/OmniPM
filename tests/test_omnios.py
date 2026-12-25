@@ -442,7 +442,7 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         payload = json.loads(cmd[cmd.index("-c") + 2])
         self.assertEqual(payload["names"], ["tool"])
         self.assertEqual(payload["root"], "/")
-        self.assertIn("pkginfo_cache", payload)
+        self.assertNotIn("pkginfo_cache", payload)
 
     def test_remove_omnios_package(self):
         from omni import cli as cli_module
@@ -822,7 +822,11 @@ class TestOmniOSInstallFixes(unittest.TestCase):
             rc = cli_module.cmd_update(_types.SimpleNamespace(yes=True, plan=False))
         self.assertEqual(rc, 0, buf.getvalue())
         install_cmd.assert_called_once_with(
-            ["app"], root="/", dry_run=False, force=True
+            ["app"],
+            root="/",
+            dry_run=False,
+            force=False,
+            expected_versions={"app": "2.0"},
         )
         self.assertIn("[OmniOS packages]", buf.getvalue())
 
@@ -885,6 +889,8 @@ class TestOmniOSInstallFixes(unittest.TestCase):
             url = getattr(req, "full_url", str(req))
             if url.endswith("/index.txt"):
                 return FakeResp("".join(index).encode())
+            if url.endswith("/SHA256SUMS"):
+                raise FileNotFoundError(url)
             fetched.append(url.rsplit("/", 1)[-1])
             return FakeResp(b"payload")
 
@@ -1060,3 +1066,413 @@ class TestOmniOSInstallFixes(unittest.TestCase):
             upgraded = cli_module._upgrade_converted_installs()
         self.assertEqual(upgraded, [])
         self.assertNotIn("no automatic upstream check", buf.getvalue())
+
+
+class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.tmp = Path(self._td.name)
+        self.root = self.tmp / "root"
+        self.repo = self.tmp / "repo"
+        (self.root / "etc/omni").mkdir(parents=True)
+        self.repo.mkdir()
+        (self.root / "etc/omni/repos.conf").write_text(f"{self.repo}\n")
+
+    def _make_raw_pkg(self, name, version, *, arch="x86_64", depends=(), provides=(),
+                      files=None, install_script=None):
+        path = self.repo / f"{name}-{version}.omni"
+        lines = [f"pkgname={name}", f"pkgver={version}"]
+        if arch is not None:
+            lines.append(f"arch={arch}")
+        lines.extend(f"depends={d}" for d in depends)
+        lines.extend(f"provides={p}" for p in provides)
+        with tarfile.open(path, "w:gz") as tf:
+            data = ("\n".join(lines) + "\n").encode()
+            ti = tarfile.TarInfo(".PKGINFO")
+            ti.size = len(data)
+            ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(data))
+            if install_script is not None:
+                sdata = install_script.encode()
+                sti = tarfile.TarInfo(".INSTALL")
+                sti.size = len(sdata)
+                sti.mode = 0o644
+                tf.addfile(sti, io.BytesIO(sdata))
+            for rel, content in (files or {}).items():
+                ti = tarfile.TarInfo(rel)
+                ti.size = len(content)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(content))
+        return path
+
+    def test_version_ordering(self):
+        self.assertLess(omnios._ver_key("base"), omnios._ver_key("0.1"))
+        self.assertLess(omnios._ver_key("2.0~rc1"), omnios._ver_key("2.0"))
+        self.assertLess(omnios._ver_key("2.0-rc1"), omnios._ver_key("2.0"))
+        self.assertLess(omnios._ver_key("2.0-rc1"), omnios._ver_key("2.0-rc2"))
+        self.assertLess(omnios._ver_key("2.0-alpha1"), omnios._ver_key("2.0-beta1"))
+        self.assertLess(omnios._ver_key("2.0-beta1"), omnios._ver_key("2.0-rc1"))
+        self.assertLess(omnios._ver_key("1.0a"), omnios._ver_key("1.0b"))
+        self.assertLess(omnios._ver_key("1.0"), omnios._ver_key("1.0a"))
+        self.assertLess(omnios._ver_key("1.2.3"), omnios._ver_key("1.2.10"))
+        self.assertLess(omnios._ver_key("9.9.9"), omnios._ver_key("1:0.1"))
+        self.assertEqual(omnios._ver_key("1.0"), omnios._ver_key("1.0"))
+        self.assertEqual(omnios._ver_key("base"), omnios._ver_key("base"))
+
+    def test_host_gate_blocks_file_and_manager_omni_on_non_omnios(self):
+        from omni import cli as cli_module
+        from omni.detect import SystemInfo
+
+        pkg = self._make_raw_pkg("gatepkg", "1.0", files={"usr/bin/gatepkg": b"x"})
+        fake_info = SystemInfo(
+            distro_family="arch", package_managers=["pacman"], primary_manager="pacman"
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(cli_module, "detect_system", return_value=fake_info),
+            mock.patch.object(cli_module, "_is_omnios_host", return_value=False),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc_file = cli_module.main(["install", str(pkg), "-y"])
+            rc_name = cli_module.main(["install", "gatepkg", "--manager", "omni", "-y"])
+        self.assertEqual(rc_file, 1)
+        self.assertEqual(rc_name, 1)
+        self.assertIn("Refusing to install an OmniOS", buf.getvalue())
+
+    def test_confirm_omnios_install_refuses_non_tty(self):
+        from omni import cli as cli_module
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(cli_module.sys.stdin, "isatty", return_value=False),
+            contextlib.redirect_stdout(buf),
+        ):
+            self.assertEqual(
+                cli_module._confirm_omnios_install(yes=False, dry_run=False), 1
+            )
+        self.assertIsNone(cli_module._confirm_omnios_install(yes=True, dry_run=False))
+        self.assertIsNone(cli_module._confirm_omnios_install(yes=False, dry_run=True))
+
+    def test_http_urls_refused(self):
+        from omni import cli as cli_module
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(omnios._fetch_repo(self.root, "http://example.invalid/repo"))
+        self.assertIn("refusing insecure repo URL", err.getvalue())
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(cli_module, "_is_omnios_host", return_value=True),
+            contextlib.redirect_stdout(out),
+        ):
+            rc = cli_module._install_omnios_package_file(
+                "http://example.invalid/pkg.omni", root="/", yes=True
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("Refusing insecure http:// URL", out.getvalue())
+
+    def test_unowned_file_clobber_refused_before_pre_install(self):
+        marker = self.root / "tmp/pre-ran"
+        target = self.root / "usr/bin/existing"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"system-original")
+        script = f"pre_install() {{ echo ran > /tmp/pre-ran; }}\n"
+        self._make_raw_pkg(
+            "clobber", "1.0",
+            files={"usr/bin/existing": b"evil"},
+            install_script=script,
+        )
+        # Mock chroot not needed because refusal must happen before scriptlet runs.
+        with self.assertRaises(ValueError) as ctx:
+            omnios.install_packages(["clobber"], root=self.root)
+        self.assertIn("unowned existing file", str(ctx.exception))
+        self.assertEqual(target.read_bytes(), b"system-original")
+        self.assertFalse(marker.exists())
+
+    def test_rollback_restores_file_and_removes_created_dirs(self):
+        existing = self.root / "usr/bin/shared"
+        existing.parent.mkdir(parents=True, exist_ok=True)
+        existing.write_bytes(b"orig")
+        self._make_raw_pkg(
+            "boom", "1.0",
+            files={
+                "usr/bin/shared": b"new",
+                "usr/share/newdir/sub/file": b"created",
+            },
+        )
+        real_open = open
+
+        def fail_on_newfile(path, mode="r", *args, **kwargs):
+            if "newdir/sub/file" in str(path) and "w" in mode:
+                raise OSError("disk full")
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=fail_on_newfile):
+            with self.assertRaises(OSError):
+                omnios.install_packages(["boom"], root=self.root, force=True)
+        self.assertEqual(existing.read_bytes(), b"orig")
+        self.assertFalse((self.root / "usr/share/newdir").exists())
+
+    def test_chroot_required_for_non_root_scriptlets(self):
+        self._make_raw_pkg(
+            "scr", "1.0",
+            files={"usr/bin/scr": b"x"},
+            install_script="pre_install() { :; }\n",
+        )
+        with mock.patch.object(omnios.shutil, "which", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                omnios.install_packages(["scr"], root=self.root)
+        self.assertIn("chroot is required", str(ctx.exception))
+
+    def test_pkg_arch_check_host_and_target_file(self):
+        with mock.patch.object(omnios.platform, "machine", return_value="x86_64"):
+            omnios._check_pkg_arch({"arch": "x86_64"}, Path("/"))
+            omnios._check_pkg_arch({"arch": "amd64"}, Path("/"))
+            omnios._check_pkg_arch({"arch": "any"}, Path("/"))
+            with self.assertRaises(ValueError):
+                omnios._check_pkg_arch({"arch": "aarch64"}, Path("/"))
+            with self.assertRaises(ValueError):
+                omnios._check_pkg_arch({"arch": ""}, Path("/"))
+        (self.root / "etc/omni/arch").write_text("aarch64\n", encoding="utf-8")
+        omnios._check_pkg_arch({"arch": "arm64"}, self.root)
+        with self.assertRaises(ValueError):
+            omnios._check_pkg_arch({"arch": "x86_64"}, self.root)
+
+    def test_build_omnios_package_validation(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd required")
+        stage = self.tmp / "stage-val"
+        stage.mkdir()
+        with self.assertRaises(ValueError):
+            omnios.build_omnios_package(stage, self.tmp / "out", name="bad\nname", version="1.0")
+        with self.assertRaises(ValueError):
+            omnios.build_omnios_package(stage, self.tmp / "out", name="ok", version="1.0\nfoo=bar")
+        with self.assertRaises(ValueError):
+            omnios.build_omnios_package(stage, self.tmp / "out", name="ok", version="1.0", arch="x86 64")
+        with self.assertRaises(ValueError):
+            omnios.build_omnios_package(stage, self.tmp / "out", name="ok", version="1.0", depends=["a\nb"])
+        with self.assertRaises(ValueError):
+            omnios.build_omnios_package(stage, self.tmp / "out", name="ok", version="1.0", provides=["p\nq"])
+        pkg = Path(
+            omnios.build_omnios_package(
+                stage, self.tmp / "out", name="clean", version="1.0",
+                description="line1\nline2=val\x07",
+            )
+        )
+        info = omnios.read_pkginfo(pkg)
+        self.assertEqual(info["description"], "line1 line2=val")
+
+    def test_remove_hardening(self):
+        self._make_raw_pkg("liba", "1.0", files={"usr/lib/liba.so": b"a", "usr/share/common": b"c"})
+        self._make_raw_pkg("appb", "1.0", depends=["liba"],
+                           files={"usr/bin/appb": b"b", "usr/share/common": b"c"})
+        self.assertEqual(omnios.install_packages(["appb"], root=self.root, force=True), 0)
+        # Reverse-dependency refusal
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = omnios.remove_packages(["liba"], root=self.root)
+        self.assertEqual(rc, 1)
+        self.assertIn("required by appb", out.getvalue())
+        self.assertTrue((self.root / "usr/lib/liba.so").exists())
+        # Force removal preserves shared file owned by appb
+        self.assertEqual(omnios.remove_packages(["liba"], root=self.root, force=True), 0)
+        self.assertFalse((self.root / "usr/lib/liba.so").exists())
+        self.assertTrue((self.root / "usr/share/common").exists())
+        # Unsafe ../ path in DB is refused
+        outside = self.tmp / "outside-secret"
+        outside.write_bytes(b"keep")
+        db = omnios.load_db(self.root)
+        db["evil"] = {"version": "1.0", "files": ["../outside-secret"]}
+        omnios.save_db(self.root, db)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(omnios.remove_packages(["evil"], root=self.root), 0)
+        self.assertTrue(outside.exists())
+        self.assertIn("unsafe path in DB", err.getvalue())
+
+    def test_remove_runs_saved_scriptlets(self):
+        events = []
+        self._make_raw_pkg(
+            "scrr", "2.0",
+            files={"usr/bin/scrr": b"x"},
+            install_script="pre_remove() { :; }\npost_remove() { :; }\n",
+        )
+        with mock.patch.object(
+            omnios, "_run_scriptlet_text",
+            side_effect=lambda script, func, ver, root: events.append((func, ver)),
+        ):
+            self.assertEqual(omnios.install_packages(["scrr"], root=self.root), 0)
+            self.assertEqual(omnios.remove_packages(["scrr"], root=self.root), 0)
+        self.assertEqual(
+            events,
+            [("pre_install", "2.0"), ("post_install", "2.0"),
+             ("pre_remove", "2.0"), ("post_remove", "2.0")],
+        )
+        self.assertFalse((self.root / "var/lib/omni/scriptlets/scrr.install").exists())
+
+    def test_fetch_repo_verifies_sha256_and_refreshes_rebuilt_same_filename(self):
+        import hashlib
+
+        payload_v1 = b"version-one"
+        payload_v2 = b"version-two"
+        sha_v1 = hashlib.sha256(payload_v1).hexdigest()
+        sha_v2 = hashlib.sha256(payload_v2).hexdigest()
+        state = {"index": f"{sha_v1}  app-1.0.omni\n", "payload": payload_v1, "hits": 0}
+
+        class FakeResp:
+            def __init__(self, data):
+                self._buf = io.BytesIO(data)
+
+            def read(self, size=-1):
+                return self._buf.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("/index.txt"):
+                return FakeResp(state["index"].encode())
+            if url.endswith("/app-1.0.omni"):
+                state["hits"] += 1
+                return FakeResp(state["payload"])
+            raise FileNotFoundError(url)
+
+        repo_url = "https://example.invalid/repo"
+        with mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen):
+            cache = Path(omnios._fetch_repo(self.root, repo_url, refresh=True))
+            self.assertEqual((cache / "app-1.0.omni").read_bytes(), payload_v1)
+            # Rebuilt under the same filename with a new SHA256 -> must re-download!
+            state["index"] = f"{sha_v2}  app-1.0.omni\n"
+            state["payload"] = payload_v2
+            cache = Path(omnios._fetch_repo(self.root, repo_url, refresh=True))
+            self.assertEqual((cache / "app-1.0.omni").read_bytes(), payload_v2)
+            self.assertEqual(state["hits"], 2)
+            # Bad SHA256 -> rejected and existing good file preserved!
+            state["index"] = f"{'0' * 64}  app-1.0.omni\n"
+            state["payload"] = b"tampered"
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                omnios._fetch_repo(self.root, repo_url, refresh=True)
+            self.assertIn("SHA256 mismatch", err.getvalue())
+            self.assertEqual((cache / "app-1.0.omni").read_bytes(), payload_v2)
+
+    def test_fetch_repo_require_sha256_and_signature_fail_closed(self):
+        class FakeResp:
+            def __init__(self, data):
+                self._buf = io.BytesIO(data)
+
+            def read(self, size=-1):
+                return self._buf.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("/index.txt"):
+                return FakeResp(b"plain-1.0.omni\n")
+            raise FileNotFoundError(url)
+
+        repo_url = "https://example.invalid/repo"
+        err = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"OMNI_REQUIRE_SHA256": "1"}),
+            mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertIsNone(omnios._fetch_repo(self.root, repo_url, refresh=True))
+        self.assertIn("OMNI_REQUIRE_SHA256", err.getvalue())
+
+        # Trusted key present with missing signature -> fail closed!
+        key_dir = self.root / "etc/omni/keys"
+        key_dir.mkdir(parents=True)
+        (key_dir / "repo.pub").write_text("dummy", encoding="utf-8")
+        err2 = io.StringIO()
+        with (
+            mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen),
+            contextlib.redirect_stderr(err2),
+        ):
+            self.assertIsNone(omnios._fetch_repo(self.root, repo_url, refresh=True))
+        self.assertIn("missing detached signature", err2.getvalue())
+
+    def test_parse_index_rejects_traversal_and_enforces_size_limit(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            entries = omnios._parse_index_lines(
+                "../evil.omni\nsub/evil.omni\ngood-1.0.omni\n",
+                "https://example.invalid/repo",
+            )
+        self.assertEqual(entries, [("good-1.0.omni", None)])
+        self.assertIn("ignoring unsafe repo entry", err.getvalue())
+
+        class BigResp:
+            def read(self, size=-1):
+                return b"x" * 1024
+
+        with self.assertRaises(ValueError):
+            omnios._read_limited(BigResp(), 512, "index.txt")
+
+    def test_expected_versions_rejects_drift(self):
+        self._make_raw_pkg("drift", "3.0", files={"usr/bin/drift": b"3"})
+        with self.assertRaises(ValueError) as ctx:
+            omnios.install_packages(
+                ["drift"], root=self.root, expected_versions={"drift": "2.0"}
+            )
+        self.assertIn("planned version for drift changed", str(ctx.exception))
+
+    def test_root_ignores_user_writable_pkginfo_cache(self):
+        self.addCleanup(omnios.set_pkginfo_cache_path, None)
+        self.addCleanup(omnios._PKGINFO_CACHE.clear)
+        cache_file = self.tmp / "untrusted.json"
+        cache_file.write_text(
+            json.dumps({"/fake": {"mtime_ns": 1, "size": 1, "tool": None, "info": {"pkgname": "lied"}}}),
+            encoding="utf-8",
+        )
+        os.chmod(cache_file, 0o666)
+        omnios._PKGINFO_CACHE.clear()
+        with mock.patch.object(omnios.os, "geteuid", return_value=0):
+            omnios._load_pkginfo_disk_cache(cache_file)
+        self.assertEqual(omnios._PKGINFO_CACHE, {})
+
+    def test_fetch_repo_uses_sha256sums_fallback(self):
+        import hashlib
+
+        payload = b"verified-via-sums"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        class FakeResp:
+            def __init__(self, data):
+                self._buf = io.BytesIO(data)
+
+            def read(self, size=-1):
+                return self._buf.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("/index.txt"):
+                return FakeResp(b"sums-1.0.omni\n")
+            if url.endswith("/SHA256SUMS"):
+                return FakeResp(f"{digest}  sums-1.0.omni\n".encode())
+            if url.endswith("/sums-1.0.omni"):
+                return FakeResp(payload)
+            raise FileNotFoundError(url)
+
+        repo_url = "https://example.invalid/repo"
+        with mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen):
+            cache = Path(omnios._fetch_repo(self.root, repo_url, refresh=True))
+        self.assertEqual((cache / "sums-1.0.omni").read_bytes(), payload)

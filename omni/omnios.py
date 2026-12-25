@@ -23,23 +23,31 @@ inside the minimal OmniOS base system.
 from __future__ import annotations
 
 import atexit
+import email.utils
+import functools
+import hashlib
 import json
 import os
 import platform
 import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional
+from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
 REPOS_CONF = Path("etc/omni/repos.conf")
+KEYS_REL = Path("etc/omni/keys")
+SCRIPTLETS_REL = Path("var/lib/omni/scriptlets")
 DB_REL = Path("var/lib/omni/installed.json")
 CACHE_REL = Path("var/cache/omni/repos")
 
@@ -48,6 +56,11 @@ CACHE_REL = Path("var/cache/omni/repos")
 # of these (for example Arch "filesystem" with usr/lib64 -> lib) would
 # replace the system C library or the core directory layout.
 BASE_PACKAGES = frozenset({"glibc", "glibc-common", "filesystem"})
+
+_MAX_INDEX_BYTES = 10 * 1024 * 1024
+_MAX_PACKAGE_BYTES = 2 * 1024 * 1024 * 1024
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_PKGNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._+-]*$")
 
 
 def _norm(name: str) -> str:
@@ -83,13 +96,36 @@ _PKGINFO_DISK_DIRTY = False
 _PKGINFO_CACHE_LOCKED = False
 
 
+def _is_trusted_root_cache(path: Path) -> bool:
+    """Return True if a cache file (or its parent if absent) is safe for root."""
+    try:
+        if path.is_symlink():
+            return False
+        if path.exists():
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            return st.st_uid == 0 and (st.st_mode & 0o022) == 0
+        parent = path.parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        st = parent.lstat()
+        return st.st_uid == 0 and (st.st_mode & 0o022) == 0
+    except OSError:
+        return False
+
+
 def pkginfo_cache_path(root: Path = Path("/")) -> Path:
     """Return the persistent metadata cache file for an install root."""
     root_text = str(root or "/").strip() or "/"
     if root_text == "/":
         env = os.environ.get("OMNI_PKGINFO_CACHE")
         if env:
-            return Path(env)
+            env_path = Path(env)
+            if os.geteuid() != 0 or _is_trusted_root_cache(env_path):
+                return env_path
+        if os.geteuid() == 0:
+            return Path("/var/cache/omni/pkginfo-cache.json")
         try:
             return Path.home() / ".cache/omnipkg/omni-pkginfo-cache.json"
         except RuntimeError:
@@ -99,6 +135,8 @@ def pkginfo_cache_path(root: Path = Path("/")) -> Path:
 
 def _load_pkginfo_disk_cache(path: Path) -> None:
     global _PKGINFO_DISK_DIRTY
+    if os.geteuid() == 0 and not _is_trusted_root_cache(path):
+        return
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -433,13 +471,248 @@ def repo_dirs(root: Path, fetch_remote: bool = True,
     return dirs
 
 
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_limited(resp: object, max_bytes: int, label: str) -> bytes:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(65536)  # type: ignore[attr-defined]
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _copy_limited(resp: object, out_f: object, max_bytes: int, label: str) -> int:
+    total = 0
+    while True:
+        chunk = resp.read(1024 * 1024)  # type: ignore[attr-defined]
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"{label} exceeds maximum allowed size ({max_bytes} bytes)")
+        out_f.write(chunk)  # type: ignore[attr-defined]
+    return total
+
+
+def _sanitize_index_filename(raw: str) -> Optional[str]:
+    """Validate a single filename from a repo index or SHA256SUMS."""
+    name = raw.strip()
+    if name.startswith("*"):
+        name = name[1:]
+    if not name or not name.endswith(".omni"):
+        return None
+    if (
+        "/" in name
+        or "\\" in name
+        or ".." in name
+        or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in name)
+    ):
+        return None
+    base = Path(name).name
+    if not base or base in (".", "..") or base != name:
+        return None
+    return base
+
+
+def _parse_index_lines(text: str, url: str) -> List[Tuple[str, Optional[str]]]:
+    """Parse repo index.txt entries with optional inline SHA256 checksums.
+
+    Supported formats per non-comment line:
+      - ``<sha256>  <file.omni>``
+      - ``<file.omni> <sha256>``
+      - ``<file.omni>``
+    """
+    entries: List[Tuple[str, Optional[str]]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        raw_name: Optional[str] = None
+        expected_sha: Optional[str] = None
+        if len(parts) == 1:
+            if not parts[0].endswith(".omni"):
+                continue
+            raw_name = parts[0]
+        elif len(parts) == 2:
+            if _SHA256_RE.match(parts[0]) and parts[1].endswith(".omni"):
+                expected_sha = parts[0].lower()
+                raw_name = parts[1]
+            elif _SHA256_RE.match(parts[1]) and parts[0].endswith(".omni"):
+                raw_name = parts[0]
+                expected_sha = parts[1].lower()
+            else:
+                print(
+                    f"omni: warning: ignoring invalid repo entry {line!r} from {url}",
+                    file=sys.stderr,
+                )
+                continue
+        else:
+            print(
+                f"omni: warning: ignoring invalid repo entry {line!r} from {url}",
+                file=sys.stderr,
+            )
+            continue
+        base = _sanitize_index_filename(raw_name)
+        if base is None:
+            print(
+                f"omni: warning: ignoring unsafe repo entry {raw_name!r} from {url}",
+                file=sys.stderr,
+            )
+            continue
+        entries.append((base, expected_sha))
+    return entries
+
+
+def _parse_sha256sums(text: str) -> Dict[str, str]:
+    """Parse a standard SHA256SUMS file into {basename: lowercase_sha256}."""
+    sums: Dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not _SHA256_RE.match(parts[0]):
+            continue
+        base = _sanitize_index_filename(parts[1])
+        if base is not None:
+            sums[base] = parts[0].lower()
+    return sums
+
+
+def _trusted_keys(root: Path) -> List[Path]:
+    """Return trusted repo signing key files under <root>/etc/omni/keys/."""
+    key_dir = root / KEYS_REL
+    if not key_dir.is_dir():
+        return []
+    allowed = {".pub", ".pem", ".gpg", ".kbx", ".asc", ".key"}
+    keys: List[Path] = []
+    for p in sorted(key_dir.iterdir()):
+        if p.name.startswith(".") or not p.is_file():
+            continue
+        if p.suffix.lower() in allowed:
+            keys.append(p)
+    return keys
+
+
+def _verify_sig_with_keys(index_path: Path, sig_path: Path, sig_name: str,
+                          keys: List[Path]) -> bool:
+    """Verify a detached signature file against any trusted key."""
+    if sig_name.endswith(".minisig") and shutil.which("minisign"):
+        for key in keys:
+            if key.suffix.lower() not in (".pub", ".key"):
+                continue
+            proc = subprocess.run(
+                ["minisign", "-Vm", str(index_path), "-x", str(sig_path), "-p", str(key)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if proc.returncode == 0:
+                return True
+        return False
+    if sig_name.endswith((".asc", ".gpg")):
+        gpgv = shutil.which("gpgv")
+        gpg = shutil.which("gpg")
+        for key in keys:
+            if key.suffix.lower() not in (".gpg", ".kbx", ".asc", ".pub"):
+                continue
+            if gpgv and key.suffix.lower() in (".gpg", ".kbx"):
+                proc = subprocess.run(
+                    [gpgv, "--keyring", str(key), str(sig_path), str(index_path)],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                if proc.returncode == 0:
+                    return True
+            elif gpg:
+                with tempfile.TemporaryDirectory(prefix="omni-gpg-") as gpghome:
+                    os.chmod(gpghome, 0o700)
+                    imp = subprocess.run(
+                        [gpg, "--homedir", gpghome, "--batch", "--quiet", "--import", str(key)],
+                        capture_output=True, text=True, timeout=30, check=False,
+                    )
+                    if imp.returncode != 0:
+                        continue
+                    proc = subprocess.run(
+                        [gpg, "--homedir", gpghome, "--batch", "--verify",
+                         str(sig_path), str(index_path)],
+                        capture_output=True, text=True, timeout=30, check=False,
+                    )
+                    if proc.returncode == 0:
+                        return True
+        return False
+    if sig_name.endswith(".sig") and shutil.which("openssl"):
+        for key in keys:
+            if key.suffix.lower() not in (".pem", ".pub", ".key"):
+                continue
+            proc = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-verify", str(key),
+                 "-signature", str(sig_path), str(index_path)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if proc.returncode == 0:
+                return True
+        return False
+    return False
+
+
+def _verify_repo_index(root: Path, base_url: str, index_bytes: bytes) -> Tuple[bool, str]:
+    """Verify detached signature on index.txt when trusted keys or strict mode require it."""
+    keys = _trusted_keys(root)
+    require_sig = bool(keys) or _env_truthy("OMNI_REQUIRE_SIGNATURE")
+    if not require_sig:
+        return True, "unsigned"
+    if not keys:
+        return False, f"no trusted signing keys found in {root / KEYS_REL}"
+    with tempfile.TemporaryDirectory(prefix="omni-sig-") as td:
+        idx_path = Path(td) / "index.txt"
+        idx_path.write_bytes(index_bytes)
+        saw_sig = False
+        for sig_name in ("index.txt.minisig", "index.txt.asc", "index.txt.gpg", "index.txt.sig"):
+            try:
+                req = urllib.request.Request(
+                    f"{base_url}/{sig_name}", headers={"User-Agent": "OmniPM"}
+                )
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    sig_bytes = _read_limited(r, _MAX_INDEX_BYTES, sig_name)
+            except Exception:
+                continue
+            saw_sig = True
+            sig_path = Path(td) / sig_name
+            sig_path.write_bytes(sig_bytes)
+            if _verify_sig_with_keys(idx_path, sig_path, sig_name, keys):
+                return True, f"verified ({sig_name})"
+        if not saw_sig:
+            return False, "missing detached signature for index.txt"
+        return False, "signature verification failed for index.txt"
+
+
 def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
     if not url.lower().startswith("https://"):
         print(f"omni: refusing insecure repo URL (use https://): {url}", file=sys.stderr)
         return None
     candidates = _remote_cache_dirs(root, url)
-    # A fresh readable cache (system or per-user) avoids the network.
-    if not refresh:
+    require_sha = _env_truthy("OMNI_REQUIRE_SHA256")
+    # A fresh readable cache (system or per-user) avoids the network unless
+    # strict verification is explicitly required.
+    if not refresh and not require_sha and not _env_truthy("OMNI_REQUIRE_SIGNATURE"):
         for cache in candidates:
             cached = list(cache.glob("*.omni")) if cache.is_dir() else []
             if cached:
@@ -469,44 +742,110 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                 base_url + "/index.txt", headers={"User-Agent": "OmniPM"}
             )
             with urllib.request.urlopen(req, timeout=15) as r:
-                names = r.read().decode().splitlines()
+                index_bytes = _read_limited(r, _MAX_INDEX_BYTES, "index.txt")
         except Exception as e:
             last_error = e
             continue
         fetched_index = True
-        listed: List[tuple] = []
-        for name in names:
-            name = name.strip()
-            if not name.endswith(".omni"):
-                continue
-            base = Path(name).name
-            if not base or base in (".", ".."):
+        sig_ok, sig_status = _verify_repo_index(root, base_url, index_bytes)
+        if not sig_ok:
+            print(
+                f"omni: refusing unverified repo {url}: {sig_status}",
+                file=sys.stderr,
+            )
+            return None
+        parsed = _parse_index_lines(index_bytes.decode("utf-8", "replace"), url)
+        # If inline hashes are missing, try an optional SHA256SUMS file.
+        if any(sha is None for _base, sha in parsed):
+            try:
+                req = urllib.request.Request(
+                    base_url + "/SHA256SUMS", headers={"User-Agent": "OmniPM"}
+                )
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    sums_bytes = _read_limited(r, _MAX_INDEX_BYTES, "SHA256SUMS")
+                sums = _parse_sha256sums(sums_bytes.decode("utf-8", "replace"))
+                parsed = [
+                    (base, sha if sha is not None else sums.get(base))
+                    for base, sha in parsed
+                ]
+            except Exception:
+                pass
+        missing_hashes = [base for base, sha in parsed if sha is None]
+        if missing_hashes:
+            if require_sha:
                 print(
-                    f"omni: warning: ignoring unsafe repo entry {name!r} from {url}",
+                    f"omni: refusing repo {url}: {len(missing_hashes)} package(s) "
+                    "lack SHA256 checksums (OMNI_REQUIRE_SHA256=1)",
                     file=sys.stderr,
                 )
-                continue
-            dest = cache / base
-            listed.append((name, dest))
+                return None
+            if sig_status == "unsigned":
+                print(
+                    f"omni: warning: repo {url} has {len(missing_hashes)} package(s) "
+                    "without SHA256 checksums or a signed index",
+                    file=sys.stderr,
+                )
+        listed: List[Tuple[str, Path, Optional[str]]] = [
+            (base, cache / base, sha) for base, sha in parsed
+        ]
         download_failed = False
-        for name, dest in listed:
+        for base, dest, expected_sha in listed:
+            need_download = True
+            headers = {"User-Agent": "OmniPM"}
             if dest.is_file():
+                if expected_sha is not None:
+                    try:
+                        if _sha256_file(dest) == expected_sha:
+                            need_download = False
+                    except OSError:
+                        pass
+                elif not refresh:
+                    need_download = False
+                else:
+                    try:
+                        headers["If-Modified-Since"] = email.utils.formatdate(
+                            dest.stat().st_mtime, usegmt=True
+                        )
+                    except OSError:
+                        pass
+            if not need_download:
                 continue
             tmp = dest.with_suffix(dest.suffix + ".part")
             try:
-                req = urllib.request.Request(
-                    base_url + "/" + name, headers={"User-Agent": "OmniPM"}
-                )
-                with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-                    shutil.copyfileobj(r, f)
-                if tmp.stat().st_size == 0:
-                    raise OSError(f"empty package file: {name}")
+                dl_url = f"{base_url}/{urllib.parse.quote(base, safe='')}"
+                req = urllib.request.Request(dl_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    if getattr(r, "status", None) == 304 and dest.is_file():
+                        continue
+                    with open(tmp, "wb") as f:
+                        written = _copy_limited(r, f, _MAX_PACKAGE_BYTES, base)
+                if written == 0:
+                    raise OSError(f"empty package file: {base}")
+                if expected_sha is not None:
+                    actual_sha = _sha256_file(tmp)
+                    if actual_sha != expected_sha:
+                        raise ValueError(
+                            f"SHA256 mismatch for {base}: expected {expected_sha}, got {actual_sha}"
+                        )
                 os.replace(tmp, dest)
+            except urllib.error.HTTPError as e:
+                if e.code == 304 and dest.is_file():
+                    continue
+                download_failed = True
+                last_error = e
+                print(
+                    f"omni: warning: could not download {base} from {url}: {e}",
+                    file=sys.stderr,
+                )
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
             except Exception as e:
                 download_failed = True
                 last_error = e
                 print(
-                    f"omni: warning: could not download {name} from {url}: {e}",
+                    f"omni: warning: could not download {base} from {url}: {e}",
                     file=sys.stderr,
                 )
                 try:
@@ -516,7 +855,7 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
         # Drop cached packages that the repo index no longer lists, but only
         # after every listed package downloaded cleanly.
         if not download_failed:
-            keep = {dest.name for _name, dest in listed}
+            keep = {dest.name for _base, dest, _sha in listed}
             if keep:
                 for old in cache.glob("*.omni"):
                     if old.name not in keep:
@@ -678,11 +1017,108 @@ def is_installed_omnios(package: str, root: Path = Path("/")) -> Optional[bool]:
 # dependency resolution / install / remove
 # --------------------------------------------------------------------------
 
-def _ver_key(version: object) -> tuple:
-    """Rough version ordering key: numeric components, newest wins."""
-    import re as _re
-    parts = [int(x) for x in _re.findall(r"\d+", str(version or ""))]
-    return tuple(parts) + (0,) * (6 - len(parts)) if len(parts) < 6 else tuple(parts)
+_PRERELEASE_RANK = {
+    "dev": 1,
+    "alpha": 2,
+    "beta": 3,
+    "pre": 4,
+    "preview": 4,
+    "rc": 5,
+}
+_VER_TOKEN_RE = re.compile(r"~|\d+|[A-Za-z]+|[._-]")
+
+
+def _split_epoch(version: str) -> Tuple[int, str]:
+    m = re.match(r"^(\d+):(.*)$", version)
+    if m:
+        return int(m.group(1)), m.group(2)
+    return 0, version
+
+
+def _tokenize_version(text: str) -> List[Tuple[int, object]]:
+    """Tokenize a version component into comparable (kind, value) tuples.
+
+    Ordering kinds:
+      -2: '~' (sorts before everything, including end-of-string)
+      -1: pre-release tag (dev < alpha < beta < pre/preview < rc, before end)
+       0: end-of-string (implicit sentinel during comparison)
+       1: other alphabetic suffix (e.g. 'a' < 'b', after end-of-string)
+       2: numeric segment (compared as int, after alphabetic suffixes)
+    """
+    tokens: List[Tuple[int, object]] = []
+    raw = _VER_TOKEN_RE.findall(text)
+    for idx, tok in enumerate(raw):
+        if tok == "~":
+            tokens.append((-2, "~"))
+        elif tok in (".", "_", "-"):
+            continue
+        elif tok.isdigit():
+            tokens.append((2, int(tok)))
+        else:
+            low = tok.lower()
+            prev = raw[idx - 1] if idx > 0 else ""
+            if low in _PRERELEASE_RANK and (prev in ("-", ".", "_", "~") or len(low) >= 2):
+                tokens.append((-1, _PRERELEASE_RANK[low]))
+            else:
+                tokens.append((1, low))
+    return tokens
+
+
+def _cmp_token_lists(a: List[Tuple[int, object]], b: List[Tuple[int, object]]) -> int:
+    n = max(len(a), len(b))
+    for i in range(n):
+        ta = a[i] if i < len(a) else (0, 0)
+        tb = b[i] if i < len(b) else (0, 0)
+        if ta[0] != tb[0]:
+            return -1 if ta[0] < tb[0] else 1
+        if ta[1] != tb[1]:
+            return -1 if ta[1] < tb[1] else 1  # type: ignore[operator]
+    return 0
+
+
+def _cmp_versions(a_raw: object, b_raw: object) -> int:
+    """Compare two OmniOS version strings (epochs, '~', pre-releases, digits)."""
+    a = str(a_raw or "").strip()
+    b = str(b_raw or "").strip()
+    if a == b:
+        return 0
+    if a == "base":
+        return -1
+    if b == "base":
+        return 1
+    ea, ra = _split_epoch(a)
+    eb, rb = _split_epoch(b)
+    if ea != eb:
+        return -1 if ea < eb else 1
+    return _cmp_token_lists(_tokenize_version(ra), _tokenize_version(rb))
+
+
+@functools.total_ordering
+class _VersionKey:
+    """Orderable wrapper around OmniOS version comparison."""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, version: object) -> None:
+        self.raw = str(version or "").strip()
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _VersionKey):
+            return NotImplemented
+        return _cmp_versions(self.raw, other.raw) == 0
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, _VersionKey):
+            return NotImplemented
+        return _cmp_versions(self.raw, other.raw) < 0
+
+    def __repr__(self) -> str:
+        return f"_VersionKey({self.raw!r})"
+
+
+def _ver_key(version: object) -> _VersionKey:
+    """Version ordering key supporting epochs, '~', pre-releases, and digits."""
+    return _VersionKey(version)
 
 
 _REPO_INDEX_CACHE: Dict[tuple, Dict[str, Dict[str, object]]] = {}
@@ -740,8 +1176,9 @@ def _repo_package_index(root: Path, fetch_remote: bool = True,
 
 
 def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
-            allow_missing: bool = False) -> List[Dict[str, object]]:
-    """Topologically ordered install plan (deps first). Raises KeyError."""
+            allow_missing: bool = False,
+            expected_versions: Optional[Dict[str, str]] = None) -> List[Dict[str, object]]:
+    """Topologically ordered install plan (deps first). Raises KeyError/ValueError."""
     db = load_db(root)
     by_name: Dict[str, Dict[str, object]] = _repo_package_index(root)
 
@@ -797,17 +1234,33 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
 
     for n in names:
         visit(n, [], top=True)
+    if expected_versions:
+        planned = {str(item.get("pkgname") or ""): str(item.get("pkgver") or "") for item in plan}
+        for pkgname, want in expected_versions.items():
+            want_s = str(want)
+            if pkgname not in planned:
+                have = str((by_name.get(pkgname) or {}).get("pkgver") or "")
+                raise ValueError(
+                    f"omni: planned version for {pkgname} ({want_s}) is no longer "
+                    f"available to upgrade (repo has {have or 'none'}); re-run omni update"
+                )
+            if planned[pkgname] != want_s:
+                raise ValueError(
+                    f"omni: planned version for {pkgname} changed from {want_s} "
+                    f"to {planned[pkgname]}; re-run omni update"
+                )
     return plan
 
 
-def _run_scriptlet(tar: tarfile.TarFile, func: str, version: str, root: Path) -> None:
-    member = next((m for m in tar.getmembers() if _norm(m.name) == ".INSTALL"), None)
-    if member is None:
+def _safe_scriptlet_path(root: Path, name: str) -> Optional[Path]:
+    if not _PKGNAME_RE.match(name):
+        return None
+    return root / SCRIPTLETS_REL / f"{name}.install"
+
+
+def _run_scriptlet_text(script: str, func: str, version: str, root: Path) -> None:
+    if not script:
         return
-    f = tar.extractfile(member)
-    if f is None:
-        return
-    script = f.read().decode("utf-8", "replace")
     script = script + f"\n{func} {version!r}\n"
     use_chroot = root != Path("/")
     if use_chroot:
@@ -863,6 +1316,22 @@ def _run_scriptlet(tar: tarfile.TarFile, func: str, version: str, root: Path) ->
             pass
 
 
+def _read_install_script(tar: tarfile.TarFile) -> Optional[str]:
+    member = next((m for m in tar.getmembers() if _norm(m.name) == ".INSTALL"), None)
+    if member is None:
+        return None
+    f = tar.extractfile(member)
+    if f is None:
+        return None
+    return f.read().decode("utf-8", "replace")
+
+
+def _run_scriptlet(tar: tarfile.TarFile, func: str, version: str, root: Path) -> None:
+    script = _read_install_script(tar)
+    if script is not None:
+        _run_scriptlet_text(script, func, version, root)
+
+
 def _safe_members(tf: tarfile.TarFile, root: Path) -> List[tarfile.TarInfo]:
     out = []
     root_resolved = root.resolve()
@@ -907,7 +1376,7 @@ def build_omnios_package(
     name = str(name).strip()
     version = str(version).strip()
     arch = str(arch or "").strip()
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9@._+-]*$", name):
+    if not _PKGNAME_RE.match(name):
         raise ValueError(f"Invalid OmniOS package name: {name!r}")
     if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in version):
         raise ValueError(f"Invalid OmniOS package version: {version!r}")
@@ -997,8 +1466,19 @@ _ARCH_ALIASES = {
 
 
 def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
-    """Refuse an architecture mismatch when installing onto the host root."""
-    if root.resolve() != Path("/").resolve():
+    """Refuse an architecture mismatch on the host root or a target declaring /etc/omni/arch."""
+    have_raw: Optional[str] = None
+    if root.resolve() == Path("/").resolve():
+        have_raw = platform.machine().lower()
+    else:
+        arch_file = root / "etc/omni/arch"
+        if arch_file.is_file():
+            for line in arch_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                text = line.strip()
+                if text and not text.startswith("#"):
+                    have_raw = text.lower()
+                    break
+    if not have_raw:
         return
     pkg_arch = str(info.get("arch") or "").strip().lower()
     if not pkg_arch:
@@ -1006,11 +1486,10 @@ def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
     if pkg_arch in ("any", "all", "noarch"):
         return
     want = _ARCH_ALIASES.get(pkg_arch, pkg_arch)
-    have_raw = platform.machine().lower()
     have = _ARCH_ALIASES.get(have_raw, have_raw)
     if want != have:
         raise ValueError(
-            f"omni: package architecture {pkg_arch} does not match host architecture {have_raw}"
+            f"omni: package architecture {pkg_arch} does not match target architecture {have_raw}"
         )
 
 
@@ -1028,6 +1507,8 @@ def _refuse_base_packages(plan: List[Dict[str, object]]) -> None:
 def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False) -> int:
     _refuse_base_packages(plan)
     db = load_db(root)
+    for info in plan:
+        _check_pkg_arch(info, root)
     file_owners: Dict[str, List[str]] = {}
 
     def add_owner(owner: str, files: Iterable[object]) -> None:
@@ -1050,8 +1531,13 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
         pkg = Path(str(info["file"]))
         name = str(info["pkgname"])
         version = str(info.get("pkgver", ""))
-        _check_pkg_arch(info, root)
         upgrading = name in db
+        old_entry = db.get(name)
+        old_files = {
+            _norm(str(rel))
+            for rel in (old_entry.get("files") or [])
+        } if isinstance(old_entry, dict) else set()
+        is_base_upgrade = bool(isinstance(old_entry, dict) and old_entry.get("base"))
         backup_dir = Path(tempfile.mkdtemp(prefix="omni-rollback-"))
         backups: Dict[str, tuple] = {}
         created_dirs: List[Path] = []
@@ -1102,9 +1588,42 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
 
         try:
             with _tar_open(pkg) as tf:
-                _run_scriptlet(tf, "pre_upgrade" if upgrading else "pre_install", version, root)
+                # Validate archive paths and check all file conflicts BEFORE
+                # running pre_install/pre_upgrade so a refused install never
+                # executes package scriptlets.
                 members = [m for m in _safe_members(tf, root)
                            if _norm(m.name) not in (".PKGINFO", ".INSTALL")]
+                for m in members:
+                    if m.isdir():
+                        continue
+                    rel = _norm(m.name)
+                    conflicting = next(
+                        (o for o in file_owners.get(rel, []) if o != name), None
+                    )
+                    if conflicting is not None and not force:
+                        raise ValueError(
+                            f"omni: refusing to overwrite {rel} owned by {conflicting} "
+                            "(use --force to override)"
+                        )
+                    dest = root / rel
+                    if dest.is_dir() and not dest.is_symlink():
+                        raise ValueError(f"omni: refusing to overwrite directory: {rel}")
+                    if (
+                        (dest.is_symlink() or dest.exists())
+                        and rel not in old_files
+                        and not is_base_upgrade
+                        and not force
+                    ):
+                        raise ValueError(
+                            f"omni: refusing to overwrite unowned existing file {rel} "
+                            "(use --force to override)"
+                        )
+                install_script = _read_install_script(tf)
+                if install_script is not None:
+                    _run_scriptlet_text(
+                        install_script, "pre_upgrade" if upgrading else "pre_install",
+                        version, root,
+                    )
                 installed_files = []
                 by_name = {_norm(x.name): x for x in members}
                 for m in members:
@@ -1114,14 +1633,6 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         ensure_parent(target_dir / "x")
                         target_dir.mkdir(parents=True, exist_ok=True)
                         continue
-                    conflicting = next(
-                        (o for o in file_owners.get(rel, []) if o != name), None
-                    )
-                    if conflicting is not None and not force:
-                        raise ValueError(
-                            f"omni: refusing to overwrite {rel} owned by {conflicting} "
-                            "(use --force to override)"
-                        )
                     dest = root / rel
                     ensure_parent(dest)
                     backup_dest(rel, dest)
@@ -1154,8 +1665,19 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         shutil.copyfileobj(src, out)
                     os.chmod(dest, m.mode)
                     installed_files.append(rel)
-                _run_scriptlet(tf, "post_upgrade" if upgrading else "post_install", version, root)
-            old_entry = db.get(name)
+                if install_script is not None:
+                    _run_scriptlet_text(
+                        install_script, "post_upgrade" if upgrading else "post_install",
+                        version, root,
+                    )
+            scriptlet_path = _safe_scriptlet_path(root, name)
+            if scriptlet_path is not None:
+                if install_script is not None:
+                    scriptlet_path.parent.mkdir(parents=True, exist_ok=True)
+                    scriptlet_path.write_text(install_script, encoding="utf-8")
+                    os.chmod(scriptlet_path, 0o644)
+                else:
+                    scriptlet_path.unlink(missing_ok=True)
             drop_owner(name)
             if isinstance(old_entry, dict):
                 for rel in old_entry.get("files") or []:
@@ -1195,11 +1717,14 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
 
 
 def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False,
-                     force: bool = False) -> int:
+                     force: bool = False,
+                     expected_versions: Optional[Dict[str, str]] = None) -> int:
     """Resolve and install packages. Returns a process-style exit code."""
     root = Path(root)
     try:
-        plan = resolve(names, root, force=force)
+        plan = resolve(
+            names, root, force=force, expected_versions=expected_versions
+        )
     except KeyError as e:
         print(str(e))
         unreadable = unreadable_repo_packages(root)
@@ -1284,24 +1809,120 @@ def install_local_packages(pkg_paths: Iterable[Path], root: Path = Path("/"),
     return 0
 
 
-def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False) -> int:
+def _safe_remove_target(root_resolved: Path, rel: object) -> Optional[Path]:
+    """Resolve a DB-recorded payload path strictly inside root, or return None."""
+    text = str(rel or "")
+    if not text or "\x00" in text or os.path.isabs(text):
+        return None
+    norm = posixpath.normpath(_norm(text))
+    if not norm or norm in (".", "..") or norm.startswith("../") or norm.startswith("/"):
+        return None
+    candidate = root_resolved / norm
+    parent_resolved = candidate.parent.resolve()
+    if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
+        return None
+    return candidate
+
+
+def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False,
+                    force: bool = False) -> int:
     root = Path(root)
+    root_resolved = root.resolve()
     db = load_db(root)
     rc = 0
+    removing = {n for n in names if n in db}
+
+    def _reverse_deps(target: str) -> List[str]:
+        entry = db.get(target)
+        if not isinstance(entry, dict):
+            return []
+        provided = {_dep_base(target)}
+        for prov in entry.get("provides") or []:
+            pname = _dep_base(prov)
+            if pname:
+                provided.add(pname)
+        remaining_provides: set = set()
+        for other, oentry in db.items():
+            if other == target or other in removing or not isinstance(oentry, dict):
+                continue
+            remaining_provides.add(_dep_base(other))
+            for prov in oentry.get("provides") or []:
+                pname = _dep_base(prov)
+                if pname:
+                    remaining_provides.add(pname)
+        blockers: List[str] = []
+        for other, oentry in db.items():
+            if other == target or other in removing or not isinstance(oentry, dict):
+                continue
+            for dep in oentry.get("depends") or []:
+                base = _dep_base(dep)
+                if base in provided and base not in remaining_provides:
+                    blockers.append(other)
+                    break
+        return sorted(blockers)
+
     for name in names:
         entry = db.get(name)
         if not entry:
             print(f"omni: {name}: not installed")
             rc = 1
             continue
-        print(f"omni: remove {name} {entry.get('version', '')}")
+        blockers = _reverse_deps(name)
+        if blockers and not force:
+            print(
+                f"omni: refusing to remove {name}: required by {', '.join(blockers)} "
+                "(use --force to override)"
+            )
+            removing.discard(name)
+            rc = 1
+            continue
+        version = str(entry.get("version", ""))
+        print(f"omni: remove {name} {version}")
         if dry_run:
             continue
-        for rel in entry.get("files", []):
+        scriptlet_path = _safe_scriptlet_path(root, name)
+        script_text: Optional[str] = None
+        if scriptlet_path is not None and scriptlet_path.is_file():
             try:
-                (root / str(rel)).unlink()
+                script_text = scriptlet_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                script_text = None
+        if script_text is not None:
+            _run_scriptlet_text(script_text, "pre_remove", version, root)
+        other_files: set = set()
+        for other, oentry in db.items():
+            if other == name or not isinstance(oentry, dict):
+                continue
+            for rel in oentry.get("files") or []:
+                other_files.add(_norm(str(rel)))
+        for rel in entry.get("files") or []:
+            key = _norm(str(rel))
+            if key in other_files:
+                continue
+            target = _safe_remove_target(root_resolved, rel)
+            if target is None:
+                print(
+                    f"omni: warning: refusing unsafe path in DB for {name}: {rel!r}",
+                    file=sys.stderr,
+                )
+                continue
+            try:
+                target.unlink()
             except (IsADirectoryError, FileNotFoundError):
                 pass
+            except OSError as e:
+                print(
+                    f"omni: warning: could not remove {rel}: {e}",
+                    file=sys.stderr,
+                )
+        if script_text is not None:
+            _run_scriptlet_text(script_text, "post_remove", version, root)
+        if scriptlet_path is not None:
+            try:
+                scriptlet_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         del db[name]
+        removing.discard(name)
         save_db(root, db)
     return rc
