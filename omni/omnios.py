@@ -1716,6 +1716,11 @@ def _refuse_base_packages(plan: List[Dict[str, object]]) -> None:
                 )
 
 
+def _is_conffile(rel: str) -> bool:
+    """Return True when a payload path is an /etc configuration file."""
+    return _norm(rel).startswith("etc/")
+
+
 def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False) -> int:
     _refuse_base_packages(plan)
     db = load_db(root)
@@ -1749,6 +1754,11 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
             _norm(str(rel))
             for rel in (old_entry.get("files") or [])
         } if isinstance(old_entry, dict) else set()
+        old_file_hashes: Dict[str, str] = (
+            {str(k): str(v) for k, v in (old_entry.get("file_hashes") or {}).items()}
+            if isinstance(old_entry, dict) and isinstance(old_entry.get("file_hashes"), dict)
+            else {}
+        )
         backup_dir = Path(tempfile.mkdtemp(prefix="omni-rollback-"))
         backups: Dict[str, tuple] = {}
         created_dirs: List[Path] = []
@@ -1838,6 +1848,8 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         version, root,
                     )
                 installed_files = []
+                new_file_hashes: Dict[str, str] = {}
+                conffile_notices: List[str] = []
                 by_name = {_norm(x.name): x for x in members}
                 for m in members:
                     rel = _norm(m.name)
@@ -1852,13 +1864,15 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                     root_resolved = root.resolve()
                     if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
                         raise ValueError(f"omni: refusing escaping parent path during extract: {rel}")
-                    backup_dest(rel, dest)
-                    dest.unlink(missing_ok=True)
                     if m.issym():
+                        backup_dest(rel, dest)
+                        dest.unlink(missing_ok=True)
                         os.symlink(m.linkname, dest)
                         installed_files.append(rel)
                         continue
                     if m.islnk():
+                        backup_dest(rel, dest)
+                        dest.unlink(missing_ok=True)
                         # Hardlink: copy the target member's content (meson
                         # installs duplicate files as hardlinks whose linkname
                         # tarfile cannot always resolve, e.g. via symlinked dirs).
@@ -1866,8 +1880,15 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         target = by_name.get(tname)
                         tsrc = tf.extractfile(target) if target is not None else None
                         if tsrc is not None:
+                            h = hashlib.sha256()
                             with open(dest, "wb") as out:
-                                shutil.copyfileobj(tsrc, out)
+                                while True:
+                                    chunk = tsrc.read(1024 * 1024)
+                                    if not chunk:
+                                        break
+                                    h.update(chunk)
+                                    out.write(chunk)
+                            new_file_hashes[rel] = h.hexdigest()
                             os.chmod(dest, target.mode or m.mode)
                         elif (root / tname).exists():
                             os.link(root / tname, dest)
@@ -1878,8 +1899,50 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                     src = tf.extractfile(m)
                     if src is None:
                         continue
+                    # Preserve user-modified /etc configuration files on upgrade.
+                    if (
+                        upgrading
+                        and _is_conffile(rel)
+                        and rel in old_files
+                        and dest.is_file()
+                        and not dest.is_symlink()
+                    ):
+                        old_pkg_sha = old_file_hashes.get(rel)
+                        try:
+                            on_disk_sha = _sha256_file(dest)
+                        except OSError:
+                            on_disk_sha = None
+                        if old_pkg_sha and on_disk_sha and on_disk_sha != old_pkg_sha:
+                            new_bytes = src.read()
+                            new_sha = hashlib.sha256(new_bytes).hexdigest()
+                            new_file_hashes[rel] = new_sha
+                            if new_sha != on_disk_sha:
+                                new_rel = f"{rel}.omni-new"
+                                new_path = root / new_rel
+                                backup_dest(new_rel, new_path)
+                                new_path.write_bytes(new_bytes)
+                                os.chmod(new_path, m.mode)
+                                conffile_notices.append(
+                                    f"omni: kept modified config /{rel}; "
+                                    f"saved package version as /{new_rel}"
+                                )
+                            else:
+                                conffile_notices.append(
+                                    f"omni: config /{rel} already matches new package version"
+                                )
+                            installed_files.append(rel)
+                            continue
+                    backup_dest(rel, dest)
+                    dest.unlink(missing_ok=True)
+                    h = hashlib.sha256()
                     with open(dest, "wb") as out:
-                        shutil.copyfileobj(src, out)
+                        while True:
+                            chunk = src.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                            out.write(chunk)
+                    new_file_hashes[rel] = h.hexdigest()
                     os.chmod(dest, m.mode)
                     installed_files.append(rel)
                 if install_script is not None:
@@ -1887,6 +1950,25 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         install_script, "post_upgrade" if upgrading else "post_install",
                         version, root,
                     )
+            if upgrading:
+                new_set = set(installed_files)
+                for old_rel in sorted(old_files - new_set):
+                    if not _is_conffile(old_rel):
+                        continue
+                    old_pkg_sha = old_file_hashes.get(old_rel)
+                    old_dest = root / old_rel
+                    if (
+                        old_pkg_sha
+                        and old_dest.is_file()
+                        and not old_dest.is_symlink()
+                    ):
+                        try:
+                            if _sha256_file(old_dest) != old_pkg_sha:
+                                conffile_notices.append(
+                                    f"omni: kept removed-upstream modified config /{old_rel}"
+                                )
+                        except OSError:
+                            pass
             scriptlet_path = _safe_scriptlet_path(root, name)
             if scriptlet_path is not None:
                 if install_script is not None:
@@ -1903,10 +1985,17 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                     if owners is not None and not any(o != name for o in owners):
                         file_owners.pop(key, None)
             add_owner(name, installed_files)
-            db[name] = {"version": version, "depends": info.get("depends", []),
-                        "provides": info.get("provides", []), "files": installed_files,
-                        "repo": info.get("repo")}
+            db[name] = {
+                "version": version,
+                "depends": info.get("depends", []),
+                "provides": info.get("provides", []),
+                "files": installed_files,
+                "file_hashes": new_file_hashes,
+                "repo": info.get("repo"),
+            }
             save_db(root, db)
+            for notice in conffile_notices:
+                print(notice)
             print(f"omni: installed {name} {version}")
         except Exception:
             rollback()
@@ -2134,6 +2223,11 @@ def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = Fa
                 continue
             for rel in oentry.get("files") or []:
                 other_files.add(_norm(str(rel)))
+        entry_hashes = (
+            {str(k): str(v) for k, v in (entry.get("file_hashes") or {}).items()}
+            if isinstance(entry.get("file_hashes"), dict)
+            else {}
+        )
         for rel in entry.get("files") or []:
             key = _norm(str(rel))
             if key in other_files:
@@ -2145,6 +2239,19 @@ def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = Fa
                     file=sys.stderr,
                 )
                 continue
+            if (
+                not force
+                and _is_conffile(key)
+                and key in entry_hashes
+                and target.is_file()
+                and not target.is_symlink()
+            ):
+                try:
+                    if _sha256_file(target) != entry_hashes[key]:
+                        print(f"omni: kept user-modified config /{key}")
+                        continue
+                except OSError:
+                    pass
             try:
                 target.unlink()
             except (IsADirectoryError, FileNotFoundError):

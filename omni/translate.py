@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from .detect import is_repo_in_family, repo_preference_key
 from .mappings import load_mappings, translate_with_mappings_detailed

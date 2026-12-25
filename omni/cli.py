@@ -80,16 +80,45 @@ def _fetch_aur_git_url(name: str) -> Optional[str]:
     return f"https://aur.archlinux.org/{urllib.parse.quote(base)}.git"
 
 
-def _fetch_aur_pkgbuild(base: str) -> Optional[str]:
-    """Fetch the PKGBUILD text from the AUR web interface."""
-    encoded = urllib.parse.quote(base.strip(), safe="")
-    url = f"https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h={encoded}"
+def _fetch_aur_file(base: str, filename: str) -> Optional[str]:
+    """Fetch a single plain file (e.g. PKGBUILD or .install) from the AUR web UI."""
+    clean = filename.strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean:
+        return None
+    encoded_base = urllib.parse.quote(base.strip(), safe="")
+    encoded_file = urllib.parse.quote(clean, safe="")
+    url = f"https://aur.archlinux.org/cgit/aur.git/plain/{encoded_file}?h={encoded_base}"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.read().decode("utf-8", errors="replace")
     except Exception:
         return None
+
+
+def _fetch_aur_pkgbuild(base: str) -> Optional[str]:
+    """Fetch the PKGBUILD text from the AUR web interface."""
+    return _fetch_aur_file(base, "PKGBUILD")
+
+
+def _extract_aur_install_file(pkgbuild: str, base: str) -> Optional[str]:
+    """Extract the `install=` scriptlet filename from a PKGBUILD, if any."""
+    pkgname = base
+    for line in pkgbuild.splitlines():
+        m_name = re.match(r"^\s*pkgname\s*=\s*['\"]?([A-Za-z0-9@._+-]+)['\"]?\s*$", line)
+        if m_name:
+            pkgname = m_name.group(1)
+            break
+    for line in pkgbuild.splitlines():
+        m = re.match(r"^\s*install\s*=\s*['\"]?([^\s'\";#]+)['\"]?\s*(?:#.*)?$", line)
+        if m:
+            raw = m.group(1)
+            raw = raw.replace("${pkgname}", pkgname).replace("$pkgname", pkgname)
+            raw = raw.replace("${pkgbase}", base).replace("$pkgbase", base)
+            if not raw or "/" in raw or "\\" in raw or ".." in raw or "$" in raw:
+                return None
+            return raw
+    return None
 
 
 def _emit_json(data: Any) -> None:
@@ -1091,20 +1120,34 @@ def cmd_install(args: argparse.Namespace) -> int:
         if base.endswith(".git"):
             base = base[:-4]
         pkgbuild = _fetch_aur_pkgbuild(base)
+        install_name = _extract_aur_install_file(pkgbuild, base) if pkgbuild else None
+        install_script = _fetch_aur_file(base, install_name) if install_name else None
         if not getattr(args, "json", False):
             print(f"[omni] Found AUR package: {args.package} -> {git_url}")
             print("--- PKGBUILD ---")
             print(pkgbuild if pkgbuild else "(could not fetch PKGBUILD)")
             print("--- end PKGBUILD ---")
+            if install_name:
+                print(f"--- {install_name} ---")
+                print(install_script if install_script is not None else f"(could not fetch {install_name})")
+                print(f"--- end {install_name} ---")
         if getattr(args, "dry_run", False) or getattr(args, "json", False):
+            ok = pkgbuild is not None and (install_name is None or install_script is not None)
+            err_msg = None
+            if pkgbuild is None:
+                err_msg = "Could not fetch PKGBUILD"
+            elif install_name is not None and install_script is None:
+                err_msg = f"Could not fetch install script {install_name}"
             data = {
                 "mode": "aur",
                 "source_kind": "aur",
                 "source": args.package,
                 "git_url": git_url,
                 "pkgbuild": pkgbuild,
-                "ok": pkgbuild is not None,
-                "error": None if pkgbuild is not None else "Could not fetch PKGBUILD",
+                "install_file": install_name,
+                "install_script": install_script,
+                "ok": ok,
+                "error": err_msg,
                 "dry_run": bool(getattr(args, "dry_run", False)),
                 "installed": False,
             }
@@ -1112,11 +1155,16 @@ def cmd_install(args: argparse.Namespace) -> int:
                 _emit_json(data)
             else:
                 print("Dry run: no changes made.")
-            return 0 if pkgbuild is not None else 1
+            return 0 if ok else 1
         if pkgbuild is None:
             print("Could not fetch the PKGBUILD; refusing to build an unverified AUR package.")
             return 1
-        if not args.yes and not _confirm("Review the PKGBUILD above. Build and install this AUR package? [y/N] "):
+        if install_name is not None and install_script is None:
+            print(
+                f"Could not fetch {install_name}; refusing to build an unverified AUR package."
+            )
+            return 1
+        if not args.yes and not _confirm("Review the files above. Build and install this AUR package? [y/N] "):
             print("Aborted.")
             return 1
         build_dir = tempfile.mkdtemp(prefix=f"omni-aur-{base}-")
@@ -1135,6 +1183,21 @@ def cmd_install(args: argparse.Namespace) -> int:
         if cloned_pkgbuild != pkgbuild:
             print("The cloned PKGBUILD differs from the reviewed PKGBUILD; refusing to build.")
             return 1
+        if install_name is not None:
+            try:
+                with open(
+                    os.path.join(build_dir, install_name), "r", encoding="utf-8", errors="replace"
+                ) as f:
+                    cloned_install = f.read()
+            except OSError as e:
+                print(f"Could not read the cloned {install_name}: {e}")
+                return 1
+            if cloned_install != install_script:
+                print(
+                    f"The cloned {install_name} differs from the reviewed {install_name}; "
+                    "refusing to build."
+                )
+                return 1
         print(f"[omni] Building AUR package {base} with makepkg...")
         makepkg_cmd = ["makepkg", "-si"]
         if args.yes:
@@ -2299,6 +2362,81 @@ def cmd_update(args: argparse.Namespace) -> int:
         listed = ", ".join(f"{n} {v}".rstrip() for n, v in native_packages)
         print(f"Omni-native packages (not upgraded): {listed}")
     return 0 if all(ok for _name, ok in results) else 1
+
+
+def cmd_upgrade(args: argparse.Namespace) -> int:
+    """OmniOS generation-based system upgrade from a signed release manifest."""
+    from pathlib import Path as _P
+    from . import upgrade as _upgrade
+
+    root_arg = getattr(args, "root", None)
+    root = _P(root_arg or "/")
+    info = detect_system()
+    if not _is_omnios_host(info) and not root_arg:
+        print(
+            "`omni upgrade` is for OmniOS generation upgrades from a signed release manifest.\n"
+            "On this host, use `omni update` instead."
+        )
+        return 1
+
+    try:
+        if getattr(args, "rollback", False):
+            state = _upgrade.rollback_generation(root)
+            print(f"Rolled back to generation {state.get('generation')}.")
+            return 0
+        if getattr(args, "adopt", False):
+            state = _upgrade.adopt_current_generation(root)
+            print(
+                f"Adopted current OmniOS system as generation {state['generation']} "
+                f"(kernel: {state.get('kernel') or 'unknown'})."
+            )
+            return 0
+        current = _upgrade.load_generation(root)
+        if current is None and getattr(args, "plan", False):
+            print(
+                "No /etc/omni/generation.json found. Run `omni upgrade --adopt` to "
+                "record the current system as generation 0."
+            )
+        repo_url = getattr(args, "repo", None) or _upgrade.default_remote_repo(root)
+        if not repo_url:
+            print(
+                "No HTTPS remote repo configured in etc/omni/repos.conf; "
+                "pass --repo https://... or configure one."
+            )
+            return 1
+        _raw, manifest, digest = _upgrade._fetch_verified_manifest(root, repo_url)
+        plan = _upgrade.plan_upgrade(
+            root, manifest, manifest_sha256=digest, repo_url=repo_url,
+            force=bool(getattr(args, "force", False)),
+        )
+    except (ValueError, RuntimeError, OSError) as e:
+        print(str(e))
+        return 1
+
+    for line in _upgrade.format_upgrade_plan(plan):
+        print(line)
+    if getattr(args, "plan", False):
+        return 0
+    if not plan.upgrades and not plan.installs and not plan.kernel_change:
+        return 0
+    if not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            print("Run `omni upgrade -y` to proceed non-interactively.")
+            return 1
+        if not _confirm("Apply this OmniOS generation upgrade now? [y/N] "):
+            print("Aborted.")
+            return 0
+    try:
+        state = _upgrade.execute_upgrade(
+            root, plan, manifest, force=bool(getattr(args, "force", False))
+        )
+    except (ValueError, RuntimeError, OSError) as e:
+        print(str(e))
+        return 1
+    print(f"Upgraded to OmniOS generation {state['generation']} ({state['omnios_commit']}).")
+    if plan.reboot_reasons:
+        print("Reboot recommended: " + ", ".join(plan.reboot_reasons))
+    return 0
 
 
 def cmd_self_update(args: argparse.Namespace) -> int:
@@ -4201,6 +4339,16 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--plan", action="store_true", help="Show the update plan (source, newest version, conflict checks) without updating")
     u.set_defaults(func=cmd_update)
 
+    ug = sub.add_parser("upgrade", help="Upgrade an OmniOS system between signed release generations")
+    ug.add_argument("--plan", action="store_true", help="Show the generation upgrade plan without modifying the system")
+    ug.add_argument("-y", "--yes", action="store_true", help="Do not prompt before upgrading")
+    ug.add_argument("--root", help="Target OmniOS root prefix")
+    ug.add_argument("--repo", help="HTTPS repo URL hosting signed manifest.json")
+    ug.add_argument("--adopt", action="store_true", help="Record the current install as generation 0")
+    ug.add_argument("--rollback", action="store_true", help="Restore DB and generation marker from the previous backup")
+    ug.add_argument("--force", action="store_true", help="Allow generation downgrade")
+    ug.set_defaults(func=cmd_upgrade)
+
     r = sub.add_parser("remove", help="Remove a tracked source-build or converted package install")
     r.add_argument("name", nargs="?", help="Project or converted package name to remove (or omit to list tracked installs)")
     r.add_argument("-U", "--url", help="Source URL or package name to remove, or 'recent' for the last tracked install")
@@ -4270,7 +4418,7 @@ def _normalize_argv(argv: List[str]) -> List[str]:
         "v": "versions",
         "list": "versions",
         "update": "update",
-        "upgrade": "update",
+        "upgrade": "upgrade",
         "u": "update",
         "remove": "remove",
         "uninstall": "remove",

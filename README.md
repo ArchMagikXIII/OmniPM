@@ -178,6 +178,10 @@ omni setup                     # install common build tools for source builds
 omni remove                    # list tracked installs (source builds + converted packages)
 omni remove -U recent          # remove the last tracked install
 omni versions ripgrep          # list versions across Debian/Arch/Fedora/Void
+omni upgrade --plan            # OmniOS: show the signed generation upgrade plan (no changes)
+omni upgrade --adopt           # OmniOS: record the current install as generation 0
+omni upgrade -y                # OmniOS: apply the signed manifest upgrade to the next generation
+omni upgrade --rollback        # OmniOS: restore the DB and generation marker from the last backup
 omni convert package.deb --install  # convert a .deb into a native Arch package and install it
 omni convert package.rpm --install  # convert an RPM into a native Arch package and install it
 omni convert package.xbps --install # convert a Void package into a native Arch package and install it
@@ -209,6 +213,12 @@ omni install fortunes-debian-hints  # auto: no Arch equivalent -> fetch Debian .
 4. **Foreign package conversion** when the input is a `.deb`/`.rpm` file or URL (`omni install <file.deb|file.rpm>`), when requested by name (`omni install <pkg> --deb`, fetched from Debian’s pool), or automatically when a package has no Arch equivalent: builds a native Arch package with mapped dependencies and installs it through pacman.
 5. **Source-build fallback** when no verified native equivalent exists, or directly with `omni install -U <url>`.
 6. **Heuristic result** for display/translation output when nothing is confirmed; install treats this as unresolved rather than passing a guessed name to the host manager.
+
+### OmniOS generation upgrades
+
+On OmniOS, `omni upgrade` moves the system from generation N to N+1 from an HTTPS release repo hosting a `manifest.json` plus a detached signature (`manifest.json.minisig`, `.asc`, `.gpg` or `.sig`). The manifest is verified against the trusted keys in `/etc/omni/keys` **before** anything is downloaded, and every `.omni` package it lists is SHA256-verified before the first file is written. The repo defaults to the first `https://` entry in `/etc/omni/repos.conf` (override with `--repo`).
+
+The plan prints the current and target generation/commit, the manifest digest, package upgrades, new packages, kernel change, `/boot` free space and any reboot reasons (glibc/systemd/kernel). `--plan` stops there. Applying an upgrade backs up `/var/lib/omni/installed.json` and `/etc/omni/generation.json` under `/var/lib/omni/upgrade-backups/`, takes a best-effort read-only Btrfs snapshot when it is upgrading the real root, installs the verified packages, and only then records the new generation in `/etc/omni/generation.json`. Downgrades are refused unless `--force` is passed, and a manifest whose `min_omnipm_version` exceeds the running OmniPM is refused. `--rollback` restores the DB and generation marker from the recorded backup; it does not delete files already installed.
 
 ## Omni-native package groundwork
 

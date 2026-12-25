@@ -1,6 +1,6 @@
 # fish completion for omni
 complete -c omni -f
-complete -c omni -n "__fish_use_subcommand" -a "search install translate detect info versions mappings update remove setup self-update version convert base-provides" -d "omni command"
+complete -c omni -n "__fish_use_subcommand" -a "search install translate detect info versions mappings update upgrade remove setup self-update version convert base-provides" -d "omni command"
 complete -c omni -n "__fish_seen_subcommand_from search" -l local -d "Search local/native package manager"
 complete -c omni -n "__fish_seen_subcommand_from search" -l native -d "Filter to detected native distro"
 complete -c omni -n "__fish_seen_subcommand_from search" -l to -d "Target family"
@@ -24,6 +24,13 @@ complete -c omni -n "__fish_seen_subcommand_from convert" -l install -d "Install
 complete -c omni -n "__fish_seen_subcommand_from convert" -l root -d "Install into this root prefix"
 complete -c omni -n "__fish_seen_subcommand_from convert" -s y -l yes -d "Auto confirm"
 complete -c omni -n "__fish_seen_subcommand_from install convert" -l force -d "Install despite missing dependencies"
+complete -c omni -n "__fish_seen_subcommand_from upgrade" -l plan -d "Show the generation upgrade plan only"
+complete -c omni -n "__fish_seen_subcommand_from upgrade" -s y -l yes -d "Do not prompt before upgrading"
+complete -c omni -n "__fish_seen_subcommand_from upgrade" -l root -d "Target OmniOS root prefix"
+complete -c omni -n "__fish_seen_subcommand_from upgrade" -l repo -d "HTTPS repo URL hosting signed manifest.json"
+complete -c omni -n "__fish_seen_subcommand_from upgrade" -l adopt -d "Record the current install as generation 0"
+complete -c omni -n "__fish_seen_subcommand_from upgrade" -l rollback -d "Restore DB and generation marker from the previous backup"
+complete -c omni -n "__fish_seen_subcommand_from upgrade" -l force -d "Allow generation downgrade"
 complete -c omni -n "__fish_seen_subcommand_from base-provides" -l manager -d "Host package manager"
 complete -c omni -n "__fish_seen_subcommand_from base-provides" -l root -d "Read package databases under this root"
 complete -c omni -n "__fish_seen_subcommand_from base-provides" -l output -d "Write base-provides JSON file"
