@@ -246,6 +246,48 @@ def install_trusted_key(root: Path, key_file: Path) -> Path:
     return dest
 
 
+def generate_release_key(
+    root: Path, *, bits: int = 4096, private_path: Optional[Path] = None
+) -> Tuple[Path, Path]:
+    """Generate a release signing keypair and trust the public half.
+
+    The private key is written to ``private_path`` (default
+    ``./omnios-release.pem``, mode 0600) and the public key is
+    installed under ``<root>/etc/omni/keys/``.
+    """
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise ValueError("omni: openssl is required to generate a signing key")
+    priv = Path(private_path) if private_path else Path.cwd() / "omnios-release.pem"
+    if priv.exists():
+        raise ValueError(f"omni: refusing to overwrite existing private key: {priv}")
+    proc = subprocess.run(
+        [openssl, "genpkey", "-algorithm", "RSA",
+         "-pkeyopt", f"rsa_keygen_bits:{int(bits)}", "-out", str(priv)],
+        capture_output=True, text=True, timeout=600, check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(
+            f"omni: openssl key generation failed: {proc.stderr.strip() or proc.returncode}"
+        )
+    os.chmod(priv, 0o600)
+    pub = priv.with_name(priv.name[: -len(priv.suffix)] + ".pub" if priv.suffix else priv.name + ".pub")
+    proc = subprocess.run(
+        [openssl, "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    if proc.returncode != 0:
+        try:
+            priv.unlink()
+        except OSError:
+            pass
+        raise ValueError(
+            f"omni: openssl could not derive the public key: {proc.stderr.strip() or proc.returncode}"
+        )
+    dest = install_trusted_key(root, pub)
+    return priv, dest
+
+
 def _fetch_verified_manifest(root: Path, repo_url: str) -> Tuple[bytes, Dict[str, Any], str]:
     """Fetch manifest.json over HTTPS and verify its detached signature."""
     repo_url = normalize_repo_url(repo_url)
@@ -257,7 +299,8 @@ def _fetch_verified_manifest(root: Path, repo_url: str) -> Tuple[bytes, Dict[str
         raise ValueError(
             f"omni: refusing unverified manifest: no trusted signing keys in {key_dir}\n"
             f"  Install the release public key there ({_KEY_SUFFIX_HINT}; root-owned "
-            "and not group/world writable), or run `omni upgrade --key <public-key-file>`.\n"
+            "and not group/world writable), or run `omni upgrade --key release.pub`.\n"
+            "  (`omni upgrade --key` with no path generates a new keypair for you.)\n"
             f"  The repo must also serve manifest.json plus one of: {', '.join(_MANIFEST_SIG_NAMES)}."
         )
     base_url = repo_url.rstrip("/")

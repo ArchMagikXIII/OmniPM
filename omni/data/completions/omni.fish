@@ -28,7 +28,7 @@ complete -c omni -n "__fish_seen_subcommand_from upgrade" -l plan -d "Show the g
 complete -c omni -n "__fish_seen_subcommand_from upgrade" -s y -l yes -d "Do not prompt before upgrading"
 complete -c omni -n "__fish_seen_subcommand_from upgrade" -l root -d "Target OmniOS root prefix"
 complete -c omni -n "__fish_seen_subcommand_from upgrade" -l repo -d "HTTPS repo URL hosting signed manifest.json"
-complete -c omni -n "__fish_seen_subcommand_from upgrade" -l key -r -d "Install this release public key as a trusted signing key"
+complete -c omni -n "__fish_seen_subcommand_from upgrade" -l key -r -d "Trust this release public key (no value: generate a keypair)"
 complete -c omni -n "__fish_seen_subcommand_from upgrade" -l adopt -d "Record the current install as generation 0"
 complete -c omni -n "__fish_seen_subcommand_from upgrade" -l rollback -d "Restore DB and generation marker from the previous backup"
 complete -c omni -n "__fish_seen_subcommand_from upgrade" -l force -d "Allow generation downgrade"

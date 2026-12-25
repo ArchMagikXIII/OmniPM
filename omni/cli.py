@@ -2381,7 +2381,13 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
 
     try:
         key_file = getattr(args, "key", None)
-        if key_file:
+        if key_file == "":
+            priv, dest = _upgrade.generate_release_key(root)
+            print(f"Generated release signing key:")
+            print(f"  private key: {priv} (keep it secret, mode 0600)")
+            print(f"  public key:  {dest} (installed as a trusted key)")
+            print(f"Sign a release with: openssl dgst -sha256 -sign {priv} -out index.txt.sig index.txt")
+        elif key_file:
             dest = _upgrade.install_trusted_key(root, _P(key_file))
             print(f"Installed trusted signing key: {dest}")
         if getattr(args, "rollback", False):
@@ -4354,7 +4360,10 @@ def build_parser() -> argparse.ArgumentParser:
     ug.add_argument("--root", help="Target OmniOS root prefix")
     ug.add_argument("--repo", help="HTTPS repo URL hosting signed manifest.json")
     ug.add_argument("--adopt", action="store_true", help="Record the current install as generation 0")
-    ug.add_argument("--key", metavar="FILE", help="Install this release public key as a trusted manifest signing key")
+    ug.add_argument(
+        "--key", nargs="?", const="", metavar="FILE",
+        help="Trust this release public key (with no FILE, generate a new keypair and trust its public half)",
+    )
     ug.add_argument("--rollback", action="store_true", help="Restore DB and generation marker from the previous backup")
     ug.add_argument("--force", action="store_true", help="Allow generation downgrade")
     ug.set_defaults(func=cmd_upgrade)

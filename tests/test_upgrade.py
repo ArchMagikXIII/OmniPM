@@ -259,6 +259,36 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         # The mismatch must be caught before any download or backup happens.
         self.assertFalse((self.root / "var/lib/omni/upgrade-backups").exists())
 
+    def test_generate_release_key_installs_public_key(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl required")
+        priv, dest = upgrade.generate_release_key(
+            self.root, bits=2048, private_path=self.tmp / "release-test.pem"
+        )
+        self.assertTrue(priv.is_file())
+        self.assertEqual(priv.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(dest.parent, self.root / "etc/omni/keys")
+        self.assertEqual(dest.suffix, ".pub")
+        self.assertTrue(dest.is_file())
+        self.assertIn(dest, omnios._trusted_keys(self.root))
+
+        # The generated public key actually verifies a signature from the private key.
+        data = self.tmp / "index.txt"
+        data.write_bytes(b"payload\n")
+        sig = self.tmp / "index.txt.sig"
+        subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(priv), "-out", str(sig), str(data)],
+            check=True, capture_output=True,
+        )
+        self.assertTrue(
+            omnios._verify_sig_with_keys(data, sig, "index.txt.sig", [dest])
+        )
+
+        # Refuses to clobber an existing private key.
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.generate_release_key(self.root, bits=2048, private_path=priv)
+        self.assertIn("refusing to overwrite", str(ctx.exception))
+
     def test_cached_sha256_reuses_digest_until_file_changes(self):
         pkg = self.tmp / "pkg-1.0.omni"
         pkg.write_bytes(b"hello")

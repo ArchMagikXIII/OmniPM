@@ -1006,7 +1006,7 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
             )
             print(
                 "omni: publish index.txt.sig (minisign/openssl/gpg) next to index.txt "
-                "and trust the public key in /etc/omni/keys (`omni upgrade --key <pub>`), "
+                "and trust the public key in /etc/omni/keys (`omni upgrade --key release.pub`), "
                 "or set OMNI_ALLOW_UNSIGNED_REPOS=1 for an unsigned/local repo.",
                 file=sys.stderr,
             )

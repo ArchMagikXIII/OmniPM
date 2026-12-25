@@ -5,3 +5,7 @@ __pycache__/
 build/
 dist/
 .venv/
+
+# generated release keys
+omnios-release.pem
+omnios-release.pub
