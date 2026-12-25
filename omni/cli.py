@@ -2613,6 +2613,44 @@ def _omnios_needs_root(root: Optional[str]) -> bool:
     return str(root or "/").strip() in ("", "/") and os.geteuid() != 0
 
 
+_OMNIOS_PRIVILEGED_CODE = (
+    "import json, sys, tarfile\n"
+    "from pathlib import Path\n"
+    "sys.path.insert(0, sys.argv[3])\n"
+    "from omni import omnios\n"
+    "payload = json.loads(sys.argv[1])\n"
+    "action = sys.argv[2]\n"
+    "root = Path(payload.get('root') or '/')\n"
+    "try:\n"
+    "    if action == 'packages':\n"
+    "        rc = omnios.install_packages(payload['names'], root=root, "
+    "dry_run=payload.get('dry_run', False), force=payload.get('force', False), "
+    "expected_versions=payload.get('expected_versions'))\n"
+    "    elif action == 'local':\n"
+    "        rc = omnios.install_local_package(Path(payload['path']), root=root, "
+    "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
+    "    elif action == 'locals':\n"
+    "        rc = omnios.install_local_packages([Path(p) for p in payload['paths']], "
+    "root=root, dry_run=payload.get('dry_run', False), "
+    "force=payload.get('force', False), "
+    "allow_missing_deps=payload.get('allow_missing_deps', False))\n"
+    "    elif action == 'remove':\n"
+    "        rc = omnios.remove_packages(payload['names'], root=root, "
+    "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
+    "    else:\n"
+    "        raise SystemExit(2)\n"
+    "except (ValueError, RuntimeError, OSError, KeyError, tarfile.TarError) as e:\n"
+    "    msg = str(e)\n"
+    "    print(msg if msg.startswith('omni:') else f'omni: {msg}', file=sys.stderr)\n"
+    "    rc = 1\n"
+    "try:\n"
+    "    omnios.flush_pkginfo_cache()\n"
+    "except Exception as e:\n"
+    "    print(f'omni: warning: could not save pkginfo cache: {e}', file=sys.stderr)\n"
+    "raise SystemExit(rc)\n"
+)
+
+
 def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
     """Run an OmniOS install/remove action under sudo on the real root."""
     if shutil.which("sudo") is None:
@@ -2620,45 +2658,12 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
         return 1
     # Never forward a user-writable pkginfo cache into the root process;
     # root uses /var/cache/omni/pkginfo-cache.json and verifies ownership.
-    code = (
-        "import json, sys\n"
-        "from pathlib import Path\n"
-        "sys.path.insert(0, sys.argv[3])\n"
-        "from omni import omnios\n"
-        "payload = json.loads(sys.argv[1])\n"
-        "action = sys.argv[2]\n"
-        "root = Path(payload.get('root') or '/')\n"
-        "try:\n"
-        "    if action == 'packages':\n"
-        "        rc = omnios.install_packages(payload['names'], root=root, "
-        "dry_run=payload.get('dry_run', False), force=payload.get('force', False), "
-        "expected_versions=payload.get('expected_versions'))\n"
-        "    elif action == 'local':\n"
-        "        rc = omnios.install_local_package(Path(payload['path']), root=root, "
-        "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
-        "    elif action == 'locals':\n"
-        "        rc = omnios.install_local_packages([Path(p) for p in payload['paths']], "
-        "root=root, dry_run=payload.get('dry_run', False), "
-        "force=payload.get('force', False), "
-        "allow_missing_deps=payload.get('allow_missing_deps', False))\n"
-        "    elif action == 'remove':\n"
-        "        rc = omnios.remove_packages(payload['names'], root=root, "
-        "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
-        "    else:\n"
-        "        raise SystemExit(2)\n"
-        "except (ValueError, RuntimeError, OSError) as e:\n"
-        "    msg = str(e)\n"
-        "    print(msg if msg.startswith('omni:') else f'omni: {msg}', file=sys.stderr)\n"
-        "    rc = 1\n"
-        "omnios.flush_pkginfo_cache()\n"
-        "raise SystemExit(rc)\n"
-    )
     proc = subprocess.run(
         [
             "sudo",
             sys.executable,
             "-c",
-            code,
+            _OMNIOS_PRIVILEGED_CODE,
             json.dumps(payload),
             action,
             _omni_package_parent(),

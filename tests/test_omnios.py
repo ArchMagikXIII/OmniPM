@@ -1476,3 +1476,96 @@ class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
         with mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen):
             cache = Path(omnios._fetch_repo(self.root, repo_url, refresh=True))
         self.assertEqual((cache / "sums-1.0.omni").read_bytes(), payload)
+
+    def test_base_dependency_skipped_even_when_present_in_repo(self):
+        self._make_raw_pkg("glibc", "2.44-1", files={"usr/lib64/libc.so.6": b"bad"})
+        self._make_raw_pkg("tool", "1.0", depends=["glibc"], files={"usr/bin/tool": b"ok"})
+        self.assertEqual(omnios.install_packages(["tool"], root=self.root), 0)
+        self.assertTrue((self.root / "usr/bin/tool").exists())
+        self.assertFalse((self.root / "usr/lib64/libc.so.6").exists())
+        self.assertEqual(set(omnios.load_db(self.root)), {"tool"})
+
+    def test_base_package_refused_even_when_absent_from_repo(self):
+        with self.assertRaises(ValueError) as ctx:
+            omnios.install_packages(["glibc"], root=self.root)
+        self.assertIn("base system", str(ctx.exception))
+
+    def test_provides_base_package_is_refused(self):
+        pkg = self._make_raw_pkg(
+            "fakelibc", "1.0", provides=["glibc=2.44"],
+            files={"usr/lib/fakelibc.so": b"bad"},
+        )
+        with self.assertRaises(ValueError) as ctx:
+            omnios.install_packages(["fakelibc"], root=self.root)
+        self.assertIn("provides OmniOS base system package glibc", str(ctx.exception))
+        self.assertEqual(omnios.load_db(self.root), {})
+        with self.assertRaises(ValueError) as ctx2:
+            omnios.install_local_package(pkg, root=self.root)
+        self.assertIn("provides OmniOS base system package glibc", str(ctx2.exception))
+        self.assertFalse((self.root / "usr/lib/fakelibc.so").exists())
+
+    def test_directory_replacement_refused_before_pre_install(self):
+        (self.root / "usr/lib64").mkdir(parents=True)
+        marker = self.root / "tmp/dir-pre-ran"
+        pkg = self.repo / "baddir-1.0.omni"
+        with tarfile.open(pkg, "w:gz") as tf:
+            data = b"pkgname=baddir\npkgver=1.0\narch=x86_64\n"
+            ti = tarfile.TarInfo(".PKGINFO")
+            ti.size = len(data)
+            ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(data))
+            sdata = b"pre_install() { echo ran > /tmp/dir-pre-ran; }\n"
+            sti = tarfile.TarInfo(".INSTALL")
+            sti.size = len(sdata)
+            sti.mode = 0o644
+            tf.addfile(sti, io.BytesIO(sdata))
+            ti = tarfile.TarInfo("usr/lib64")
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = "lib"
+            tf.addfile(ti)
+        with self.assertRaises(ValueError) as ctx:
+            omnios.install_packages(["baddir"], root=self.root)
+        self.assertIn("package baddir would replace it", str(ctx.exception))
+        self.assertTrue((self.root / "usr/lib64").is_dir())
+        self.assertFalse(marker.exists())
+
+    def test_sudo_helper_snippet_handles_errors_cleanly(self):
+        from omni import cli as cli_module
+
+        self._make_raw_pkg("glibc", "2.44-1", files={"usr/lib64/libc.so.6": b"bad"})
+        payload = {"names": ["glibc"], "root": str(self.root), "dry_run": False, "force": False}
+        proc = subprocess.run(
+            [
+                cli_module.sys.executable,
+                "-c",
+                cli_module._OMNIOS_PRIVILEGED_CODE,
+                json.dumps(payload),
+                "packages",
+                cli_module._omni_package_parent(),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("omni: refusing to install glibc", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+        # Dependency cycle (KeyError) must also print omni: error, not traceback.
+        self._make_raw_pkg("cyca", "1.0", depends=["cycb"])
+        self._make_raw_pkg("cycb", "1.0", depends=["cyca"])
+        proc2 = subprocess.run(
+            [
+                cli_module.sys.executable,
+                "-c",
+                cli_module._OMNIOS_PRIVILEGED_CODE,
+                json.dumps({"names": ["cyca"], "root": str(self.root)}),
+                "packages",
+                cli_module._omni_package_parent(),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc2.returncode, 1)
+        self.assertNotIn("Traceback", proc2.stderr)

@@ -1189,6 +1189,16 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
         name = _dep_base(raw_name)
         if not name or name in seen:
             return
+        if name in BASE_PACKAGES:
+            if not top:
+                # Always skip base packages as dependencies (even if a repo
+                # or stale cache contains a package of that name).
+                seen.add(name)
+                return
+            raise ValueError(
+                f"omni: refusing to install {name}: it is part of the OmniOS "
+                "base system and is not managed by omni"
+            )
         info = by_name.get(name)
         if name in db and name not in chain:
             # Already installed: skip when no repo version exists (base
@@ -1211,10 +1221,6 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
                 seen.add(name)
                 return
         if info is None:
-            if name in BASE_PACKAGES:
-                # Provided by the base system; omni never installs it.
-                seen.add(name)
-                return
             if allow_missing:
                 print(
                     f"omni: warning: skipping missing dependency: {name} "
@@ -1494,7 +1500,7 @@ def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
 
 
 def _refuse_base_packages(plan: List[Dict[str, object]]) -> None:
-    """Refuse packages that belong to the OmniOS base system."""
+    """Refuse packages that are (or claim to provide) an OmniOS base package."""
     for info in plan:
         name = _dep_base(info.get("pkgname"))
         if name in BASE_PACKAGES:
@@ -1502,6 +1508,13 @@ def _refuse_base_packages(plan: List[Dict[str, object]]) -> None:
                 f"omni: refusing to install {name}: it is part of the OmniOS "
                 "base system and is not managed by omni"
             )
+        for prov in info.get("provides") or []:
+            pname = _dep_base(prov)
+            if pname in BASE_PACKAGES:
+                raise ValueError(
+                    f"omni: refusing to install {name}: it provides OmniOS "
+                    f"base system package {pname}, which is not managed by omni"
+                )
 
 
 def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False) -> int:
@@ -1607,7 +1620,10 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         )
                     dest = root / rel
                     if dest.is_dir() and not dest.is_symlink():
-                        raise ValueError(f"omni: refusing to overwrite directory: {rel}")
+                        raise ValueError(
+                            f"omni: refusing to overwrite directory: {rel} "
+                            f"(package {name} would replace it)"
+                        )
                     if (
                         (dest.is_symlink() or dest.exists())
                         and rel not in old_files
