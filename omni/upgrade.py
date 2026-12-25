@@ -246,21 +246,42 @@ def install_trusted_key(root: Path, key_file: Path) -> Path:
     return dest
 
 
+def _public_key_path(priv: Path) -> Path:
+    return priv.with_name(priv.name[: -len(priv.suffix)] + ".pub" if priv.suffix else priv.name + ".pub")
+
+
 def generate_release_key(
-    root: Path, *, bits: int = 4096, private_path: Optional[Path] = None
+    root: Path, *, bits: int = 4096, private_path: Optional[Path] = None,
+    reuse_existing: bool = True,
 ) -> Tuple[Path, Path]:
     """Generate a release signing keypair and trust the public half.
 
     The private key is written to ``private_path`` (default
     ``./omnios-release.pem``, mode 0600) and the public key is
-    installed under ``<root>/etc/omni/keys/``.
+    installed under ``<root>/etc/omni/keys/``. An existing private key is
+    reused: its public half is re-derived and trusted again, so re-running
+    the command is idempotent.
     """
     openssl = shutil.which("openssl")
     if not openssl:
         raise ValueError("omni: openssl is required to generate a signing key")
     priv = Path(private_path) if private_path else Path.cwd() / "omnios-release.pem"
     if priv.exists():
-        raise ValueError(f"omni: refusing to overwrite existing private key: {priv}")
+        if not reuse_existing:
+            raise ValueError(f"omni: refusing to overwrite existing private key: {priv}")
+        pub = _public_key_path(priv)
+        proc = subprocess.run(
+            [openssl, "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        if proc.returncode != 0:
+            raise ValueError(
+                f"omni: {priv} exists but is not a usable private key "
+                f"({proc.stderr.strip() or proc.returncode}); remove it or pass "
+                "--key <public-key-file> to trust an existing key"
+            )
+        os.chmod(priv, 0o600)
+        return priv, install_trusted_key(root, pub)
     proc = subprocess.run(
         [openssl, "genpkey", "-algorithm", "RSA",
          "-pkeyopt", f"rsa_keygen_bits:{int(bits)}", "-out", str(priv)],
@@ -271,7 +292,7 @@ def generate_release_key(
             f"omni: openssl key generation failed: {proc.stderr.strip() or proc.returncode}"
         )
     os.chmod(priv, 0o600)
-    pub = priv.with_name(priv.name[: -len(priv.suffix)] + ".pub" if priv.suffix else priv.name + ".pub")
+    pub = _public_key_path(priv)
     proc = subprocess.run(
         [openssl, "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
         capture_output=True, text=True, timeout=120, check=False,

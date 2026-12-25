@@ -380,10 +380,28 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             omnios._verify_sig_with_keys(data, sig, "index.txt.sig", [dest])
         )
 
-        # Refuses to clobber an existing private key.
+        # Re-running is idempotent: the existing key is reused and re-trusted.
+        priv2, dest2 = upgrade.generate_release_key(
+            self.root, bits=2048, private_path=priv
+        )
+        self.assertEqual(priv2, priv)
+        self.assertEqual(dest2, dest)
+        self.assertEqual(priv2.read_bytes(), priv.read_bytes())
+        self.assertEqual(dest2.stat().st_mode & 0o777, 0o644)
+
+        # Regenerating can be forced off.
         with self.assertRaises(ValueError) as ctx:
-            upgrade.generate_release_key(self.root, bits=2048, private_path=priv)
+            upgrade.generate_release_key(
+                self.root, bits=2048, private_path=priv, reuse_existing=False
+            )
         self.assertIn("refusing to overwrite", str(ctx.exception))
+
+        # A file that is not a usable private key is reported clearly.
+        junk = self.tmp / "junk.pem"
+        junk.write_text("not a key\n", encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.generate_release_key(self.root, private_path=junk)
+        self.assertIn("not a usable private key", str(ctx.exception))
 
     def test_cached_sha256_reuses_digest_until_file_changes(self):
         pkg = self.tmp / "pkg-1.0.omni"

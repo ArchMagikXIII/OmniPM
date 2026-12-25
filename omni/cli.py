@@ -2392,9 +2392,14 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 if rc != 0:
                     return rc
             else:
+                had_key = (_P.cwd() / "omnios-release.pem").exists()
                 priv, dest = _upgrade.generate_release_key(root)
-                print(f"Generated release signing key:")
-                print(f"  private key: {priv} (keep it secret, mode 0600)")
+                print(
+                    f"Reused existing release signing key: {priv}" if had_key
+                    else "Generated release signing key:"
+                )
+                if not had_key:
+                    print(f"  private key: {priv} (keep it secret, mode 0600)")
                 print(f"  public key:  {dest} (installed as a trusted key)")
                 print(f"Sign a release with: openssl dgst -sha256 -sign {priv} -out index.txt.sig index.txt")
         elif key_file:
@@ -2908,18 +2913,21 @@ try:
         print(f"Installed trusted signing key: {dest}")
     elif action == "upgrade_keygen":
         from omni import upgrade
-        priv, dest = upgrade.generate_release_key(
-            root,
-            private_path=Path(payload["private_path"]) if payload.get("private_path") else None,
-        )
+        priv_path = Path(payload["private_path"]) if payload.get("private_path") else None
+        had_key = bool(priv_path and priv_path.exists())
+        priv, dest = upgrade.generate_release_key(root, private_path=priv_path)
         uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
         if uid and gid:
             try:
                 os.chown(priv, int(uid), int(gid))
             except OSError:
                 pass
-        print("Generated release signing key:")
-        print(f"  private key: {priv} (keep it secret, mode 0600)")
+        print(
+            f"Reused existing release signing key: {priv}" if had_key
+            else "Generated release signing key:"
+        )
+        if not had_key:
+            print(f"  private key: {priv} (keep it secret, mode 0600)")
         print(f"  public key:  {dest} (installed as a trusted key)")
         print(f"Sign a release with: openssl dgst -sha256 -sign {priv} -out index.txt.sig index.txt")
     elif action == "upgrade_adopt":
