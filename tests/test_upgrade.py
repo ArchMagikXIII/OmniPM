@@ -29,10 +29,14 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         self.repo.mkdir()
         (self.root / "etc/omni/repos.conf").write_text(f"{self.repo}\n", encoding="utf-8")
 
-    def _make_pkg(self, name, version, files):
-        path = self.repo / f"{name}-{version}.omni"
+    def _make_pkg(self, name, version, files, depends=()):
+        return self._make_pkg_in(self.repo, name, version, files, depends=depends)
+
+    def _make_pkg_in(self, dirpath, name, version, files, depends=()):
+        path = Path(dirpath) / f"{name}-{version}.omni"
         with tarfile.open(path, "w:gz") as tf:
-            info = f"pkgname={name}\npkgver={version}\narch=x86_64\n".encode()
+            deps = "".join(f"depends={d}\n" for d in depends)
+            info = f"pkgname={name}\npkgver={version}\narch=x86_64\n{deps}".encode()
             ti = tarfile.TarInfo(".PKGINFO")
             ti.size = len(info)
             ti.mode = 0o644
@@ -427,6 +431,90 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             upgrade.generate_release_key(self.root, private_path=junk)
         self.assertIn("not a usable private key", str(ctx.exception))
+
+    def test_lazy_repo_fetch_downloads_only_needed_packages(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl required")
+        repo = self.tmp / "lazyrepo"
+        repo.mkdir()
+        self._make_pkg_in(repo, "alpha", "1.0", {"usr/bin/alpha": b"a"}, depends=["beta"])
+        self._make_pkg_in(repo, "beta", "2.0", {"usr/lib/beta": b"b"})
+
+        priv = self.tmp / "release.pem"
+        pub = self.tmp / "release.pub"
+        subprocess.run(
+            ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+             "-out", str(priv)], check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+            check=True, capture_output=True,
+        )
+        script = Path(__file__).resolve().parents[1] / "scripts" / "sign-repo.py"
+        proc = subprocess.run(
+            [sys.executable, str(script), str(repo), "--key", str(priv)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        index_bytes = (repo / "index.txt").read_bytes()
+        sig_bytes = (repo / "index.txt.sig").read_bytes()
+        self.assertIn(b'"name":"alpha"', index_bytes)
+
+        upgrade.install_trusted_key(self.root, pub)
+        url = "https://repo.example/omni"
+        (self.root / "etc/omni/repos.conf").write_text(f"{url}\n", encoding="utf-8")
+
+        requested: list = []
+
+        class Resp:
+            def __init__(self, data):
+                self._buf = io.BytesIO(data)
+
+            def read(self, size=-1):
+                return self._buf.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            full = getattr(req, "full_url", str(req))
+            name = full.rsplit("/", 1)[-1]
+            requested.append(name)
+            if name == "index.txt":
+                return Resp(index_bytes)
+            if name == "index.txt.sig":
+                return Resp(sig_bytes)
+            pkg = repo / name
+            if pkg.is_file():
+                return Resp(pkg.read_bytes())
+            raise FileNotFoundError(full)
+
+        with mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen):
+            dirs = omnios.repo_dirs(self.root, fetch_remote=True)
+            self.assertEqual(len(dirs), 1)
+            cache = dirs[0]
+            # Lazy: metadata cached, packages not downloaded.
+            self.assertTrue((cache / ".meta.json").is_file())
+            self.assertEqual(list(cache.glob("*.omni")), [])
+            names = {str(i["pkgname"]) for i in omnios._iter_repo_packages(self.root)}
+            self.assertEqual(names, {"alpha", "beta"})
+
+            rc = omnios.install_packages(["alpha"], root=self.root)
+            self.assertEqual(rc, 0)
+
+        # Only the packages the plan needed were fetched.
+        self.assertIn("alpha-1.0.omni", requested)
+        self.assertIn("beta-2.0.omni", requested)
+        self.assertEqual(
+            {n for n in requested if n.endswith(".omni")},
+            {"alpha-1.0.omni", "beta-2.0.omni"},
+        )
+        db = omnios.load_db(self.root)
+        self.assertEqual(db["alpha"]["version"], "1.0")
+        self.assertEqual(db["beta"]["version"], "2.0")
 
     def test_cached_sha256_reuses_digest_until_file_changes(self):
         pkg = self.tmp / "pkg-1.0.omni"

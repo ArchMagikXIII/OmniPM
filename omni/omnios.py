@@ -697,7 +697,8 @@ def _parse_index_lines(text: str, url: str) -> List[Tuple[str, Optional[str]]]:
     seen: set = set()
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not line or line.startswith("#") or line.startswith("{"):
+            # JSON metadata lines (see _parse_index_meta) are not entries.
             continue
         parts = line.split()
         raw_name: Optional[str] = None
@@ -741,6 +742,61 @@ def _parse_index_lines(text: str, url: str) -> List[Tuple[str, Optional[str]]]:
         seen.add(base)
         entries.append((base, expected_sha))
     return entries
+
+
+def _parse_index_meta(text: str) -> Dict[str, Dict[str, object]]:
+    """Parse optional JSON metadata lines from a repo index.txt.
+
+    One JSON object per line:
+
+        {"file": "foo-1.0.omni", "sha256": "\u2026", "name": "foo",
+         "version": "1.0", "depends": ["\u2026"], "provides": ["\u2026"],
+         "description": "\u2026"}
+
+    When every package in the index has metadata, ``omni`` can resolve an
+    install plan without downloading the packages first (lazy fetch).
+    """
+    meta: Dict[str, Dict[str, object]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        fname = _sanitize_index_filename(str(obj.get("file") or ""))
+        if fname is None:
+            continue
+        name = str(obj.get("name") or "").strip()
+        if not name or not _PKGNAME_RE.match(name):
+            continue
+        sha = str(obj.get("sha256") or "").strip().lower()
+        if sha and not _SHA256_RE.match(sha):
+            continue
+        entry: Dict[str, object] = {
+            "file": fname,
+            "pkgname": name,
+            "pkgver": str(obj.get("version") or "").strip(),
+        }
+        if sha:
+            entry["sha256"] = sha
+        deps = obj.get("depends")
+        if isinstance(deps, list):
+            entry["depends"] = [str(d) for d in deps if str(d).strip()]
+        provs = obj.get("provides")
+        if isinstance(provs, list):
+            entry["provides"] = [str(p) for p in provs if str(p).strip()]
+        desc = str(obj.get("description") or "").strip()
+        if desc:
+            entry["description"] = desc
+        arch = str(obj.get("arch") or "").strip()
+        if arch:
+            entry["arch"] = arch
+        meta[fname] = entry
+    return meta
 
 
 def _parse_sha256sums(text: str) -> Dict[str, str]:
@@ -866,7 +922,7 @@ def _remote_policy(root: Path) -> Tuple[bool, bool, bool]:
 
 
 def _verify_repo_index(
-    root: Path, base_url: str, index_bytes: bytes
+    root: Path, base_url: str, index_bytes: bytes, prefer: Optional[str] = None
 ) -> Tuple[bool, str, Optional[str], Optional[bytes]]:
     """Verify detached signature on index.txt.
 
@@ -884,7 +940,13 @@ def _verify_repo_index(
         idx_path = Path(td) / "index.txt"
         idx_path.write_bytes(index_bytes)
         saw_sig = False
-        for sig_name in _SIG_NAMES:
+        sig_names = list(_SIG_NAMES)
+        if prefer and prefer in sig_names:
+            # Try the flavour this repo used last time first, so a sync does not
+            # spend a round trip on every other flavour's 404.
+            sig_names.remove(prefer)
+            sig_names.insert(0, prefer)
+        for sig_name in sig_names:
             try:
                 req = urllib.request.Request(
                     f"{base_url}/{sig_name}", headers={"User-Agent": "OmniPM"}
@@ -923,6 +985,37 @@ def _save_verified_index(cache: Path, index_bytes: bytes, sig_name: str,
     os.replace(sig_tmp, sig_file)
 
 
+_META_NAME = ".meta.json"
+
+
+def _save_repo_meta(cache: Path, meta: Dict[str, Dict[str, object]], url: str) -> None:
+    """Persist per-package metadata parsed from the signed index."""
+    if not meta:
+        try:
+            (cache / _META_NAME).unlink()
+        except OSError:
+            pass
+        return
+    payload = {"url": url, "packages": meta}
+    tmp = cache / (_META_NAME + ".part")
+    tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp, cache / _META_NAME)
+
+
+def _load_repo_meta(cache: Path) -> Optional[Dict[str, object]]:
+    """Return the cached repo metadata payload (url + packages) if present."""
+    path = Path(cache) / _META_NAME
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("packages"), dict):
+        return None
+    return data
+
+
 def _verify_cached_repo(root: Path, cache: Path, url: str) -> Tuple[bool, str]:
     """Verify a cached remote repo's saved index signature and package SHA256s."""
     keys = _trusted_keys(root)
@@ -953,10 +1046,20 @@ def _verify_cached_repo(root: Path, cache: Path, url: str) -> Tuple[bool, str]:
         if sha is None:
             return False, f"cached index entry {base} lacks inline SHA256"
         expected[base] = sha
-    # Every .omni present in the cache must be listed in the signed index and match its SHA256.
+    # A lazy cache keeps only the signed index + metadata; packages are
+    # fetched on demand, so an empty package set is fine when metadata
+    # covers the index.
     pkgs = sorted(cache.glob("*.omni"))
-    if not pkgs and expected:
+    meta = _load_repo_meta(cache)
+    meta_pkgs = dict(meta.get("packages") or {}) if meta else {}
+    if not pkgs and expected and not meta_pkgs:
         return False, "cached repo has no packages"
+    for base, want_sha in expected.items():
+        entry = meta_pkgs.get(base)
+        if entry is not None:
+            meta_sha = str((entry or {}).get("sha256") or "").lower() if isinstance(entry, dict) else ""
+            if meta_sha and meta_sha != want_sha:
+                return False, f"cached metadata for {base} does not match the signed index"
     for pkg in pkgs:
         want = expected.get(pkg.name)
         if want is None:
@@ -969,12 +1072,15 @@ def _verify_cached_repo(root: Path, cache: Path, url: str) -> Tuple[bool, str]:
     return True, "verified"
 
 
+_DOWNLOAD_RETRIES = 3
+
+
 def _download_jobs() -> int:
     """Worker count for parallel repo downloads (OMNI_DOWNLOAD_JOBS overrides)."""
     raw = os.environ.get("OMNI_DOWNLOAD_JOBS", "").strip()
     if raw.isdigit() and int(raw) > 0:
         return min(int(raw), 32)
-    return max(1, min(8, os.cpu_count() or 2))
+    return max(1, min(4, os.cpu_count() or 2))
 
 
 def _download_one_package(base_url: str, base: str, dest: Path,
@@ -984,41 +1090,47 @@ def _download_one_package(base_url: str, base: str, dest: Path,
 
     Returns None on success (or an unchanged 304) and an error string on failure.
     """
-    tmp: Optional[Path] = None
-    try:
-        dl_url = f"{base_url}/{urllib.parse.quote(base, safe='')}"
-        req = urllib.request.Request(dl_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=120) as r:
-            if getattr(r, "status", None) == 304 and dest.is_file():
-                return None
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=dest.name + ".", suffix=".part", dir=str(dest.parent)
-            )
-            os.close(fd)
-            tmp = Path(tmp_name)
-            with open(tmp, "wb") as f:
-                written = _copy_limited(r, f, _MAX_PACKAGE_BYTES, base)
-        if written == 0:
-            raise OSError(f"empty package file: {base}")
-        if expected_sha is not None:
-            actual_sha = _sha256_file(tmp)
-            if actual_sha != expected_sha:
-                raise ValueError(
-                    f"SHA256 mismatch for {base}: expected {expected_sha}, got {actual_sha}"
-                )
-        os.replace(tmp, dest)
-        return None
-    except urllib.error.HTTPError as e:
-        if e.code == 304 and dest.is_file():
-            return None
-        err: Optional[str] = str(e)
-    except Exception as e:
-        err = str(e)
-    if tmp is not None:
+    dl_url = f"{base_url}/{urllib.parse.quote(base, safe='')}"
+    err: Optional[str] = None
+    for attempt in range(_DOWNLOAD_RETRIES):
+        tmp: Optional[Path] = None
         try:
-            tmp.unlink()
-        except OSError:
-            pass
+            req = urllib.request.Request(dl_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=120) as r:
+                if getattr(r, "status", None) == 304 and dest.is_file():
+                    return None
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=dest.name + ".", suffix=".part", dir=str(dest.parent)
+                )
+                os.close(fd)
+                tmp = Path(tmp_name)
+                with open(tmp, "wb") as f:
+                    written = _copy_limited(r, f, _MAX_PACKAGE_BYTES, base)
+            if written == 0:
+                raise OSError(f"empty package file: {base}")
+            if expected_sha is not None:
+                actual_sha = _sha256_file(tmp)
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"SHA256 mismatch for {base}: expected {expected_sha}, got {actual_sha}"
+                    )
+            os.replace(tmp, dest)
+            return None
+        except urllib.error.HTTPError as e:
+            if e.code == 304 and dest.is_file():
+                return None
+            err = str(e)
+        except Exception as e:
+            err = str(e)
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        if attempt + 1 < _DOWNLOAD_RETRIES:
+            # GitHub's release CDN occasionally 404s or truncates under load;
+            # a short backoff makes those retries succeed.
+            time.sleep(0.4 * (attempt + 1))
     return err or "download failed"
 
 
@@ -1102,8 +1214,16 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
             last_error = e
             continue
         fetched_index = True
+        preferred_sig: Optional[str] = None
+        for cand_dir in candidates:
+            for cand in _SIG_NAMES:
+                if (cand_dir / f".{cand}").is_file():
+                    preferred_sig = cand
+                    break
+            if preferred_sig:
+                break
         sig_ok, sig_status, sig_name, sig_bytes = _verify_repo_index(
-            root, base_url, index_bytes
+            root, base_url, index_bytes, prefer=preferred_sig
         )
         if not sig_ok:
             _record_repo_error(url, sig_status)
@@ -1138,6 +1258,34 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
         listed: List[Tuple[str, Path, Optional[str]]] = [
             (base, cache / base, sha) for base, sha in parsed
         ]
+        # Lazy mode: when the signed index carries metadata for every package,
+        # resolve and verify from that metadata and download only the packages an
+        # install/upgrade actually needs.
+        index_meta = _parse_index_meta(index_bytes.decode("utf-8", "replace"))
+        lazy = (
+            bool(parsed)
+            and all(base in index_meta for base, _sha in parsed)
+            and not _env_truthy("OMNI_EAGER_REPO")
+        )
+        if lazy:
+            try:
+                _save_verified_index(cache, index_bytes, sig_name or "", sig_bytes or b"") \
+                    if sig_name and sig_bytes is not None else None
+            except OSError:
+                pass
+            try:
+                _save_repo_meta(cache, index_meta, base_url)
+            except OSError:
+                pass
+            keep = {base for base, _sha in parsed}
+            for old in cache.glob("*.omni"):
+                if old.name not in keep:
+                    try:
+                        old.unlink()
+                    except OSError:
+                        pass
+            _LAST_REPO_ERRORS.pop(url, None)
+            return cache
         pending: List[Tuple[str, Path, Optional[str], Dict[str, str]]] = []
         for base, dest, expected_sha in listed:
             need_download = True
@@ -1247,6 +1395,36 @@ def _iter_repo_packages(root: Path, fetch_remote: bool = True,
     for d in dirs:
         if not d.is_dir():
             continue
+        meta = _load_repo_meta(d)
+        if meta:
+            url = str(meta.get("url") or "")
+            packages = meta.get("packages") or {}
+            for fname in sorted(packages):
+                entry = packages.get(fname)
+                if not isinstance(entry, dict):
+                    continue
+                pkg = d / str(fname)
+                info: Optional[Dict[str, object]] = None
+                if pkg.is_file():
+                    info = read_pkginfo(pkg)
+                if not info or not info.get("pkgname"):
+                    info = {
+                        "pkgname": str(entry.get("pkgname") or ""),
+                        "pkgver": str(entry.get("pkgver") or ""),
+                        "depends": list(entry.get("depends") or []),
+                        "provides": list(entry.get("provides") or []),
+                        "description": str(entry.get("description") or ""),
+                        "sha256": str(entry.get("sha256") or ""),
+                        "repo_url": url,
+                        "lazy": not pkg.is_file(),
+                    }
+                    if entry.get("arch"):
+                        info["arch"] = entry["arch"]
+                if info.get("pkgname"):
+                    info["file"] = str(pkg)
+                    info["repo"] = str(d)
+                    yield info
+            continue
         for pkg in sorted(d.glob("*.omni")):
             info = read_pkginfo(pkg)
             if info and info.get("pkgname"):
@@ -1311,6 +1489,20 @@ def local_package_info_omnios(package: str, root: Path = Path("/"),
         if info and _dep_base(info.get("pkgname")) == want:
             return {"name": package, "exists": True, "repo": str(pkg.parent),
                     "manager": "omni", "version": info.get("pkgver"), "file": str(pkg)}
+    # Metadata-only (lazy) repos: names and versions come from the signed index.
+    for d in dirs:
+        meta = _load_repo_meta(d)
+        if not meta:
+            continue
+        for fname, entry in sorted((meta.get("packages") or {}).items()):
+            if not isinstance(entry, dict):
+                continue
+            if _dep_base(entry.get("pkgname")) == want or any(
+                _dep_base(p) == want for p in (entry.get("provides") or [])
+            ):
+                return {"name": package, "exists": True, "repo": str(d),
+                        "manager": "omni", "version": entry.get("pkgver"),
+                        "file": str(d / str(fname))}
     for d in dirs:
         if not d.is_dir():
             continue
@@ -1923,9 +2115,45 @@ def _is_conffile(rel: str) -> bool:
     return _norm(rel).startswith("etc/")
 
 
+def _materialize_plan(plan: List[Dict[str, object]], root: Path) -> int:
+    """Download metadata-only (lazy) plan entries before installing them."""
+    groups: Dict[str, List[Tuple[str, Path, Optional[str], Dict[str, str]]]] = {}
+    for info in plan:
+        if not info.get("lazy"):
+            continue
+        pkg = Path(str(info.get("file") or ""))
+        if pkg.is_file():
+            continue
+        url = str(info.get("repo_url") or "").rstrip("/")
+        sha = str(info.get("sha256") or "")
+        if not url or not sha:
+            print(f"omni: cannot fetch {pkg.name}: repo URL or SHA256 is missing")
+            return 1
+        try:
+            pkg.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            print(f"omni: cannot prepare the repo cache for {pkg.name}: {e}")
+            return 1
+        groups.setdefault(url, []).append(
+            (pkg.name, pkg, sha, {"User-Agent": "OmniPM"})
+        )
+    for url, items in groups.items():
+        failures = _download_packages(url, items)
+        if failures:
+            print(f"omni: could not download {failures[0][0]}: {failures[0][1]}")
+            return 1
+        for name, dest, _sha, _headers in items:
+            if not dest.is_file():
+                print(f"omni: downloading {name} did not produce {dest}")
+                return 1
+    return 0
+
+
 def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False,
                   allow_replace: bool = False) -> int:
     _refuse_base_packages(plan)
+    if _materialize_plan(plan, root) != 0:
+        return 1
     db = load_db(root)
     for info in plan:
         _check_pkg_arch(info, root)
