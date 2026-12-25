@@ -50,6 +50,7 @@ class UpgradePlan:
     kernel_change: Optional[Tuple[str, str]] = None
     reboot_reasons: List[str] = field(default_factory=list)
     min_omnipm_version: Optional[str] = None
+    omnipm_pin: str = ""
     download_count: int = 0
     boot_free_bytes: Optional[int] = None
 
@@ -542,6 +543,7 @@ def plan_upgrade(
         kernel_change=kernel_change,
         reboot_reasons=reboot_reasons,
         min_omnipm_version=valid.get("min_omnipm_version"),
+        omnipm_pin=valid.get("omnipm_pin") or "",
         download_count=len(upgrades) + len(installs),
         boot_free_bytes=_boot_free_bytes(root),
     )
@@ -555,6 +557,10 @@ def format_upgrade_plan(plan: UpgradePlan) -> List[str]:
         f"Manifest SHA256: {plan.manifest_sha256}",
         f"Repo: {plan.repo_url}",
     ]
+    if plan.omnipm_pin:
+        lines.append(
+            f"OmniPM pin: {plan.omnipm_pin[:12]} (this generation expects that OmniPM commit)"
+        )
     if plan.upgrades:
         lines.append(f"Package upgrades ({len(plan.upgrades)}):")
         for name, old_ver, new_ver, _f, _s in plan.upgrades[:30]:
