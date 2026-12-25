@@ -10,6 +10,7 @@ from unittest import mock
 
 import omni.mappings as mappings_module
 from omni import backend
+from omni import cli as cli_module
 from omni import bridge as bridge_module
 from omni.cli import (
     _fetch_aur_git_url,
@@ -300,6 +301,8 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             "omni.cli._latest_github_release",
             return_value=("0.0.1", "https://github.com/x/old.whl", "c" * 64),
         ), mock.patch(
+            "omni.cli._remote_main_version", return_value="0.0.1"
+        ), mock.patch(
             "omni.cli._download_github_wheel",
             side_effect=AssertionError("must not download when up to date"),
         ), contextlib.redirect_stdout(
@@ -308,6 +311,46 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             rc = cmd_self_update(types.SimpleNamespace())
         self.assertEqual(rc, 0)
         self.assertIn("up to date", buf.getvalue())
+
+    def test_self_update_falls_back_to_github_main(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            return types.SimpleNamespace(returncode=0)
+
+        buf = io.StringIO()
+        with mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
+            "omni.cli._pipx_manages_omnipkg", return_value=True
+        ), mock.patch(
+            "omni.cli._latest_github_release",
+            return_value=("0.0.1", "https://github.com/x/old.whl", "c" * 64),
+        ), mock.patch("omni.cli._remote_main_version", return_value="99.0.0"), mock.patch(
+            "omni.cli.shutil.which", return_value="/usr/bin/git"
+        ), mock.patch(
+            "omni.cli.subprocess.run", side_effect=fake_run
+        ), contextlib.redirect_stdout(
+            buf
+        ):
+            rc = cmd_self_update(types.SimpleNamespace())
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            calls,
+            [["pipx", "install",
+              "git+https://github.com/ArchMagikXIII/OmniPM.git@main", "--force"]],
+        )
+        self.assertIn("Updating from main", buf.getvalue())
+
+    def test_remote_main_version_parsing(self):
+        with mock.patch(
+            "omni.cli.urllib.request.urlopen",
+            return_value=io.BytesIO(b'__version__ = "1.2.3"\n'),
+        ):
+            self.assertEqual(cli_module._remote_main_version(), "1.2.3")
+        with mock.patch(
+            "omni.cli.urllib.request.urlopen", side_effect=OSError("offline")
+        ):
+            self.assertIsNone(cli_module._remote_main_version())
 
     def test_self_update_not_detected(self):
         buf = io.StringIO()

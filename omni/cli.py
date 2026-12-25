@@ -1885,6 +1885,45 @@ def _is_newer_version(latest: str, current: str) -> bool:
     return a > b
 
 
+_SELF_UPDATE_REPO = "ArchMagikXIII/OmniPM"
+
+
+def _remote_main_version() -> Optional[str]:
+    """__version__ published on the GitHub main branch, or None."""
+    url = (
+        f"https://raw.githubusercontent.com/{_SELF_UPDATE_REPO}/main/omni/__init__.py"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            text = resp.read().decode("utf-8", "replace")
+    except Exception:
+        return None
+    m = re.search(r"__version__\s*=\s*[\"']([0-9][^\"']*)[\"']", text)
+    return m.group(1).strip() if m else None
+
+
+def _install_from_github_main(version: str) -> int:
+    """Install the current GitHub main branch with pipx or pip."""
+    pipx_managed = _pipx_manages_omnipkg()
+    if shutil.which("git"):
+        target = f"git+https://github.com/{_SELF_UPDATE_REPO}.git@main"
+    else:
+        target = (
+            f"https://codeload.github.com/{_SELF_UPDATE_REPO}/tar.gz/refs/heads/main"
+        )
+    if pipx_managed:
+        p = subprocess.run(["pipx", "install", target, "--force"], text=True)
+    else:
+        p = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--upgrade", target], text=True
+        )
+    if p.returncode != 0:
+        return p.returncode
+    print(f"Omni updated to {version} (GitHub main).")
+    return 0
+
+
 def _latest_github_release() -> Optional[Tuple[str, str, str]]:
     """(version, wheel_url, sha256_hex) of the newest GitHub release, or None."""
     req = urllib.request.Request(
@@ -2583,11 +2622,20 @@ def cmd_self_update(args: argparse.Namespace) -> int:
         return 1
 
     latest = _latest_github_release()
-    if latest is None:
-        print("Could not check for the latest Omni release on GitHub.")
-        return 1
-    version, wheel_url, wheel_sha = latest
-    if not _is_newer_version(version, __version__):
+    version, wheel_url, wheel_sha = latest if latest else (None, None, None)
+    if latest is None or not _is_newer_version(version or "", __version__):
+        # The release channel can lag behind the repository; fall back to the
+        # main branch so an installed copy can still update from GitHub.
+        main_version = _remote_main_version()
+        if main_version and _is_newer_version(main_version, __version__):
+            print(
+                f"[omni] Release channel has {version or 'no release'}; "
+                f"GitHub main has {main_version}. Updating from main..."
+            )
+            return _install_from_github_main(main_version)
+        if latest is None and main_version is None:
+            print("Could not check for the latest Omni release on GitHub.")
+            return 1
         print(f"Omni is up to date ({__version__}).")
         return 0
     if not wheel_sha:
