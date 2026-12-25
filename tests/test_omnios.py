@@ -555,6 +555,64 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         self.assertIn("ghost-dep", buf.getvalue())
         self.assertTrue((self.root / "usr/bin/tool").exists())
 
+    def test_base_package_is_refused(self):
+        _make_pkg(self.repo, "glibc", "2.44-1", files={"usr/lib64/libc.so.6": b"bad"})
+        with self.assertRaises(ValueError) as ctx:
+            omnios.install_packages(["glibc"], root=self.root)
+        self.assertIn("base system", str(ctx.exception))
+        self.assertFalse((self.root / "usr/lib64/libc.so.6").exists())
+        self.assertEqual(omnios.load_db(self.root), {})
+
+    def test_base_dependency_is_provided_by_base_system(self):
+        _make_pkg(self.repo, "tool", "1.0", depends=["glibc", "filesystem"],
+                  files={"usr/bin/tool": b"x"})
+        self.assertEqual(omnios.install_packages(["tool"], root=self.root), 0)
+        self.assertTrue((self.root / "usr/bin/tool").exists())
+        self.assertEqual(set(omnios.load_db(self.root)), {"tool"})
+
+    def test_converted_dep_skips_base_package(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd required")
+        from omni import cli as cli_module
+        stage = self.tmp / "stage-base-dep"
+        (stage / "usr/bin").mkdir(parents=True)
+        (stage / "usr/bin/app").write_bytes(b"x")
+        pkg = Path(omnios.build_omnios_package(
+            stage, self.tmp / "out-base-dep", name="app", version="1.0",
+            depends=["glibc", "filesystem", "libmissing"],
+        ))
+        fetched = []
+
+        def fake_fetch(name, out_dir=None, host_arch=None):
+            fetched.append(name)
+            return None
+
+        with mock.patch.object(
+            cli_module, "_fetch_foreign_package_for_omnios", side_effect=fake_fetch
+        ):
+            pkgs, missing = cli_module._prepare_omnios_converted_deps(
+                str(pkg), out_dir=str(self.tmp / "deps-out"), root=self.root
+            )
+        self.assertEqual(pkgs, [])
+        self.assertEqual(fetched, ["libmissing"])
+        self.assertEqual(missing, ["libmissing"])
+
+    def test_refuses_to_replace_existing_directory(self):
+        (self.root / "usr/lib64").mkdir(parents=True)
+        pkg = self.repo / "badfs-1.0.omni"
+        with tarfile.open(pkg, "w:gz") as tf:
+            data = b"pkgname=badfs\npkgver=1.0\narch=x86_64\n"
+            ti = tarfile.TarInfo(".PKGINFO"); ti.size = len(data); ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(data))
+            ti = tarfile.TarInfo("usr/lib64")
+            ti.type = tarfile.SYMTYPE; ti.linkname = "lib"
+            tf.addfile(ti)
+        with self.assertRaises(ValueError) as ctx:
+            omnios.install_packages(["badfs"], root=self.root)
+        self.assertIn("usr/lib64", str(ctx.exception))
+        self.assertTrue((self.root / "usr/lib64").is_dir())
+        self.assertEqual(omnios.load_db(self.root), {})
+
     def test_pkginfo_disk_cache_roundtrip(self):
         if not shutil.which("zstd"):
             self.skipTest("zstd required")

@@ -2625,22 +2625,27 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
         "action = sys.argv[2]\n"
         "omnios.set_pkginfo_cache_path(payload.get('pkginfo_cache'))\n"
         "root = Path(payload.get('root') or '/')\n"
-        "if action == 'packages':\n"
-        "    rc = omnios.install_packages(payload['names'], root=root, "
+        "try:\n"
+        "    if action == 'packages':\n"
+        "        rc = omnios.install_packages(payload['names'], root=root, "
         "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
-        "elif action == 'local':\n"
-        "    rc = omnios.install_local_package(Path(payload['path']), root=root, "
+        "    elif action == 'local':\n"
+        "        rc = omnios.install_local_package(Path(payload['path']), root=root, "
         "dry_run=payload.get('dry_run', False), force=payload.get('force', False))\n"
-        "elif action == 'locals':\n"
-        "    rc = omnios.install_local_packages([Path(p) for p in payload['paths']], "
+        "    elif action == 'locals':\n"
+        "        rc = omnios.install_local_packages([Path(p) for p in payload['paths']], "
         "root=root, dry_run=payload.get('dry_run', False), "
         "force=payload.get('force', False), "
         "allow_missing_deps=payload.get('allow_missing_deps', False))\n"
-        "elif action == 'remove':\n"
-        "    rc = omnios.remove_packages(payload['names'], root=root, "
+        "    elif action == 'remove':\n"
+        "        rc = omnios.remove_packages(payload['names'], root=root, "
         "dry_run=payload.get('dry_run', False))\n"
-        "else:\n"
-        "    raise SystemExit(2)\n"
+        "    else:\n"
+        "        raise SystemExit(2)\n"
+        "except (ValueError, RuntimeError, OSError) as e:\n"
+        "    msg = str(e)\n"
+        "    print(msg if msg.startswith('omni:') else f'omni: {msg}', file=sys.stderr)\n"
+        "    rc = 1\n"
         "omnios.flush_pkginfo_cache()\n"
         "raise SystemExit(rc)\n"
     )
@@ -2875,6 +2880,10 @@ def _prepare_omnios_converted_deps(
             continue
         seen.add(dep)
         if dep in available:
+            continue
+        if dep in omnios.BASE_PACKAGES:
+            # Part of the OmniOS base system; never convert it from another
+            # distro (Arch "filesystem" would replace /usr/lib64 with a link).
             continue
         cached_pkg = _cached_omnios_dependency(dep, out_dir)
         if cached_pkg:

@@ -43,6 +43,12 @@ REPOS_CONF = Path("etc/omni/repos.conf")
 DB_REL = Path("var/lib/omni/installed.json")
 CACHE_REL = Path("var/cache/omni/repos")
 
+# Packages that belong to the OmniOS base system. They are provided by the
+# base system and are never installed by omni. A foreign conversion of one
+# of these (for example Arch "filesystem" with usr/lib64 -> lib) would
+# replace the system C library or the core directory layout.
+BASE_PACKAGES = frozenset({"glibc", "glibc-common", "filesystem"})
+
 
 def _norm(name: str) -> str:
     """Strip a leading ./ from a tar member name (NOT .PKGINFO's dot!)."""
@@ -768,6 +774,10 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
                 seen.add(name)
                 return
         if info is None:
+            if name in BASE_PACKAGES:
+                # Provided by the base system; omni never installs it.
+                seen.add(name)
+                return
             if allow_missing:
                 print(
                     f"omni: warning: skipping missing dependency: {name} "
@@ -1004,7 +1014,19 @@ def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
         )
 
 
+def _refuse_base_packages(plan: List[Dict[str, object]]) -> None:
+    """Refuse packages that belong to the OmniOS base system."""
+    for info in plan:
+        name = _dep_base(info.get("pkgname"))
+        if name in BASE_PACKAGES:
+            raise ValueError(
+                f"omni: refusing to install {name}: it is part of the OmniOS "
+                "base system and is not managed by omni"
+            )
+
+
 def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False) -> int:
+    _refuse_base_packages(plan)
     db = load_db(root)
     file_owners: Dict[str, List[str]] = {}
 
@@ -1049,7 +1071,10 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
             if dest.is_symlink():
                 backups[rel] = ("symlink", os.readlink(dest))
             elif dest.is_dir():
-                raise ValueError(f"omni: refusing to overwrite directory: {rel}")
+                raise ValueError(
+                    f"omni: refusing to overwrite directory: {rel} "
+                    f"(package {name} would replace it)"
+                )
             elif dest.exists():
                 bpath = backup_dir / rel
                 bpath.parent.mkdir(parents=True, exist_ok=True)
@@ -1188,6 +1213,7 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
     if not plan:
         print("omni: nothing to do (all requested packages already installed)")
         return 0
+    _refuse_base_packages(plan)
     print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
     if dry_run:
         return 0
@@ -1237,6 +1263,7 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
     info["file"] = str(pkg_path)
     info["repo"] = str(pkg_path.parent)
     plan = dep_plan + [info]
+    _refuse_base_packages(plan)
     print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
     if dry_run:
         return 0
