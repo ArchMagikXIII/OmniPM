@@ -12,9 +12,11 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -194,21 +196,87 @@ def validate_manifest(
     }
 
 
+_GITHUB_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([^/]+)/([^/]+?)(?:\.git)?(?:/tree/([^/]+))?$"
+)
+_GITHUB_RAW = "https://raw.githubusercontent.com/{owner}/{repo}/{ref}"
+_KEY_SUFFIX_HINT = ", ".join(sorted(omnios.KEY_SUFFIXES))
+
+
+def normalize_repo_url(url: str) -> str:
+    """Turn a GitHub page URL into the raw base URL that serves manifest.json."""
+    text = (url or "").strip().rstrip("/")
+    m = _GITHUB_RE.match(text)
+    if not m:
+        return text
+    owner, repo, ref = m.group(1), m.group(2), m.group(3) or "HEAD"
+    return _GITHUB_RAW.format(owner=owner, repo=repo, ref=ref)
+
+
+def install_trusted_key(root: Path, key_file: Path) -> Path:
+    """Install a release public key into <root>/etc/omni/keys for manifest checks."""
+    src = Path(key_file)
+    if not src.is_file():
+        raise ValueError(f"omni: signing key file not found: {src}")
+    if src.suffix.lower() not in omnios.KEY_SUFFIXES:
+        raise ValueError(
+            f"omni: unsupported signing key suffix {src.suffix!r} "
+            f"(accepted: {_KEY_SUFFIX_HINT})"
+        )
+    data = src.read_bytes()
+    if not data.strip():
+        raise ValueError(f"omni: signing key file is empty: {src}")
+    key_dir = Path(root) / omnios.KEYS_REL
+    key_dir.mkdir(parents=True, exist_ok=True)
+    if os.geteuid() == 0:
+        try:
+            os.chown(key_dir, 0, 0)
+            os.chmod(key_dir, 0o755)
+        except OSError:
+            pass
+    dest = key_dir / src.name
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_bytes(data)
+    os.chmod(tmp, 0o644)
+    if os.geteuid() == 0:
+        try:
+            os.chown(tmp, 0, 0)
+        except OSError:
+            pass
+    os.replace(tmp, dest)
+    return dest
+
+
 def _fetch_verified_manifest(root: Path, repo_url: str) -> Tuple[bytes, Dict[str, Any], str]:
     """Fetch manifest.json over HTTPS and verify its detached signature."""
+    repo_url = normalize_repo_url(repo_url)
     if not repo_url.lower().startswith("https://"):
         raise ValueError(f"omni: refusing insecure upgrade repo URL (use https://): {repo_url}")
     keys = omnios._trusted_keys(root)
     if not keys:
+        key_dir = Path(root) / omnios.KEYS_REL
         raise ValueError(
-            f"omni: refusing unverified manifest: no trusted signing keys in {root / omnios.KEYS_REL}"
+            f"omni: refusing unverified manifest: no trusted signing keys in {key_dir}\n"
+            f"  Install the release public key there ({_KEY_SUFFIX_HINT}; root-owned "
+            "and not group/world writable), or run `omni upgrade --key <public-key-file>`.\n"
+            f"  The repo must also serve manifest.json plus one of: {', '.join(_MANIFEST_SIG_NAMES)}."
         )
     base_url = repo_url.rstrip("/")
+    manifest_url = f"{base_url}/manifest.json"
     req = urllib.request.Request(
-        f"{base_url}/manifest.json", headers={"User-Agent": f"OmniPM/{__version__}"}
+        manifest_url, headers={"User-Agent": f"OmniPM/{__version__}"}
     )
-    with urllib.request.urlopen(req, timeout=15) as r:
-        manifest_bytes = omnios._read_limited(r, omnios._MAX_INDEX_BYTES, "manifest.json")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            manifest_bytes = omnios._read_limited(r, omnios._MAX_INDEX_BYTES, "manifest.json")
+    except urllib.error.HTTPError as e:
+        raise ValueError(
+            f"omni: {manifest_url} returned HTTP {e.code} {e.reason}. The --repo URL must be a "
+            "release directory that serves manifest.json and a detached signature "
+            f"({', '.join(_MANIFEST_SIG_NAMES)})."
+        ) from e
+    except OSError as e:
+        raise ValueError(f"omni: could not fetch {manifest_url}: {e}") from e
     with tempfile.TemporaryDirectory(prefix="omni-manifest-sig-") as td:
         mpath = Path(td) / "manifest.json"
         mpath.write_bytes(manifest_bytes)
@@ -241,17 +309,56 @@ def _fetch_verified_manifest(root: Path, repo_url: str) -> Tuple[bytes, Dict[str
     return manifest_bytes, parsed, digest
 
 
-def default_remote_repo(root: Path = Path("/")) -> Optional[str]:
+def scan_repos_conf(root: Path = Path("/")) -> Dict[str, List[str]]:
+    """Classify <root>/etc/omni/repos.conf entries for signed upgrades.
+
+    Trailing inline comments are stripped; an entry is an HTTPS repo, an
+    insecure remote, or a local repo directory.
+    """
     conf = Path(root) / omnios.REPOS_CONF
+    found: Dict[str, List[str]] = {"https": [], "insecure": [], "local": []}
     if not conf.is_file():
-        return None
+        return found
     for line in conf.read_text(encoding="utf-8", errors="ignore").splitlines():
         text = line.strip()
         if not text or text.startswith("#"):
             continue
-        if text.lower().startswith("https://"):
-            return text
-    return None
+        # URLs never contain whitespace, so the first token is the entry.
+        token = text.split()[0]
+        if token.lower().startswith("https://"):
+            found["https"].append(token)
+        elif "://" in token:
+            found["insecure"].append(token)
+        else:
+            found["local"].append(token)
+    return found
+
+
+def default_remote_repo(root: Path = Path("/")) -> Optional[str]:
+    entries = scan_repos_conf(root)
+    return entries["https"][0] if entries["https"] else None
+
+
+def remote_repo_problem(root: Path = Path("/")) -> str:
+    """Explain why no HTTPS upgrade repo could be determined for this root."""
+    conf = Path(root) / omnios.REPOS_CONF
+    if not conf.is_file():
+        return (
+            f"{conf} does not exist, so `omni upgrade` has no signed release repo "
+            "to read a manifest from."
+        )
+    entries = scan_repos_conf(root)
+    if entries["insecure"]:
+        return (
+            f"{conf} only has an insecure remote ({entries['insecure'][0]}); "
+            "generation upgrades require https://."
+        )
+    if entries["local"]:
+        return (
+            f"{conf} only lists local repo directories ({entries['local'][0]}), "
+            "which cannot carry a signed release manifest."
+        )
+    return f"{conf} has no repo entries."
 
 
 def _boot_free_bytes(root: Path) -> Optional[int]:

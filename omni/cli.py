@@ -2380,6 +2380,10 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         return 1
 
     try:
+        key_file = getattr(args, "key", None)
+        if key_file:
+            dest = _upgrade.install_trusted_key(root, _P(key_file))
+            print(f"Installed trusted signing key: {dest}")
         if getattr(args, "rollback", False):
             state = _upgrade.rollback_generation(root)
             print(f"Rolled back to generation {state.get('generation')}.")
@@ -2399,11 +2403,16 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             )
         repo_url = getattr(args, "repo", None) or _upgrade.default_remote_repo(root)
         if not repo_url:
+            print(_upgrade.remote_repo_problem(root))
             print(
-                "No HTTPS remote repo configured in etc/omni/repos.conf; "
-                "pass --repo https://... or configure one."
+                f"Add one https:// URL per line to {root / _upgrade.omnios.REPOS_CONF}, "
+                "or pass --repo https://..."
             )
             return 1
+        normalized = _upgrade.normalize_repo_url(repo_url)
+        if normalized != repo_url:
+            print(f"[omni] Using raw content URL for GitHub repo: {normalized}")
+            repo_url = normalized
         _raw, manifest, digest = _upgrade._fetch_verified_manifest(root, repo_url)
         plan = _upgrade.plan_upgrade(
             root, manifest, manifest_sha256=digest, repo_url=repo_url,
@@ -4345,6 +4354,7 @@ def build_parser() -> argparse.ArgumentParser:
     ug.add_argument("--root", help="Target OmniOS root prefix")
     ug.add_argument("--repo", help="HTTPS repo URL hosting signed manifest.json")
     ug.add_argument("--adopt", action="store_true", help="Record the current install as generation 0")
+    ug.add_argument("--key", metavar="FILE", help="Install this release public key as a trusted manifest signing key")
     ug.add_argument("--rollback", action="store_true", help="Restore DB and generation marker from the previous backup")
     ug.add_argument("--force", action="store_true", help="Allow generation downgrade")
     ug.set_defaults(func=cmd_upgrade)

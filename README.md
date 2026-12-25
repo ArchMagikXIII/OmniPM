@@ -182,6 +182,7 @@ omni upgrade --plan            # OmniOS: show the signed generation upgrade plan
 omni upgrade --adopt           # OmniOS: record the current install as generation 0
 omni upgrade -y                # OmniOS: apply the signed manifest upgrade to the next generation
 omni upgrade --rollback        # OmniOS: restore the DB and generation marker from the last backup
+omni upgrade --key release.pub --repo https://host/omni  # trust a release key, then plan/fetch from that repo
 omni convert package.deb --install  # convert a .deb into a native Arch package and install it
 omni convert package.rpm --install  # convert an RPM into a native Arch package and install it
 omni convert package.xbps --install # convert a Void package into a native Arch package and install it
@@ -216,7 +217,9 @@ omni install fortunes-debian-hints  # auto: no Arch equivalent -> fetch Debian .
 
 ### OmniOS generation upgrades
 
-On OmniOS, `omni upgrade` moves the system from generation N to N+1 from an HTTPS release repo hosting a `manifest.json` plus a detached signature (`manifest.json.minisig`, `.asc`, `.gpg` or `.sig`). The manifest is verified against the trusted keys in `/etc/omni/keys` **before** anything is downloaded, and every `.omni` package it lists is SHA256-verified before the first file is written. The repo defaults to the first `https://` entry in `/etc/omni/repos.conf` (override with `--repo`).
+On OmniOS, `omni upgrade` moves the system from generation N to N+1 from an HTTPS release repo hosting a `manifest.json` plus a detached signature (`manifest.json.minisig`, `.asc`, `.gpg` or `.sig`). The manifest is verified against the trusted keys in `/etc/omni/keys` **before** anything is downloaded, and every `.omni` package it lists is SHA256-verified before the first file is written. The repo defaults to the first `https://` entry in `/etc/omni/repos.conf` (override with `--repo`); trailing `# comments` on that line are ignored, while local directory and `http://` entries are never used for upgrades and are reported with the reason. A `https://github.com/<owner>/<repo>` (optionally `/tree/<ref>`) URL is rewritten to the matching `raw.githubusercontent.com` base, since a GitHub page cannot serve the manifest directly.
+
+The repo must publish `manifest.json` and one detached signature file (`manifest.json.minisig`, `.asc`, `.gpg` or `.sig`) side by side. `omni upgrade --key <public-key-file>` installs a release key into `<root>/etc/omni/keys` (accepted suffixes: `.asc .gpg .kbx .key .pem .pub`, mode 0644), after which the manifest is verified against it before any package is downloaded. Without a trusted key `omni upgrade` refuses to run and names the key directory, the accepted suffixes and the signature files it expects.
 
 The plan prints the current and target generation/commit, the manifest digest, package upgrades, new packages, kernel change, `/boot` free space and any reboot reasons (glibc/systemd/kernel). `--plan` stops there. Applying an upgrade backs up `/var/lib/omni/installed.json` and `/etc/omni/generation.json` under `/var/lib/omni/upgrade-backups/`, takes a best-effort read-only Btrfs snapshot when it is upgrading the real root, installs the verified packages, and only then records the new generation in `/etc/omni/generation.json`. Downgrades are refused unless `--force` is passed, and a manifest whose `min_omnipm_version` exceeds the running OmniPM is refused. `--rollback` restores the DB and generation marker from the recorded backup; it does not delete files already installed.
 

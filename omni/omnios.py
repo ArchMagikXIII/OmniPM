@@ -47,6 +47,7 @@ from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
 REPOS_CONF = Path("etc/omni/repos.conf")
 KEYS_REL = Path("etc/omni/keys")
+KEY_SUFFIXES = frozenset({".pub", ".pem", ".gpg", ".kbx", ".asc", ".key"})
 SCRIPTLETS_REL = Path("var/lib/omni/scriptlets")
 DB_REL = Path("var/lib/omni/installed.json")
 CACHE_REL = Path("var/cache/omni/repos")
@@ -626,7 +627,7 @@ def _trusted_keys(root: Path) -> List[Path]:
                 return []
         except OSError:
             return []
-    allowed = {".pub", ".pem", ".gpg", ".kbx", ".asc", ".key"}
+    allowed = KEY_SUFFIXES
     keys: List[Path] = []
     for p in sorted(key_dir.iterdir()):
         if p.name.startswith(".") or p.is_symlink():

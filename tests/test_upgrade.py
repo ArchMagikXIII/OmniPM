@@ -258,6 +258,78 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         # The mismatch must be caught before any download or backup happens.
         self.assertFalse((self.root / "var/lib/omni/upgrade-backups").exists())
 
+    def test_trusted_key_install_and_manifest_fetch_errors(self):
+        from urllib.error import HTTPError
+
+        self.assertEqual(
+            upgrade.normalize_repo_url("https://github.com/ArchMagikXIII/OmniOS"),
+            "https://raw.githubusercontent.com/ArchMagikXIII/OmniOS/HEAD",
+        )
+        self.assertEqual(
+            upgrade.normalize_repo_url("https://github.com/o/r/tree/main"),
+            "https://raw.githubusercontent.com/o/r/main",
+        )
+        self.assertEqual(
+            upgrade.normalize_repo_url("https://repo.example/omni/"),
+            "https://repo.example/omni",
+        )
+
+        # With no trusted key the error must name the key dir and how to add one.
+        with self.assertRaises(ValueError) as ctx:
+            upgrade._fetch_verified_manifest(self.root, "https://repo.example/omni")
+        self.assertIn("no trusted signing keys", str(ctx.exception))
+        self.assertIn("etc/omni/keys", str(ctx.exception))
+        self.assertIn("--key", str(ctx.exception))
+
+        pub = self.tmp / "release.pub"
+        pub.write_text("dummy-key\n", encoding="utf-8")
+        dest = upgrade.install_trusted_key(self.root, pub)
+        self.assertTrue(dest.is_file())
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o644)
+        self.assertIn(dest, omnios._trusted_keys(self.root))
+
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.install_trusted_key(self.root, self.tmp / "missing.pub")
+        self.assertIn("not found", str(ctx.exception))
+        bad = self.tmp / "key.txt"
+        bad.write_text("x", encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.install_trusted_key(self.root, bad)
+        self.assertIn("unsupported signing key suffix", str(ctx.exception))
+
+        def fake_urlopen(req, timeout=None):
+            raise HTTPError(getattr(req, "full_url", str(req)), 404, "Not Found", {}, None)
+
+        with mock.patch.object(upgrade.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(ValueError) as ctx:
+                upgrade._fetch_verified_manifest(self.root, "https://repo.example/omni")
+        self.assertIn("HTTP 404", str(ctx.exception))
+        self.assertIn("manifest.json", str(ctx.exception))
+
+    def test_repos_conf_parsing_for_upgrade(self):
+        conf = self.root / "etc/omni/repos.conf"
+        conf.write_text(
+            "# comment\n/repos/local\nhttps://repo.example/omni  # trailing note\n"
+            "http://insecure.example/omni\n",
+            encoding="utf-8",
+        )
+        # Inline comments are stripped, so the URL is usable as-is.
+        self.assertEqual(upgrade.default_remote_repo(self.root), "https://repo.example/omni")
+        entries = upgrade.scan_repos_conf(self.root)
+        self.assertEqual(entries["https"], ["https://repo.example/omni"])
+        self.assertEqual(entries["insecure"], ["http://insecure.example/omni"])
+        self.assertEqual(entries["local"], ["/repos/local"])
+
+        conf.write_text("/repos/local\n", encoding="utf-8")
+        self.assertIsNone(upgrade.default_remote_repo(self.root))
+        self.assertIn("local repo directories", upgrade.remote_repo_problem(self.root))
+
+        conf.write_text("http://insecure.example/omni\n", encoding="utf-8")
+        self.assertIsNone(upgrade.default_remote_repo(self.root))
+        self.assertIn("require https://", upgrade.remote_repo_problem(self.root))
+
+        self.assertIn("does not exist", upgrade.remote_repo_problem(self.tmp / "absent"))
+
     def test_rollback_refuses_backup_outside_allowed_dir(self):
         outsider = self.tmp / "outside-backup"
         outsider.mkdir()

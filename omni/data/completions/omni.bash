@@ -30,7 +30,7 @@ _omni_completions() {
       COMPREPLY=( $(compgen -W "--yes -y" -- "${cur}") )
       ;;
     upgrade)
-      COMPREPLY=( $(compgen -W "--plan --yes -y --root --repo --adopt --rollback --force" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--plan --yes -y --root --repo --key --adopt --rollback --force" -- "${cur}") )
       ;;
   esac
   return 0
