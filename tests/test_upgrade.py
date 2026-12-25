@@ -698,6 +698,17 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             upgrade.normalize_repo_url("https://repo.example/omni/"),
             "https://repo.example/omni",
         )
+        self.assertEqual(
+            upgrade.normalize_repo_url("https://github.com/o/r/releases/tag/repo"),
+            "https://github.com/o/r/releases/download/repo",
+        )
+        with mock.patch.object(
+            upgrade, "_latest_release_tag", return_value="repo"
+        ):
+            self.assertEqual(
+                upgrade.normalize_repo_url("https://github.com/o/r/releases/latest"),
+                "https://github.com/o/r/releases/download/repo",
+            )
 
         # With no trusted key the error must name the key dir and how to add one.
         with self.assertRaises(ValueError) as ctx:
