@@ -5576,6 +5576,10 @@ def _arch_soname_libbase(base: str) -> Optional[str]:
 
 _ARCH_TO_DEB_ARCH = {
     "x86_64": "amd64",
+    # CachyOS/Arch micro-architecture builds are still x86_64 packages.
+    "x86_64_v2": "amd64",
+    "x86_64_v3": "amd64",
+    "x86_64_v4": "amd64",
     "aarch64": "arm64",
     "armv7h": "armhf",
     "i686": "i386",
@@ -6218,6 +6222,9 @@ _ARCH_SONAME_TO_RPM_OVERRIDE = {
 
 _ARCH_TO_RPM_ARCH = {
     "x86_64": "x86_64",
+    "x86_64_v2": "x86_64",
+    "x86_64_v3": "x86_64",
+    "x86_64_v4": "x86_64",
     "any": "noarch",
     "aarch64": "aarch64",
     "i686": "i686",
