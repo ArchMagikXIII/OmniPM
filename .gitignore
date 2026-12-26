@@ -9,3 +9,8 @@ dist/
 # generated release keys
 omnios-release.pem
 omnios-release.pub
+
+# base-package capture snapshots (system files, not source)
+glibc/
+glibc-common/
+filesystem/
