@@ -3927,6 +3927,23 @@ def _void_index_filename(entry: object) -> Optional[str]:
     return f"{pkgver}.{arch}.xbps"
 
 
+def _slim_void_index(loaded: Dict[str, object]) -> Dict[str, object]:
+    """Keep only what fetch-by-name needs (index values may hold plist blobs)."""
+    slim: Dict[str, object] = {}
+    for key, val in loaded.items():
+        entry = val[0] if isinstance(val, list) and val else val
+        if isinstance(entry, dict):
+            slim[str(key)] = {
+                "pkgver": str(entry.get("pkgver") or ""),
+                "architecture": str(entry.get("architecture") or ""),
+                # Void's index.plist names the digest filename-sha256.
+                "checksum": str(
+                    entry.get("filename-sha256") or entry.get("checksum") or ""
+                ),
+            }
+    return slim
+
+
 def _load_void_repo_index(arch: str) -> Dict[str, object]:
     """Load (and cache for 24h) the Void repo index.plist as a dict."""
     import tarfile
@@ -3969,18 +3986,7 @@ def _load_void_repo_index(arch: str) -> Dict[str, object]:
     if raw:
         loaded = plistlib.loads(raw)
         if isinstance(loaded, dict):
-            # Keep only what fetch-by-name needs (index values may contain
-            # plist data blobs that are not JSON serializable).
-            slim: Dict[str, object] = {}
-            for key, val in loaded.items():
-                entry = val[0] if isinstance(val, list) and val else val
-                if isinstance(entry, dict):
-                    slim[str(key)] = {
-                        "pkgver": str(entry.get("pkgver") or ""),
-                        "architecture": str(entry.get("architecture") or ""),
-                        "checksum": str(entry.get("checksum") or ""),
-                    }
-            index = slim
+            index = _slim_void_index(loaded)
     with open(cache_path, "w", encoding="utf-8") as f:
         json.dump(index, f)
     return index

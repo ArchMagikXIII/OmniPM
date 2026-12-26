@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import subprocess
 import tempfile
 import unittest
@@ -632,6 +633,17 @@ class NativeFormatTests(unittest.TestCase):
         self.assertEqual(native.install_mode(""), "omni-native")
 
 
+def _seed_base_provides(root: Path) -> None:
+    """Tell the dependency check that glibc/openssl come from the base system.
+
+    Without this the Omni-native install path depends on what the *host* has
+    installed (works on an Arch box, fails on a bare CI runner).
+    """
+    (root / "base-provides.json").write_text(
+        json.dumps({"provides": ["glibc", "openssl"]}), encoding="utf-8"
+    )
+
+
 @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
 class OmniConversionTests(unittest.TestCase):
     def _make_arch(self, root: Path) -> Path:
@@ -664,6 +676,7 @@ class OmniConversionTests(unittest.TestCase):
             dest = root / "system"
             dest.mkdir()
             db = str(root / "db.json")
+            _seed_base_provides(root)
             native.install_omni_package(res.target_package, root=str(dest), db=db)
             self.assertTrue((dest / "usr/bin/hello").exists())
             self.assertEqual(native.load_db(db)["packages"]["hello"]["version"], "1.2-3")
@@ -715,6 +728,7 @@ class OmniConversionTests(unittest.TestCase):
             dest = root / "system"
             dest.mkdir()
             db = str(root / "db.json")
+            _seed_base_provides(root)
             installed = []
             orig_install = cli_module._install_omni_native
 
@@ -758,6 +772,7 @@ class OmniConversionTests(unittest.TestCase):
             dest = root / "system"
             dest.mkdir()
             db = str(root / "db.json")
+            _seed_base_provides(root)
             fake_info = mock.Mock(primary_manager=None, distro_family="unknown")
             seen = []
             orig_install = cli_module._install_omni_native

@@ -3388,6 +3388,22 @@ class TestConvertPivot(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required for xbps conversion tests")
 class TestConvertXbps(unittest.TestCase):
+    def test_void_index_keeps_filename_sha256(self):
+        from omni.convert import _EXPECTED_SHA256, _slim_void_index, find_xbps_package
+
+        slim = _slim_void_index({
+            "sl": [{
+                "pkgver": "sl-5.05_1",
+                "architecture": "x86_64",
+                "filename-sha256": "a" * 64,
+            }]
+        })
+        self.assertEqual(slim["sl"]["checksum"], "a" * 64)
+        with mock.patch("omni.convert._load_void_repo_index", return_value=slim):
+            found = find_xbps_package("sl", host_arch="x86_64")
+        self.assertIsNotNone(found)
+        self.assertEqual(_EXPECTED_SHA256.get(found[0]), "a" * 64)
+
     def _make_xbps(self, path: Path) -> None:
         stage = path.parent / "xstage"
         (stage / "usr/bin").mkdir(parents=True, exist_ok=True)
