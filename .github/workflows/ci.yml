@@ -15,6 +15,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools
       - name: Syntax check
         run: python -m py_compile omni/*.py
       - name: Run tests
@@ -49,7 +53,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install tools
-        run: pacman -Syu --noconfirm git python libarchive zstd dpkg rpm xbps
+        run: pacman -Syu --noconfirm git python libarchive zstd dpkg rpm
       - uses: actions/checkout@v4
       - name: Convert real packages in every direction
         run: python3 scripts/real_conversions.py

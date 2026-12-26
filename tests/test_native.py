@@ -586,6 +586,7 @@ class NativeFormatTests(unittest.TestCase):
             self.assertEqual(calls, [("hello", False)])
             self.assertIn("Removed converted", buf.getvalue())
 
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
     def test_cli_remove_removes_native_and_converted_records(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
