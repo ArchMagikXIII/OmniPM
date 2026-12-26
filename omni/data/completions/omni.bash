@@ -12,7 +12,7 @@ _omni_completions() {
   sub="${COMP_WORDS[1]}"
   case "${sub}" in
     install)
-      COMPREPLY=( $(compgen -W "--from --to --manager --profile --deb --rpm --xbps --arch --aur --out --root --prefix --system --json --dry-run --yes -y -U --source-url --force" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--from --to --manager --profile --deb --rpm --xbps --arch --aur --out --root --prefix --system --json --dry-run --yes -y -U --source-url --force --allow-base" -- "${cur}") )
       ;;
     convert)
       COMPREPLY=( $(compgen -W "--out --deb --rpm --xbps --arch --target --install --root --yes -y --force" -- "${cur}") )

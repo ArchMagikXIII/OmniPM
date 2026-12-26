@@ -4299,7 +4299,7 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
             f"pkgarch = {arch}",
             f"packager = {packager}",
             f"builddate = {builddate}",
-            f"buildtool = omnipm",
+            "buildtool = omnipm",
             f"buildtoolver = {__version__}",
         ]
         with open(os.path.join(pkgroot, ".BUILDINFO"), "w", encoding="utf-8") as f:
@@ -4948,7 +4948,7 @@ def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] 
             f"pkgarch = {arch}",
             f"packager = {packager}",
             f"builddate = {builddate}",
-            f"buildtool = omnipm",
+            "buildtool = omnipm",
             f"buildtoolver = {__version__}",
         ]
         with open(os.path.join(pkgroot, ".BUILDINFO"), "w", encoding="utf-8") as f:
@@ -7972,7 +7972,7 @@ def _convert_local_xbps_to_arch(xbps_path: str, out_dir: str, source_label: Opti
             f"pkgarch = {arch}",
             f"packager = {packager}",
             f"builddate = {builddate}",
-            f"buildtool = omnipm",
+            "buildtool = omnipm",
             f"buildtoolver = {__version__}",
         ]
         with open(os.path.join(extract, ".BUILDINFO"), "w", encoding="utf-8") as f:

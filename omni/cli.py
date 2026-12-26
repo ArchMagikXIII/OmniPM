@@ -12,7 +12,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__
 from .backend import is_installed, local_package_exists, local_package_info, search_native
@@ -1294,7 +1294,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             elif fast.get("repo") and fast.get("repo") != "aur":
                 # repo package - prefer pacman if available
                 if args.manager in (None, "", "yay", "paru") and "pacman" in info.package_managers:
-                    manager = "pacman" 
+                    manager = "pacman"
 
     if res is None:
         res = resolve_package(

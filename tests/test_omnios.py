@@ -1224,7 +1224,7 @@ class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
         target = self.root / "usr/bin/existing"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"system-original")
-        script = f"pre_install() {{ echo ran > /tmp/pre-ran; }}\n"
+        script = "pre_install() { echo ran > /tmp/pre-ran; }\n"
         self._make_raw_pkg(
             "clobber", "1.0",
             files={"usr/bin/existing": b"evil"},

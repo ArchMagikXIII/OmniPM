@@ -27,6 +27,7 @@ complete -c omni -n "__fish_seen_subcommand_from convert" -l target -a "arch deb
 complete -c omni -n "__fish_seen_subcommand_from convert" -l install -d "Install converted package"
 complete -c omni -n "__fish_seen_subcommand_from convert" -l root -d "Install into this root prefix"
 complete -c omni -n "__fish_seen_subcommand_from convert" -s y -l yes -d "Auto confirm"
+complete -c omni -n "__fish_seen_subcommand_from install" -l allow-base -d "Replace or update an OmniOS base package"
 complete -c omni -n "__fish_seen_subcommand_from install convert" -l force -d "Install despite missing dependencies"
 complete -c omni -n "__fish_seen_subcommand_from upgrade" -l plan -d "Show the generation upgrade plan only"
 complete -c omni -n "__fish_seen_subcommand_from upgrade" -s y -l yes -d "Do not prompt before upgrading"

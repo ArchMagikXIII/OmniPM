@@ -1059,6 +1059,17 @@ def _verify_cached_repo(root: Path, cache: Path, url: str) -> Tuple[bool, str]:
 _DOWNLOAD_RETRIES = 3
 
 
+def _download_backoff() -> float:
+    """Base retry delay in seconds (OMNI_DOWNLOAD_BACKOFF overrides, 0 disables)."""
+    raw = os.environ.get("OMNI_DOWNLOAD_BACKOFF", "").strip()
+    if not raw:
+        return 0.4
+    try:
+        return max(0.0, min(float(raw), 30.0))
+    except ValueError:
+        return 0.4
+
+
 def _download_jobs() -> int:
     """Worker count for parallel repo downloads (OMNI_DOWNLOAD_JOBS overrides)."""
     raw = os.environ.get("OMNI_DOWNLOAD_JOBS", "").strip()
@@ -1114,7 +1125,7 @@ def _download_one_package(base_url: str, base: str, dest: Path,
         if attempt + 1 < _DOWNLOAD_RETRIES:
             # GitHub's release CDN occasionally 404s or truncates under load;
             # a short backoff makes those retries succeed.
-            time.sleep(0.4 * (attempt + 1))
+            time.sleep(_download_backoff() * (attempt + 1))
     return err or "download failed"
 
 
