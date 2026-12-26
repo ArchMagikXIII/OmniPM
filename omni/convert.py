@@ -6220,6 +6220,21 @@ _ARCH_SONAME_TO_RPM_OVERRIDE = {
     "liblmdb": "lmdb-libs",
 }
 
+_ARCH_TO_XBPS_ARCH = {
+    "x86_64": "x86_64",
+    "x86_64_v2": "x86_64",
+    "x86_64_v3": "x86_64",
+    "x86_64_v4": "x86_64",
+    "any": "noarch",
+    "aarch64": "aarch64",
+    "armv7h": "armv7l",
+    "i686": "i686",
+    "ppc64le": "ppc64le",
+    "s390x": "s390x",
+    "riscv64": "riscv64",
+}
+
+
 _ARCH_TO_RPM_ARCH = {
     "x86_64": "x86_64",
     "x86_64_v2": "x86_64",
@@ -8330,16 +8345,7 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
         pkgname = (pkginfo.get("pkgname") or "").strip().lower()
         raw_version = (pkginfo.get("pkgver") or "").strip()
         arch_raw = (pkginfo.get("arch") or pkginfo.get("pkgarch") or "").strip().lower()
-        arch_map = {
-            "x86_64": "x86_64",
-            "any": "noarch",
-            "aarch64": "aarch64",
-            "armv7h": "armv7l",
-            "i686": "i686",
-            "ppc64le": "ppc64le",
-            "s390x": "s390x",
-            "riscv64": "riscv64",
-        }
+        arch_map = _ARCH_TO_XBPS_ARCH
         if arch_raw not in arch_map:
             res.error = f"Unknown Arch architecture {arch_raw!r}; cannot convert."
             return res

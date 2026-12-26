@@ -3389,11 +3389,12 @@ class TestConvertPivot(unittest.TestCase):
 @unittest.skipUnless(shutil.which("bsdtar"), "bsdtar required for xbps conversion tests")
 class TestConvertXbps(unittest.TestCase):
     def test_microarch_arch_variants_map_to_amd64(self):
-        from omni.convert import _ARCH_TO_RPM_ARCH, _arch_to_deb_arch
+        from omni.convert import _ARCH_TO_RPM_ARCH, _ARCH_TO_XBPS_ARCH, _arch_to_deb_arch
 
         for arch in ("x86_64_v2", "x86_64_v3", "x86_64_v4"):
             self.assertEqual(_arch_to_deb_arch(arch), "amd64")
             self.assertEqual(_ARCH_TO_RPM_ARCH[arch], "x86_64")
+            self.assertEqual(_ARCH_TO_XBPS_ARCH[arch], "x86_64")
 
     def test_void_index_keeps_filename_sha256(self):
         from omni.convert import _EXPECTED_SHA256, _slim_void_index, find_xbps_package
