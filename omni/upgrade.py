@@ -100,10 +100,18 @@ def adopt_current_generation(root: Path = Path("/")) -> Dict[str, Any]:
             break
     if not kernel and root.resolve() == Path("/").resolve():
         kernel = platform.release()
+    omnipm_commit = ""
+    pin_file = root / "etc/omni/omnipm-commit"
+    try:
+        if pin_file.is_file():
+            omnipm_commit = pin_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        omnipm_commit = ""
     state: Dict[str, Any] = {
         "generation": 0,
         "omnios_commit": "adopted",
         "omnipm_version": __version__,
+        "omnipm_commit": omnipm_commit,
         "manifest_sha256": None,
         "installed_at": _now_iso(),
         "kernel": kernel,
@@ -114,13 +122,44 @@ def adopt_current_generation(root: Path = Path("/")) -> Dict[str, Any]:
     return state
 
 
+def _manifest_name_list(data: Dict[str, Any], field: str) -> List[str]:
+    """Parse an optional manifest package-name list (``install``/``remove``)."""
+    raw = data.get(field)
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"omni: manifest '{field}' must be a list of package names")
+    out: List[str] = []
+    seen: set = set()
+    for item in raw:
+        name = str(item or "").strip()
+        if not name or not omnios._PKGNAME_RE.match(name):
+            raise ValueError(f"omni: invalid package name in manifest '{field}': {name!r}")
+        if name in seen:
+            raise ValueError(f"omni: duplicate package name in manifest '{field}': {name}")
+        seen.add(name)
+        out.append(name)
+    return out
+
+
 def validate_manifest(
     data: Any,
     *,
     current_generation: Optional[int] = None,
+    current_commit: Optional[str] = None,
     force: bool = False,
 ) -> Dict[str, Any]:
-    """Validate an OmniOS release manifest strictly."""
+    """Validate an OmniOS release manifest strictly.
+
+    The manifest ``packages`` list is the release *catalog*. A generation
+    upgrade must not install the whole catalog: it upgrades only packages
+    already installed, plus the explicit ``install`` adds listed in the
+    manifest, and removes the explicit ``remove`` list. Equal generations are
+    a replay and are refused unless forced; when the manifest records a
+    ``previous_generation`` it must chain from the current generation
+    (adopted generation-0 baselines have no manifest lineage and skip the
+    chain check).
+    """
     if not isinstance(data, dict):
         raise ValueError("omni: manifest must be a JSON object")
     if "generation" not in data or isinstance(data["generation"], bool):
@@ -136,6 +175,29 @@ def validate_manifest(
             f"omni: refusing generation downgrade from {current_generation} to {gen} "
             "(use --force to override)"
         )
+    if current_generation is not None and gen == current_generation and not force:
+        raise ValueError(
+            f"omni: refusing to re-apply generation {gen}: the system is already "
+            "at this generation (replay refused; use --force to override)"
+        )
+    prev_gen_raw = data.get("previous_generation")
+    if (
+        current_generation is not None
+        and prev_gen_raw is not None
+        and not force
+        and current_commit != "adopted"
+    ):
+        try:
+            prev_gen = int(prev_gen_raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raise ValueError("omni: manifest 'previous_generation' must be an integer")
+        if prev_gen != current_generation:
+            raise ValueError(
+                "omni: refusing generation upgrade: manifest generation "
+                f"{gen} follows generation {prev_gen}, but this system is at "
+                f"generation {current_generation} (broken generation chain; "
+                "use --force to override)"
+            )
     commit = str(data.get("omnios_commit") or "").strip()
     if not commit:
         raise ValueError("omni: manifest is missing 'omnios_commit'")
@@ -168,7 +230,23 @@ def validate_manifest(
             "version": version,
             "file": fname,
             "sha256": sha,
+            # Only manifest-listed *base* packages may replace files owned by
+            # other packages or replace base-system files during an upgrade.
+            "base": bool(item.get("base")),
         })
+    install_names = _manifest_name_list(data, "install")
+    remove_names = _manifest_name_list(data, "remove")
+    for name in install_names:
+        if name not in seen_names:
+            raise ValueError(
+                f"omni: manifest 'install' lists {name}, which is not in the "
+                "manifest package catalog"
+            )
+    overlap = sorted(set(install_names) & set(remove_names))
+    if overlap:
+        raise ValueError(
+            f"omni: manifest lists {overlap[0]} in both 'install' and 'remove'"
+        )
     kernel = data.get("kernel")
     clean_kernel: Optional[Dict[str, str]] = None
     if kernel is not None:
@@ -189,6 +267,8 @@ def validate_manifest(
         "omnipm_pin": str(data.get("omnipm_pin") or ""),
         "created": str(data.get("created") or ""),
         "packages": clean_packages,
+        "install": install_names,
+        "remove": remove_names,
         "kernel": clean_kernel,
         "config_version": str(data.get("config_version") or ""),
         "min_omnipm_version": str(min_ver).strip() if min_ver else None,
@@ -296,6 +376,12 @@ def install_trusted_key(root: Path, key_file: Path) -> Path:
     data = src.read_bytes()
     if not data.strip():
         raise ValueError(f"omni: signing key file is empty: {src}")
+    if b"PRIVATE KEY" in data:
+        raise ValueError(
+            f"omni: refusing to install {src} as a trusted key: it contains "
+            "private key material. Only the public half may be trusted; keep "
+            "the private key secret and offline."
+        )
     key_dir = Path(root) / omnios.KEYS_REL
     key_dir.mkdir(parents=True, exist_ok=True)
     if os.geteuid() == 0:
@@ -392,7 +478,6 @@ def _fetch_verified_manifest(root: Path, repo_url: str) -> Tuple[bytes, Dict[str
             f"omni: refusing unverified manifest: no trusted signing keys in {key_dir}\n"
             f"  Install the release public key there ({_KEY_SUFFIX_HINT}; root-owned "
             "and not group/world writable), or run `omni upgrade --key release.pub`.\n"
-            "  (`omni upgrade --key` with no path generates a new keypair for you.)\n"
             f"  The repo must also serve manifest.json plus one of: {', '.join(_MANIFEST_SIG_NAMES)}."
         )
     base_url = repo_url.rstrip("/")
@@ -531,24 +616,53 @@ def plan_upgrade(
     current = load_generation(root)
     current_gen = int(current["generation"]) if current and "generation" in current else None
     current_commit = str(current.get("omnios_commit") or "unknown") if current else "unadopted"
-    valid = validate_manifest(manifest, current_generation=current_gen, force=force)
+    valid = validate_manifest(
+        manifest,
+        current_generation=current_gen,
+        current_commit=str(current.get("omnios_commit") or "") if current else None,
+        force=force,
+    )
     db = omnios.load_db(root)
     upgrades: List[Tuple[str, str, str, str, str]] = []
     installs: List[Tuple[str, str, str, str]] = []
     reboot_reasons: List[str] = []
+    explicit_adds = set(valid.get("install") or [])
+    explicit_removes = set(valid.get("remove") or [])
 
     for pkg in valid["packages"]:
         name = pkg["name"]
         new_ver = pkg["version"]
         entry = db.get(name)
         if not isinstance(entry, dict):
-            installs.append((name, new_ver, pkg["file"], pkg["sha256"]))
+            # The catalog is not the generation set: uninstalled catalog
+            # packages are only installed when the manifest explicitly adds
+            # them for this generation.
+            if name in explicit_adds:
+                installs.append((name, new_ver, pkg["file"], pkg["sha256"]))
+            continue
+        if name in explicit_removes:
             continue
         old_ver = str(entry.get("version") or "")
         if old_ver != new_ver:
+            # Refuse downgrades in the plan, before anything is downloaded
+            # or applied, instead of failing mid-transaction.
+            if omnios._ver_key(new_ver) < omnios._ver_key(old_ver) and not force:
+                raise ValueError(
+                    f"omni: refusing to downgrade {name} from {old_ver} to "
+                    f"{new_ver} as part of a generation upgrade (use --force to override)"
+                )
             upgrades.append((name, old_ver, new_ver, pkg["file"], pkg["sha256"]))
             if name in _REBOOT_PACKAGES and name not in reboot_reasons:
                 reboot_reasons.append(name)
+        elif str(entry.get("sha256") or "").lower() not in ("", pkg["sha256"]):
+            # Same version, different signed payload: a rebuild. Apply it
+            # (old == new in the tuple marks a rebuild to execute_upgrade).
+            upgrades.append((name, old_ver, new_ver, pkg["file"], pkg["sha256"]))
+
+    removals: List[str] = [
+        name for name in valid.get("remove") or []
+        if isinstance(db.get(name), dict)
+    ]
 
     kernel_change: Optional[Tuple[str, str]] = None
     m_kernel = valid.get("kernel")
@@ -569,6 +683,7 @@ def plan_upgrade(
         repo_url=repo_url,
         upgrades=upgrades,
         installs=installs,
+        removals=removals,
         kernel_change=kernel_change,
         reboot_reasons=reboot_reasons,
         min_omnipm_version=valid.get("min_omnipm_version"),
@@ -602,6 +717,10 @@ def format_upgrade_plan(plan: UpgradePlan) -> List[str]:
             lines.append(f"  {name}: {new_ver}")
         if len(plan.installs) > 30:
             lines.append(f"  ... and {len(plan.installs) - 30} more")
+    if plan.removals:
+        lines.append(f"Removed packages ({len(plan.removals)}):")
+        for name in plan.removals[:30]:
+            lines.append(f"  {name}")
     if plan.kernel_change:
         lines.append(f"Kernel: {plan.kernel_change[0]} -> {plan.kernel_change[1]}")
     if plan.boot_free_bytes is not None:
@@ -609,7 +728,7 @@ def format_upgrade_plan(plan: UpgradePlan) -> List[str]:
         lines.append(f"/boot free space: {mib:.1f} MiB")
     if plan.reboot_reasons:
         lines.append("Reboot recommended after upgrade: " + ", ".join(plan.reboot_reasons))
-    if not plan.upgrades and not plan.installs and not plan.kernel_change:
+    if not plan.upgrades and not plan.installs and not plan.removals and not plan.kernel_change:
         lines.append("System is already at this generation.")
     return lines
 
@@ -655,7 +774,9 @@ def _download_manifest_packages(
         dest = cache / fname
         if dest.is_file():
             try:
-                if omnios._cached_sha256(dest) == expected_sha:
+                # Strong hash, not the size/mtime memo: a cache write must
+                # never be able to make a substituted file look verified.
+                if omnios._sha256_file(dest) == expected_sha:
                     downloaded[name] = dest
                     continue
             except OSError:
@@ -673,6 +794,234 @@ def _download_manifest_packages(
         if name is not None:
             downloaded[name] = cache / fname
     return downloaded
+
+
+_PROTECTED_PREFIXES = ("etc/omni/keys/",)
+_PROTECTED_FILES = frozenset({
+    "etc/omni/generation.json",
+    "etc/omni/repos.conf",
+    "etc/omni/omnipm-commit",
+})
+
+
+def _is_protected_path(rel: str, pkgname: str) -> bool:
+    """Paths a generation upgrade may never overwrite, whatever the package.
+
+    Trusted signing keys and the upgrade state itself are off limits to every
+    package; ``/usr/bin/omni`` may only be shipped by the OmniPM package
+    itself.
+    """
+    rel = omnios._norm(rel)
+    if rel.startswith(_PROTECTED_PREFIXES):
+        return True
+    if rel in _PROTECTED_FILES:
+        return True
+    if rel == "usr/bin/omni" and pkgname not in ("omni", "omnipm"):
+        return True
+    return False
+
+
+def _topo_order_planned(
+    items: List[Tuple[str, str, str, str]],
+    infos: Dict[str, Dict[str, Any]],
+) -> List[Tuple[str, str, str, str]]:
+    """Order planned packages dependencies-first (graph from .PKGINFO)."""
+    planned = {name for name, _v, _f, _s in items}
+    by_name = {name: item for item in items for name, *_rest in [item]}
+    ordered: List[Tuple[str, str, str, str]] = []
+    state: Dict[str, int] = {}
+
+    def visit(name: str, chain: List[str]) -> None:
+        if state.get(name) == 2:
+            return
+        if state.get(name) == 1:
+            raise ValueError(
+                "omni: dependency cycle in upgrade manifest: "
+                + " -> ".join(chain + [name])
+            )
+        state[name] = 1
+        for dep in infos.get(name, {}).get("depends") or []:
+            base = omnios._dep_base(dep)
+            if base in planned and base != name:
+                visit(base, chain + [name])
+        state[name] = 2
+        ordered.append(by_name[name])
+
+    for name, _v, _f, _s in items:
+        visit(name, [])
+    return ordered
+
+
+def _preflight_upgrade_apply(
+    root: Path,
+    items: List[Tuple[str, str, str, str]],
+    downloaded: Dict[str, Path],
+    manifest_pkgs: Dict[str, Dict[str, Any]],
+    removals: List[str],
+    *,
+    force: bool = False,
+) -> List[Tuple[str, str, str, str]]:
+    """Verify the whole transaction before modifying the root.
+
+    Re-hashes every downloaded package against the signed manifest, confines
+    dependencies to the manifest set plus already-installed packages,
+    refuses protected paths and file-ownership conflicts, and checks that
+    removals do not strand installed dependents. Returns the apply order
+    (dependencies first). Raises ValueError listing the problems; the root
+    is untouched when this raises.
+    """
+    root = Path(root)
+    db = omnios.load_db(root)
+    planned = {name for name, _v, _f, _s in items}
+    errors: List[str] = []
+    infos: Dict[str, Dict[str, Any]] = {}
+
+    def dep_satisfied(base: str) -> bool:
+        if base in omnios.BASE_PACKAGES:
+            return True
+        entry = db.get(base)
+        if isinstance(entry, dict):
+            return True
+        for other_name, other in db.items():
+            if not isinstance(other, dict):
+                continue
+            if base in {omnios._dep_base(p) for p in other.get("provides") or []}:
+                return True
+        return False
+
+    for name, _ver, _fname, sha in items:
+        path = downloaded.get(name)
+        if path is None or not path.is_file():
+            errors.append(f"{name}: package file missing after download")
+            continue
+        try:
+            if omnios._sha256_file(path) != sha:
+                errors.append(f"{name}: SHA256 mismatch against signed manifest")
+                continue
+        except OSError as exc:
+            errors.append(f"{name}: cannot hash package file: {exc}")
+            continue
+        info = omnios.read_pkginfo(path)
+        if not info or not info.get("pkgname"):
+            errors.append(f"{name}: unreadable .PKGINFO in downloaded package")
+            continue
+        infos[name] = info
+        for dep in info.get("depends") or []:
+            base = omnios._dep_base(dep)
+            if not base or base in planned or dep_satisfied(base):
+                continue
+            errors.append(
+                f"{name}: dependency {base} is neither in the signed manifest "
+                "set nor already installed; refusing to fetch it from an "
+                "unpinned repo during a generation upgrade"
+            )
+
+    try:
+        ordered = _topo_order_planned(items, infos) if not errors else items
+    except ValueError as exc:
+        errors.append(str(exc))
+        ordered = items
+
+    # Simulated ownership over DB + planned packages, in apply order.
+    owners: Dict[str, List[str]] = {}
+    for owner, entry in db.items():
+        if isinstance(entry, dict):
+            for rel in entry.get("files") or []:
+                key = omnios._norm(str(rel))
+                lst = owners.setdefault(key, [])
+                if owner not in lst:
+                    lst.append(owner)
+    old_files: Dict[str, set] = {
+        name: {omnios._norm(str(r)) for r in (db.get(name) or {}).get("files") or []}
+        if isinstance(db.get(name), dict) else set()
+        for name, _v, _f, _s in items
+    }
+    removing = set(removals)
+    for name, _ver, _f, _s in ordered:
+        path = downloaded.get(name)
+        if path is None or name not in infos:
+            continue
+        may_replace = bool(force or (manifest_pkgs.get(name) or {}).get("base"))
+        new_files: List[str] = []
+        try:
+            with omnios._tar_open(path) as tf:
+                members = [
+                    m for m in omnios._safe_members(tf, root)
+                    if omnios._norm(m.name) not in (".PKGINFO", ".INSTALL")
+                ]
+        except Exception as exc:  # unreadable archive must fail preflight
+            errors.append(f"{name}: cannot read package archive: {exc}")
+            continue
+        for m in members:
+            if m.isdir():
+                continue
+            rel = omnios._norm(m.name)
+            new_files.append(rel)
+            if _is_protected_path(rel, name):
+                errors.append(f"{name}: refusing to overwrite protected path /{rel}")
+                continue
+            conflicting = [o for o in owners.get(rel, []) if o != name]
+            if conflicting and not may_replace:
+                errors.append(
+                    f"{name}: would overwrite /{rel} owned by {conflicting[0]}"
+                )
+            dest = root / rel
+            if (
+                (dest.is_symlink() or dest.exists())
+                and rel not in old_files.get(name, set())
+                and not conflicting
+                and not may_replace
+                and not any(
+                    rel in {omnios._norm(x) for x in infos[p].get("_preflight_files", [])}
+                    for p in planned
+                    if p != name and "_preflight_files" in infos[p]
+                )
+            ):
+                errors.append(
+                    f"{name}: would overwrite unowned existing file /{rel}"
+                )
+        infos[name]["_preflight_files"] = new_files
+        # Apply ownership changes to the simulation.
+        for key in list(owners):
+            if name in owners[key]:
+                owners[key] = [o for o in owners[key] if o != name]
+                if not owners[key]:
+                    del owners[key]
+        for rel in new_files:
+            if may_replace:
+                owners[rel] = [name]
+            else:
+                lst = owners.setdefault(rel, [])
+                if name not in lst:
+                    lst.append(name)
+
+    # Removals must not strand a remaining installed package.
+    if removals:
+        remaining_provides: set = set()
+        for other, oentry in db.items():
+            if other in removing or not isinstance(oentry, dict):
+                continue
+            remaining_provides.add(omnios._dep_base(other))
+            for prov in oentry.get("provides") or []:
+                remaining_provides.add(omnios._dep_base(prov))
+        remaining_provides.update(planned)
+        for other, oentry in db.items():
+            if other in removing or not isinstance(oentry, dict):
+                continue
+            for dep in oentry.get("depends") or []:
+                base = omnios._dep_base(dep)
+                if base in removing and base not in remaining_provides:
+                    errors.append(
+                        f"removing {base} would strand installed package {other}, "
+                        "which depends on it"
+                    )
+
+    if errors:
+        shown = "\n".join(f"omni: preflight: {e}" for e in errors[:10])
+        raise ValueError(
+            "omni: generation upgrade refused before modifying the system:\n" + shown
+        )
+    return ordered
 
 
 def execute_upgrade(
@@ -718,24 +1067,52 @@ def execute_upgrade(
         raise ValueError(
             f"omni: manifest requires OmniPM >= {plan.min_omnipm_version} (running {__version__})"
         )
-    needed: List[Tuple[str, str, str]] = [
-        (name, fname, sha) for name, _old, _new, fname, sha in plan.upgrades
+    planned_items: List[Tuple[str, str, str, str]] = [
+        (name, new, fname, sha) for name, _old, new, fname, sha in plan.upgrades
     ] + [
-        (name, fname, sha) for name, _new, fname, sha in plan.installs
+        (name, new, fname, sha) for name, new, fname, sha in plan.installs
     ]
-    downloaded = _download_manifest_packages(root, plan.repo_url, needed)
+    download_items: List[Tuple[str, str, str]] = [
+        (name, fname, sha) for name, _ver, fname, sha in planned_items
+    ]
+    downloaded = _download_manifest_packages(root, plan.repo_url, download_items)
+    # Verify the whole transaction (hashes, protected paths, ownership
+    # conflicts, dependency confinement, removal safety) and obtain a
+    # dependencies-first apply order BEFORE touching the root.
+    ordered = _preflight_upgrade_apply(
+        root, planned_items, downloaded, manifest_pkgs, list(plan.removals), force=force
+    )
+    rebuilds = {
+        name for name, old, new, _f, _s in plan.upgrades if old == new
+    }
     current = load_generation(root)
     backup_dir = _backup_state(root, current)
 
-    # Apply packages in manifest order; base packages only come from the
-    # signed manifest itself (never via converted foreign packages).
-    pkg_paths = [downloaded[name] for name, _f, _s in needed]
-    for path in pkg_paths:
+    # Apply packages dependencies-first. Only manifest-listed base packages
+    # get blanket replace/base rights; dependencies are confined to the
+    # signed set + already-installed packages (only_local_deps).
+    for name, _new_ver, fname, sha in ordered:
+        path = downloaded[name]
+        is_base = bool((manifest_pkgs.get(name) or {}).get("base"))
         rc = omnios.install_local_package(
-            path, root=root, force=False, allow_replace=True, allow_base=True
+            path,
+            root=root,
+            force=bool(force or name in rebuilds),
+            allow_replace=is_base,
+            allow_base=is_base,
+            only_local_deps=True,
+            expected_sha256=sha,
         )
         if rc != 0:
             raise RuntimeError(f"omni: failed installing {path.name} (backup saved at {backup_dir})")
+
+    if plan.removals:
+        rc = omnios.remove_packages(list(plan.removals), root=root, force=force)
+        if rc != 0:
+            raise RuntimeError(
+                "omni: failed removing manifest packages "
+                f"{', '.join(plan.removals)} (backup saved at {backup_dir})"
+            )
 
     new_kernel = (
         manifest["kernel"]["version"]
@@ -746,6 +1123,7 @@ def execute_upgrade(
         "generation": plan.target_generation,
         "omnios_commit": plan.target_commit,
         "omnipm_version": __version__,
+        "omnipm_commit": plan.omnipm_pin or str((current or {}).get("omnipm_commit") or ""),
         "manifest_sha256": plan.manifest_sha256,
         "installed_at": _now_iso(),
         "kernel": new_kernel,
@@ -756,8 +1134,51 @@ def execute_upgrade(
     return new_state
 
 
+def _rollback_snapshot_path(root: Path, bdir: Path) -> Optional[Path]:
+    """Path of the read-only Btrfs snapshot recorded for a backup, if any."""
+    snap_file = bdir / "btrfs-snapshot"
+    if not snap_file.is_file():
+        return None
+    recorded = snap_file.read_text(encoding="utf-8", errors="ignore").strip()
+    if not recorded:
+        return None
+    recorded_path = Path(recorded)
+    candidates = [recorded_path]
+    if not recorded_path.is_absolute():
+        candidates.append(root / recorded_path)
+    else:
+        # Recorded paths were written for the real root ("/"); re-root them
+        # under an explicit --root prefix when needed (e.g. in tests).
+        candidates.append(root / recorded_path.relative_to("/"))
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _restore_file_from_snapshot(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink() or dest.exists():
+        if dest.is_dir() and not dest.is_symlink():
+            raise ValueError(f"omni: rollback: refusing to replace directory: {dest}")
+        dest.unlink()
+    if src.is_symlink():
+        os.symlink(os.readlink(src), dest)
+    else:
+        shutil.copy2(src, dest, follow_symlinks=False)
+
+
 def rollback_generation(root: Path = Path("/")) -> Dict[str, Any]:
-    """Restore DB and generation marker from the previous upgrade backup."""
+    """Restore files, DB and generation marker from the previous backup.
+
+    Rollback is only honest with the pre-upgrade Btrfs snapshot recorded in
+    the backup: files owned by the previous generation are copied back from
+    the snapshot, files added by the upgrade are deleted (per the two DB
+    file lists), and only then are the DB and generation marker restored.
+    Restoring just the DB/marker while leaving upgraded files in place would
+    make the DB lie about what is installed, so without a snapshot rollback
+    refuses and changes nothing.
+    """
     root = Path(root)
     current = load_generation(root)
     if not current:
@@ -778,10 +1199,64 @@ def rollback_generation(root: Path = Path("/")) -> Dict[str, Any]:
     prev_db = bdir / "installed.json"
     if not prev_gen.is_file():
         raise ValueError(f"omni: backup is missing generation.json: {bdir}")
-    if prev_db.is_file():
-        db_target = root / omnios.DB_REL
-        db_target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(prev_db, db_target)
+    if not prev_db.is_file():
+        raise ValueError(f"omni: backup is missing installed.json: {bdir}")
+
+    snapshot = _rollback_snapshot_path(root, bdir_resolved)
+    if snapshot is None:
+        raise ValueError(
+            "omni: refusing rollback without a Btrfs snapshot: restoring only "
+            "the DB and generation marker would leave upgraded files in place "
+            "and make the package DB lie. Boot the snapshot (or restore it "
+            "manually), or reinstall the previous generation from media."
+        )
+
+    prev_db_data = json.loads(prev_db.read_text(encoding="utf-8"))
+    if not isinstance(prev_db_data, dict):
+        raise ValueError(f"omni: backup installed.json is not a package DB: {prev_db}")
+    current_db = omnios.load_db(root)
+
+    def db_files(db: Dict[str, Any]) -> set:
+        out: set = set()
+        if isinstance(db, dict):
+            for entry in db.values():
+                if isinstance(entry, dict):
+                    for rel in entry.get("files") or []:
+                        out.add(omnios._norm(str(rel)))
+        return out
+
+    prev_files = db_files(prev_db_data)
+    cur_files = db_files(current_db)
+    root_resolved = root.resolve()
+    backup_rel = omnios._norm(str(STATE_BACKUP_REL))
+
+    # Files the upgrade added: delete them (never touch the backups tree or
+    # the snapshots directory itself).
+    for rel in sorted(cur_files - prev_files):
+        if rel == backup_rel or rel.startswith(backup_rel + "/"):
+            continue
+        if rel.startswith(".snapshots/"):
+            continue
+        dest = root / rel
+        parent_resolved = dest.parent.resolve()
+        if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
+            raise ValueError(f"omni: rollback: refusing escaping path: {rel}")
+        if dest.is_symlink() or dest.is_file():
+            dest.unlink()
+    # Files the previous generation owned: restore content from the snapshot.
+    for rel in sorted(prev_files):
+        if rel == backup_rel or rel.startswith(backup_rel + "/"):
+            continue
+        src = snapshot / rel
+        dest = root / rel
+        if src.is_symlink() or src.is_file():
+            _restore_file_from_snapshot(src, dest)
+        elif dest.is_symlink() or dest.is_file():
+            dest.unlink()
+
+    db_target = root / omnios.DB_REL
+    db_target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(prev_db, db_target)
     state = json.loads(prev_gen.read_text(encoding="utf-8"))
     save_generation(root, state)
     return state

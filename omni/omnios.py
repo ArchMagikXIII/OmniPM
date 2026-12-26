@@ -565,8 +565,13 @@ def repo_dirs(root: Path, fetch_remote: bool = True,
                 continue
             p = Path(line)
             dirs.append(p if p.is_absolute() else root / p)
-    # Offline install media (Calamares/live ISO) always counts.
-    for extra in (root / "opt/omnios/repo", Path("/run/omnios/repo"), Path("/opt/omnios/repo")):
+    # Offline install media (Calamares/live ISO) always counts, but only the
+    # target root's own /opt/omnios/repo: the host's /run/omnios/repo and
+    # /opt/omnios/repo must never leak into a --root <other> operation.
+    extras = [root / "opt/omnios/repo"]
+    if root.resolve() == Path("/").resolve():
+        extras += [Path("/run/omnios/repo"), Path("/opt/omnios/repo")]
+    for extra in extras:
         if extra.is_dir() and extra not in dirs:
             dirs.append(extra)
     return dirs
@@ -825,6 +830,12 @@ def _trusted_keys(root: Path) -> List[Path]:
         if os.geteuid() == 0 and (st.st_uid != 0 or (st.st_mode & 0o022) != 0):
             continue
         if p.suffix.lower() in allowed:
+            # Never trust a private key that landed in the keys directory.
+            try:
+                if b"PRIVATE KEY" in p.read_bytes():
+                    continue
+            except OSError:
+                continue
             keys.append(p)
     return keys
 
@@ -972,15 +983,42 @@ def _save_verified_index(cache: Path, index_bytes: bytes, sig_name: str,
 _META_NAME = ".meta.json"
 
 
+def _meta_index_sha256(cache: Path) -> str:
+    """SHA256 of the saved signed index in a repo cache ("" when absent)."""
+    idx = Path(cache) / ".index.txt"
+    if not idx.is_file() or idx.is_symlink():
+        return ""
+    try:
+        return _sha256_file(idx)
+    except OSError:
+        return ""
+
+
+def _meta_bound_to_index(cache: Path, meta: Optional[Dict[str, object]]) -> bool:
+    """True when cached metadata is bound to the saved signed index.
+
+    Metadata saved without an index binding (older caches) is not trusted.
+    """
+    if not meta:
+        return False
+    bound = str(meta.get("index_sha256") or "")
+    return bool(bound) and bound == _meta_index_sha256(cache)
+
+
 def _save_repo_meta(cache: Path, meta: Dict[str, Dict[str, object]], url: str) -> None:
-    """Persist per-package metadata parsed from the signed index."""
+    """Persist per-package metadata parsed from the signed index.
+
+    The payload is bound to the SHA256 of the saved signed index so a
+    cache write cannot inject crafted metadata into a "verified" repo:
+    consumers must re-check the binding against the signed index bytes.
+    """
     if not meta:
         try:
             (cache / _META_NAME).unlink()
         except OSError:
             pass
         return
-    payload = {"url": url, "packages": meta}
+    payload = {"url": url, "packages": meta, "index_sha256": _meta_index_sha256(cache)}
     tmp = cache / (_META_NAME + ".part")
     tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
     os.replace(tmp, cache / _META_NAME)
@@ -1035,6 +1073,8 @@ def _verify_cached_repo(root: Path, cache: Path, url: str) -> Tuple[bool, str]:
     # covers the index.
     pkgs = sorted(cache.glob("*.omni"))
     meta = _load_repo_meta(cache)
+    if meta and not _meta_bound_to_index(cache, meta):
+        return False, "cached metadata is not bound to the signed index"
     meta_pkgs = dict(meta.get("packages") or {}) if meta else {}
     if not pkgs and expected and not meta_pkgs:
         return False, "cached repo has no packages"
@@ -1049,7 +1089,9 @@ def _verify_cached_repo(root: Path, cache: Path, url: str) -> Tuple[bool, str]:
         if want is None:
             return False, f"cached package {pkg.name} is not in signed index"
         try:
-            if _cached_sha256(pkg) != want:
+            # Strong hash: the size/mtime memo must not be able to bless a
+            # substituted cache file as verified.
+            if _sha256_file(pkg) != want:
                 return False, f"cached package {pkg.name} failed SHA256 check"
         except OSError as e:
             return False, f"cannot hash cached package {pkg.name}: {e}"
@@ -1391,7 +1433,7 @@ def _iter_repo_packages(root: Path, fetch_remote: bool = True,
         if not d.is_dir():
             continue
         meta = _load_repo_meta(d)
-        if meta:
+        if meta and _meta_bound_to_index(d, meta):
             url = str(meta.get("url") or "")
             packages = meta.get("packages") or {}
             for fname in sorted(packages):
@@ -1487,7 +1529,7 @@ def local_package_info_omnios(package: str, root: Path = Path("/"),
     # Metadata-only (lazy) repos: names and versions come from the signed index.
     for d in dirs:
         meta = _load_repo_meta(d)
-        if not meta:
+        if not meta or not _meta_bound_to_index(d, meta):
             continue
         for fname, entry in sorted((meta.get("packages") or {}).items()):
             if not isinstance(entry, dict):
@@ -2267,6 +2309,11 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                     if m.isdir():
                         continue
                     rel = _norm(m.name)
+                    if rel.startswith("etc/omni/keys/"):
+                        raise ValueError(
+                            f"omni: refusing to install {name}: it would "
+                            f"overwrite trusted signing key path /{rel}"
+                        )
                     conflicting_owners = [
                         o for o in file_owners.get(rel, []) if o != name
                     ]
@@ -2460,6 +2507,7 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                 "files": installed_files,
                 "file_hashes": new_file_hashes,
                 "repo": info.get("repo"),
+                "sha256": str(info.get("sha256") or ""),
             }
             save_db(root, db)
             for notice in conffile_notices:
@@ -2527,10 +2575,27 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
 
 def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool = False,
                           force: bool = False, allow_missing_deps: bool = False,
-                          allow_replace: bool = False, allow_base: bool = False) -> int:
-    """Install an explicit `.omni` file plus its repo dependencies."""
+                          allow_replace: bool = False, allow_base: bool = False,
+                          only_local_deps: bool = False,
+                          expected_sha256: str = "") -> int:
+    """Install an explicit `.omni` file plus its repo dependencies.
+
+    ``only_local_deps`` confines dependencies to what is already installed
+    (or a base package): nothing is resolved or fetched from repos. Used by
+    generation upgrades, whose signed manifest is the only allowed source.
+    ``expected_sha256`` additionally verifies the file hash and records it
+    in the package DB (same-version rebuild detection).
+    """
     root = Path(root)
     pkg_path = Path(pkg_path)
+    if expected_sha256:
+        try:
+            if _sha256_file(pkg_path) != expected_sha256.lower():
+                print(f"omni: SHA256 mismatch for {pkg_path.name}")
+                return 1
+        except OSError as e:
+            print(f"omni: cannot hash {pkg_path}: {e}")
+            return 1
     info = read_pkginfo(pkg_path)
     name = str((info or {}).get("pkgname") or "")
     if not info or not name:
@@ -2554,21 +2619,45 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
         base = _dep_base(dep)
         if base and base not in deps:
             deps.append(base)
-    try:
-        dep_plan = (
-            resolve(deps, root, allow_missing=allow_missing_deps, deps_are_top=False)
-            if deps else []
-        )
-    except KeyError as e:
-        print(str(e))
-        unreadable = unreadable_repo_packages(root)
-        if unreadable:
-            print(
-                f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
-                "could not be read; zstd is required to read compressed .omni packages",
-                file=sys.stderr,
+    if only_local_deps and deps:
+        # Generation-upgrade mode: every dependency must already be
+        # installed (or be a base package) by the time this package applies;
+        # deps are applied earlier in manifest topo order.
+        db_now = load_db(root)
+        missing = [
+            d for d in deps
+            if d not in BASE_PACKAGES
+            and d not in db_now
+            and not any(
+                d in {_dep_base(p) for p in (e.get("provides") or [])}
+                for e in db_now.values() if isinstance(e, dict)
             )
-        return 1
+        ]
+        if missing:
+            print(
+                f"omni: refusing {name}: dependencies not satisfied by the "
+                f"signed upgrade set or installed packages: {', '.join(missing)}"
+            )
+            return 1
+        dep_plan = []
+    else:
+        try:
+            dep_plan = (
+                resolve(deps, root, allow_missing=allow_missing_deps, deps_are_top=False)
+                if deps else []
+            )
+        except KeyError as e:
+            print(str(e))
+            unreadable = unreadable_repo_packages(root)
+            if unreadable:
+                print(
+                    f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
+                    "could not be read; zstd is required to read compressed .omni packages",
+                    file=sys.stderr,
+                )
+            return 1
+    if expected_sha256:
+        info["sha256"] = expected_sha256.lower()
     info["file"] = str(pkg_path)
     info["repo"] = str(pkg_path.parent)
     plan = dep_plan + [info]

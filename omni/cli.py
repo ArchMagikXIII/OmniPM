@@ -1920,30 +1920,29 @@ def _omnipm_commit() -> Optional[str]:
     return cp.stdout.strip() if cp.returncode == 0 else None
 
 
-def _omnipm_pin_satisfied(pin: str) -> bool:
-    """True when the running OmniPM is already the commit the manifest pins."""
+def _omnipm_pin_satisfied(pin: str, min_version: str = "") -> bool:
+    """True when the running OmniPM satisfies the manifest's pin.
+
+    Running from a git checkout, the commit must match the pin. Installed
+    systems have no checkout: there the pin is satisfied when the running
+    version meets the manifest's ``min_omnipm_version`` (the shipped omni
+    package is updated through the signed repo like everything else, never
+    by pip-installing from git as the invoking user).
+    """
     pin = (pin or "").strip().lower()
     if not pin:
         return True
     commit = (_omnipm_commit() or "").lower()
-    if not commit:
-        return False
-    return commit == pin or commit.startswith(pin)
+    if commit:
+        return commit == pin or commit.startswith(pin)
+    if min_version:
+        try:
+            from . import omnios as _omnios_mod
 
-
-def _update_omnipm_to_commit(pin: str) -> int:
-    """Install the pinned OmniPM commit from GitHub with pipx or pip."""
-    target = f"git+https://github.com/{_SELF_UPDATE_REPO}.git@{pin}"
-    if _pipx_manages_omnipkg():
-        p = subprocess.run(["pipx", "install", target, "--force"], text=True)
-    else:
-        p = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", target], text=True
-        )
-    if p.returncode != 0:
-        return p.returncode
-    print(f"OmniPM updated to pinned commit {pin[:12]}.")
-    return 0
+            return _omnios_mod._ver_key(__version__) >= _omnios_mod._ver_key(min_version)
+        except Exception:
+            return False
+    return False
 
 
 def _install_from_github_main(version: str) -> int:
@@ -2466,26 +2465,11 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     needs_root = _omnios_needs_root(root)
     try:
         key_file = getattr(args, "key", None)
-        if key_file == "":
-            if needs_root:
-                rc = _run_omnios_privileged("upgrade_keygen", {
-                    "root": str(root),
-                    "private_path": str(_P.cwd() / "omnios-release.pem"),
-                })
-                if rc != 0:
-                    return rc
-            else:
-                had_key = (_P.cwd() / "omnios-release.pem").exists()
-                priv, dest = _upgrade.generate_release_key(root)
-                print(
-                    f"Reused existing release signing key: {priv}" if had_key
-                    else "Generated release signing key:"
-                )
-                if not had_key:
-                    print(f"  private key: {priv} (keep it secret, mode 0600)")
-                print(f"  public key:  {dest} (installed as a trusted key)")
-                print(f"Sign a release with: openssl dgst -sha256 -sign {priv} -out index.txt.sig index.txt")
-        elif key_file:
+        # --key requires an explicit public-key FILE (see argparse). There is
+        # deliberately no bare `--key` keygen path: generating a fresh
+        # keypair and trusting it on the spot would make signature
+        # verification meaningless.
+        if key_file:
             if needs_root:
                 rc = _run_omnios_privileged("upgrade_key", {
                     "root": str(root), "path": str(_P(key_file).resolve()),
@@ -2511,11 +2495,15 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             )
             return 0
         current = _upgrade.load_generation(root)
-        if current is None and getattr(args, "plan", False):
+        if current is None:
             print(
                 "No /etc/omni/generation.json found. Run `omni upgrade --adopt` to "
                 "record the current system as generation 0."
             )
+            if not getattr(args, "plan", False):
+                # A real apply without adoption would skip the downgrade and
+                # generation-chain checks entirely; refuse it.
+                return 1
         repo_url = getattr(args, "repo", None) or _upgrade.default_remote_repo(root)
         if not repo_url:
             print(_upgrade.remote_repo_problem(root))
@@ -2540,22 +2528,18 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     for line in _upgrade.format_upgrade_plan(plan):
         print(line)
     pin = getattr(plan, "omnipm_pin", "") or ""
-    if pin and not _omnipm_pin_satisfied(pin):
-        if getattr(args, "plan", False):
-            print(
-                f"[omni] OmniPM would be updated to the pinned commit {pin[:12]} "
-                "from GitHub (https://github.com/" + _SELF_UPDATE_REPO + ")."
-            )
-        else:
-            print(f"[omni] Updating OmniPM to the pinned commit {pin[:12]} from GitHub...")
-            if _update_omnipm_to_commit(pin) != 0:
-                print(
-                    "[omni] Could not update OmniPM to the pinned commit; "
-                    "continuing with the current version."
-                )
+    pin_satisfied = _omnipm_pin_satisfied(
+        pin, getattr(plan, "min_omnipm_version", "") or ""
+    )
     if getattr(args, "plan", False):
+        if pin and not pin_satisfied:
+            print(
+                f"[omni] OmniPM pin {pin[:12]} is not satisfied by this "
+                f"OmniPM {__version__}; a real upgrade would refuse until "
+                "OmniPM is updated (via `omni update` from the signed repo)."
+            )
         return 0
-    if not plan.upgrades and not plan.installs and not plan.kernel_change:
+    if not plan.upgrades and not plan.installs and not plan.removals and not plan.kernel_change:
         return 0
     if not getattr(args, "yes", False):
         if not sys.stdin.isatty():
@@ -2564,6 +2548,16 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         if not _confirm("Apply this OmniOS generation upgrade now? [y/N] "):
             print("Aborted.")
             return 0
+    if pin and not pin_satisfied:
+        # Never pip-install a replacement omni from git as the invoking user
+        # and never run the transaction with the wrong omni process anyway:
+        # refuse, and let the signed repo update deliver the pinned omni.
+        print(
+            f"omni: refusing generation upgrade: this OmniPM {__version__} does "
+            f"not satisfy the manifest pin ({pin[:12]}). Update OmniPM first "
+            "(e.g. `omni update` from the same signed repo), then re-run."
+        )
+        return 1
     try:
         if needs_root:
             return _run_omnios_privileged("upgrade_apply", {
@@ -3034,25 +3028,6 @@ try:
         from omni import upgrade
         dest = upgrade.install_trusted_key(root, Path(payload["path"]))
         print(f"Installed trusted signing key: {dest}")
-    elif action == "upgrade_keygen":
-        from omni import upgrade
-        priv_path = Path(payload["private_path"]) if payload.get("private_path") else None
-        had_key = bool(priv_path and priv_path.exists())
-        priv, dest = upgrade.generate_release_key(root, private_path=priv_path)
-        uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
-        if uid and gid:
-            try:
-                os.chown(priv, int(uid), int(gid))
-            except OSError:
-                pass
-        print(
-            f"Reused existing release signing key: {priv}" if had_key
-            else "Generated release signing key:"
-        )
-        if not had_key:
-            print(f"  private key: {priv} (keep it secret, mode 0600)")
-        print(f"  public key:  {dest} (installed as a trusted key)")
-        print(f"Sign a release with: openssl dgst -sha256 -sign {priv} -out index.txt.sig index.txt")
     elif action == "upgrade_adopt":
         from omni import upgrade
         state = upgrade.adopt_current_generation(root)
@@ -4665,8 +4640,8 @@ def build_parser() -> argparse.ArgumentParser:
     ug.add_argument("--repo", help="HTTPS repo URL hosting signed manifest.json")
     ug.add_argument("--adopt", action="store_true", help="Record the current install as generation 0")
     ug.add_argument(
-        "--key", nargs="?", const="", metavar="FILE",
-        help="Trust this release public key (with no FILE, generate a new keypair and trust its public half)",
+        "--key", metavar="FILE",
+        help="Trust this release PUBLIC key file (a keypair is never generated or auto-trusted)",
     )
     ug.add_argument("--rollback", action="store_true", help="Restore DB and generation marker from the previous backup")
     ug.add_argument("--force", action="store_true", help="Allow generation downgrade")

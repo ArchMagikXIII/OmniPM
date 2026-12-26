@@ -103,6 +103,107 @@ class TestConffilesAndUpgrade(unittest.TestCase):
                 "packages": [{"name": "app", "version": "1.0", "file": "../evil.omni", "sha256": valid_sha}],
             })
 
+    def test_generation_set_semantics(self):
+        """Catalog packages are not installed unless the manifest adds them."""
+        sha = "a" * 64
+        upgrade.adopt_current_generation(self.root)
+        manifest = {
+            "generation": 1,
+            "omnios_commit": "abc1234",
+            "packages": [
+                {"name": "extra", "version": "1.0", "file": "extra-1.0.omni", "sha256": sha},
+            ],
+        }
+        plan = upgrade.plan_upgrade(
+            self.root, manifest, manifest_sha256="b" * 64,
+            repo_url="https://example.invalid/release",
+        )
+        self.assertEqual(plan.installs, [])
+
+        manifest_add = {**manifest, "install": ["extra"]}
+        plan = upgrade.plan_upgrade(
+            self.root, manifest_add, manifest_sha256="b" * 64,
+            repo_url="https://example.invalid/release",
+        )
+        self.assertEqual([i[0] for i in plan.installs], ["extra"])
+
+        # 'install' must name a catalog package.
+        with self.assertRaises(ValueError):
+            upgrade.validate_manifest({**manifest, "install": ["ghost"]})
+
+        # Explicit removal of an installed package lands in the plan.
+        self.assertEqual(omnios.install_local_package(
+            self._make_pkg("extra", "1.0", {"usr/bin/extra": b"x"}), root=self.root), 0)
+        manifest_rm = {**manifest, "remove": ["extra"]}
+        plan = upgrade.plan_upgrade(
+            self.root, manifest_rm, manifest_sha256="b" * 64,
+            repo_url="https://example.invalid/release",
+        )
+        self.assertEqual(plan.removals, ["extra"])
+        self.assertEqual(plan.installs, [])
+
+    def test_replay_chain_and_downgrade_refused(self):
+        sha = "a" * 64
+        # Simulate a system already at generation 1 with manifest lineage.
+        upgrade.save_generation(self.root, {
+            "generation": 1,
+            "omnios_commit": "lineage-1",
+            "omnipm_version": "0.55.60",
+            "manifest_sha256": "c" * 64,
+            "installed_at": "2026-12-26T00:00:00Z",
+            "kernel": "",
+            "previous_generation": 0,
+            "backup": None,
+        })
+        base = {
+            "omnios_commit": "next",
+            "packages": [
+                {"name": "app", "version": "2.0", "file": "app-2.0.omni", "sha256": sha},
+            ],
+        }
+        # Equal generation is a replay.
+        with self.assertRaises(ValueError):
+            upgrade.validate_manifest({**base, "generation": 1}, current_generation=1)
+        # Broken chain: generation 3 must follow generation 1, not 2.
+        with self.assertRaises(ValueError):
+            upgrade.validate_manifest(
+                {**base, "generation": 3, "previous_generation": 2},
+                current_generation=1, current_commit="lineage-1",
+            )
+        ok = upgrade.validate_manifest(
+            {**base, "generation": 2, "previous_generation": 1},
+            current_generation=1, current_commit="lineage-1",
+        )
+        self.assertEqual(ok["generation"], 2)
+
+        # Downgrades are refused in the plan, before applying anything.
+        self.assertEqual(omnios.install_local_package(
+            self._make_pkg("app", "2.0", {"usr/bin/app": b"v2"}), root=self.root), 0)
+        downgrade = {
+            "generation": 2,
+            "omnios_commit": "next",
+            "previous_generation": 1,
+            "packages": [
+                {"name": "app", "version": "1.0", "file": "app-1.0.omni", "sha256": sha},
+            ],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.plan_upgrade(
+                self.root, downgrade, manifest_sha256="d" * 64,
+                repo_url="https://example.invalid/release",
+            )
+        self.assertIn("refusing to downgrade", str(ctx.exception))
+
+    def test_install_trusted_key_refuses_private_key(self):
+        priv = self.tmp / "release.pem"
+        priv.write_text(
+            "-----BEGIN PRIVATE KEY-----\nZm9v\n-----END PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.install_trusted_key(self.root, priv)
+        self.assertIn("private key material", str(ctx.exception))
+
     def test_signed_manifest_upgrade_and_rollback(self):
         if not shutil.which("openssl"):
             self.skipTest("openssl required")
@@ -194,10 +295,26 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             self.assertEqual(new_state["generation"], 1)
             self.assertEqual((self.root / "usr/bin/app").read_bytes(), b"v2")
 
-            # Rollback restores generation 0 and previous DB entry.
+            # Rollback without a Btrfs snapshot refuses and changes nothing:
+            # restoring only DB+marker would leave v2 files in place while
+            # the DB claimed 1.0.
+            with self.assertRaises(ValueError) as ctx:
+                upgrade.rollback_generation(self.root)
+            self.assertIn("refusing rollback without a Btrfs snapshot", str(ctx.exception))
+            self.assertEqual(omnios.load_db(self.root)["app"]["version"], "2.0")
+            self.assertEqual((self.root / "usr/bin/app").read_bytes(), b"v2")
+
+            # With the pre-upgrade snapshot recorded, rollback restores the
+            # v1 file content, generation 0 and the previous DB entry.
+            backup_dir = Path(new_state["backup"])
+            snapshot = self.tmp / "snapshot-gen0"
+            (snapshot / "usr/bin").mkdir(parents=True)
+            (snapshot / "usr/bin/app").write_bytes(b"v1")
+            (backup_dir / "btrfs-snapshot").write_text(str(snapshot) + "\n", encoding="utf-8")
             rolled = upgrade.rollback_generation(self.root)
             self.assertEqual(rolled["generation"], 0)
             self.assertEqual(omnios.load_db(self.root)["app"]["version"], "1.0")
+            self.assertEqual((self.root / "usr/bin/app").read_bytes(), b"v1")
 
     def test_sudo_helper_installs_upgrade_key(self):
         pub = self.tmp / "release.pub"
@@ -295,7 +412,8 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             "generation": 1,
             "omnios_commit": "commit-a",
             "packages": [
-                {"name": "glibc", "version": "2.41", "file": pkg.name, "sha256": pkg_sha}
+                # Only manifest-listed base packages get allow_base rights.
+                {"name": "glibc", "version": "2.41", "file": pkg.name, "sha256": pkg_sha, "base": True}
             ],
         }
         plan = upgrade.plan_upgrade(
@@ -334,11 +452,15 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         self.assertFalse((self.root / "var/lib/omni/upgrade-backups").exists())
 
     def test_execute_upgrade_refuses_changed_package_plan(self):
+        # app must be installed for the manifest entry to enter the plan
+        # (catalog packages alone are not installed by a generation upgrade).
+        self.assertEqual(omnios.install_local_package(
+            self._make_pkg("app", "1.0", {"usr/bin/app": b"v1"}), root=self.root), 0)
         manifest = {
             "generation": 1,
             "omnios_commit": "commit-a",
             "packages": [
-                {"name": "app", "version": "1.0", "file": "app-1.0.omni", "sha256": "b" * 64}
+                {"name": "app", "version": "2.0", "file": "app-2.0.omni", "sha256": "b" * 64}
             ],
         }
         plan = upgrade.plan_upgrade(
@@ -347,10 +469,11 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             manifest_sha256="c" * 64,
             repo_url="https://example.invalid/release",
         )
+        self.assertEqual(len(plan.upgrades), 1)
         swapped = {
             **manifest,
             "packages": [
-                {"name": "app", "version": "2.0", "file": "app-2.0.omni", "sha256": "d" * 64}
+                {"name": "app", "version": "3.0", "file": "app-3.0.omni", "sha256": "d" * 64}
             ],
         }
         with self.assertRaises(ValueError) as ctx:
@@ -484,20 +607,10 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             self.assertFalse(cli_module._omnipm_pin_satisfied(pin))
         with mock.patch.object(cli_module, "_omnipm_commit", return_value=None):
             self.assertFalse(cli_module._omnipm_pin_satisfied(pin))
+            # Installed systems have no checkout: min_omnipm_version decides.
+            self.assertTrue(cli_module._omnipm_pin_satisfied(pin, "0.0.1"))
+            self.assertFalse(cli_module._omnipm_pin_satisfied(pin, "999.0"))
         self.assertTrue(cli_module._omnipm_pin_satisfied(""))
-
-        calls = []
-        with mock.patch.object(cli_module, "_pipx_manages_omnipkg", return_value=True), mock.patch.object(
-            cli_module.subprocess, "run",
-            side_effect=lambda cmd, **kw: calls.append(cmd) or mock.Mock(returncode=0),
-        ):
-            rc = cli_module._update_omnipm_to_commit(pin)
-        self.assertEqual(rc, 0)
-        self.assertEqual(
-            calls,
-            [["pipx", "install",
-              f"git+https://github.com/ArchMagikXIII/OmniPM.git@{pin}", "--force"]],
-        )
 
     def test_lazy_repo_fetch_downloads_only_needed_packages(self):
         if not shutil.which("openssl"):
