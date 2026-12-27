@@ -917,6 +917,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             target="omnios",
             force=bool(getattr(args, "force", False)),
             root=install_root,
+            allow_base=bool(getattr(args, "allow_base", False)),
         )
         for fetcher in (_fetch_and_convert_deb, _fetch_and_convert_rpm, _fetch_and_convert_xbps):
             rc = fetcher(args.package, **conv_kwargs)
@@ -956,6 +957,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             record_source=arch_url,
             force=bool(getattr(args, "force", False)),
             root=install_root,
+            allow_base=bool(getattr(args, "allow_base", False)),
         )
 
     # Foreign package input (.deb/.rpm/.xbps): convert to the host format
@@ -976,6 +978,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 json_out=bool(getattr(args, "json", False)),
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
         return _convert_and_maybe_install(
             foreign_input,
@@ -999,6 +1002,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 json_out=bool(getattr(args, "json", False)),
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
         print("Arch package file: use `omni convert <file.pkg.tar.zst>` to convert it to a .deb,")
         print("or install it natively with `pacman -U <file>`.")
@@ -1017,6 +1021,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 target="omnios" if _omnios_host else "arch",
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
             or 0
         )
@@ -1034,6 +1039,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 target="omnios" if _omnios_host else "arch",
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
             or 0
         )
@@ -1051,6 +1057,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 target="omnios" if _omnios_host else "arch",
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
             or 0
         )
@@ -1093,6 +1100,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             record_source=arch_url,
             force=bool(getattr(args, "force", False)),
             root=install_root,
+            allow_base=bool(getattr(args, "allow_base", False)),
         )
 
     if getattr(args, "aur", False):
@@ -3390,6 +3398,7 @@ def _convert_to_omnios_and_maybe_install(
     json_out: bool = False,
     force: bool = False,
     root: Optional[str] = "/",
+    allow_base: bool = False,
 ) -> int:
     """Convert a foreign package to OmniOS `.omni` format and optionally install it."""
     from .convert import convert_to_omnios
@@ -3461,7 +3470,7 @@ def _convert_to_omnios_and_maybe_install(
         )
     rc = _omnios_install_local_files_command(
         dep_pkgs + [str(out.target_package)], root=root or "/", force=force,
-        allow_missing_deps=bool(missing_deps),
+        allow_missing_deps=bool(missing_deps), allow_base=allow_base,
     )
     if rc == 0:
         payload["installed"] = True
@@ -3661,6 +3670,7 @@ def _fetch_and_convert_deb(
     target: str = "arch",
     force: bool = False,
     root: str = "/",
+    allow_base: bool = False,
 ) -> Optional[int]:
     """Fetch a Debian package by name, convert it, and optionally install it.
 
@@ -3704,6 +3714,7 @@ def _fetch_and_convert_deb(
             json_out=json_out,
             force=force,
             root=root,
+            allow_base=allow_base,
         )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
@@ -3741,6 +3752,7 @@ def _fetch_and_convert_rpm(
     target: str = "arch",
     force: bool = False,
     root: str = "/",
+    allow_base: bool = False,
 ) -> Optional[int]:
     """Fetch a Fedora RPM by name, convert it, and optionally install it.
 
@@ -3784,6 +3796,7 @@ def _fetch_and_convert_rpm(
             json_out=json_out,
             force=force,
             root=root,
+            allow_base=allow_base,
         )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
@@ -3822,6 +3835,7 @@ def _fetch_and_convert_xbps(
     target: str = "arch",
     force: bool = False,
     root: str = "/",
+    allow_base: bool = False,
 ) -> Optional[int]:
     """Fetch a Void package by name, convert it to Arch, and optionally install it."""
     from .convert import fetch_xbps_package_by_name
@@ -3862,6 +3876,7 @@ def _fetch_and_convert_xbps(
             json_out=json_out,
             force=force,
             root=root,
+            allow_base=allow_base,
         )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
@@ -3918,6 +3933,7 @@ def _convert_arch_input(
     record_source: Optional[str] = None,
     force: bool = False,
     root: str = "/",
+    allow_base: bool = False,
 ) -> int:
     """Convert an Arch package file to .deb/.rpm/.xbps/omni/omnios format."""
     from .convert import (
@@ -3936,6 +3952,7 @@ def _convert_arch_input(
             json_out=json_out,
             force=force,
             root=root,
+            allow_base=allow_base,
         )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
@@ -4171,6 +4188,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 yes=bool(getattr(args, "yes", False)),
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
         if target == "omni":
             return _convert_to_omni_and_maybe_install(
