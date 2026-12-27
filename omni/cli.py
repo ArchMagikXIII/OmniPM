@@ -4786,6 +4786,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 130
     except BrokenPipeError:
         return 0
+    except urllib.error.HTTPError as e:
+        print(f"Error: download failed: HTTP {e.code} ({e.reason})", file=sys.stderr)
+        return 1
+    except urllib.error.URLError as e:
+        reason = getattr(e, "reason", e)
+        print(
+            f"Error: network request failed: {reason}. "
+            "Check your internet connection and DNS, then try again.",
+            file=sys.stderr,
+        )
+        return 1
+    except TimeoutError as e:
+        print(f"Error: network request timed out: {e}", file=sys.stderr)
+        return 1
     except (RuntimeError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
