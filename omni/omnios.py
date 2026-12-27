@@ -438,10 +438,20 @@ def _remote_cache_dirs(root: Path, url: str) -> List[Path]:
     return dirs
 
 
+def _cache_has_readable_pkg(cache: Path) -> bool:
+    """True when the cache dir has at least one .omni file this user can read."""
+    if not cache.is_dir():
+        return False
+    for pkg in cache.glob("*.omni"):
+        if os.access(pkg, os.R_OK):
+            return True
+    return False
+
+
 def _existing_remote_cache(root: Path, url: str) -> Optional[Path]:
     candidates = _remote_cache_dirs(root, url)
     for cache in candidates:
-        if cache.is_dir() and any(cache.glob("*.omni")):
+        if _cache_has_readable_pkg(cache):
             return cache
     for cache in candidates:
         if cache.is_dir():
@@ -1143,6 +1153,9 @@ def _download_one_package(base_url: str, base: str, dest: Path,
                 tmp = Path(tmp_name)
                 with open(tmp, "wb") as f:
                     written = _copy_limited(r, f, _MAX_PACKAGE_BYTES, base)
+            # mkstemp creates 0600 files; shared repo caches must stay readable
+            # when root downloads them for normal users.
+            os.chmod(tmp, 0o644)
             if written == 0:
                 raise OSError(f"empty package file: {base}")
             if expected_sha is not None:
@@ -2102,29 +2115,39 @@ _ARCH_ALIASES = {
 }
 
 
+def _target_arch(root: Path) -> Optional[str]:
+    """Return the architecture of the host root or of a target declaring /etc/omni/arch."""
+    if root.resolve() == Path("/").resolve():
+        return platform.machine().lower()
+    arch_file = root / "etc/omni/arch"
+    if arch_file.is_file():
+        for line in arch_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            text = line.strip()
+            if text and not text.startswith("#"):
+                return text.lower()
+    return None
+
+
+def _arch_matches(pkg_arch: object, target_arch: Optional[str]) -> bool:
+    """Return True when ``pkg_arch`` can install on ``target_arch``."""
+    pkg = str(pkg_arch or "").strip().lower()
+    if pkg in ("any", "all", "noarch"):
+        return True
+    if not pkg or not target_arch:
+        return False
+    have = target_arch.strip().lower()
+    return _ARCH_ALIASES.get(pkg, pkg) == _ARCH_ALIASES.get(have, have)
+
+
 def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
     """Refuse an architecture mismatch on the host root or a target declaring /etc/omni/arch."""
-    have_raw: Optional[str] = None
-    if root.resolve() == Path("/").resolve():
-        have_raw = platform.machine().lower()
-    else:
-        arch_file = root / "etc/omni/arch"
-        if arch_file.is_file():
-            for line in arch_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-                text = line.strip()
-                if text and not text.startswith("#"):
-                    have_raw = text.lower()
-                    break
+    have_raw = _target_arch(root)
     if not have_raw:
         return
     pkg_arch = str(info.get("arch") or "").strip().lower()
     if not pkg_arch:
         raise ValueError("omni: package metadata is missing arch")
-    if pkg_arch in ("any", "all", "noarch"):
-        return
-    want = _ARCH_ALIASES.get(pkg_arch, pkg_arch)
-    have = _ARCH_ALIASES.get(have_raw, have_raw)
-    if want != have:
+    if not _arch_matches(pkg_arch, have_raw):
         raise ValueError(
             f"omni: package architecture {pkg_arch} does not match target architecture {have_raw}"
         )
@@ -2558,7 +2581,7 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
         if unreadable:
             print(
                 f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
-                "could not be read; zstd is required to read compressed .omni packages",
+                "could not be read (check read permissions and that zstd is installed)",
                 file=sys.stderr,
             )
         return 1

@@ -6235,6 +6235,14 @@ _ARCH_TO_XBPS_ARCH = {
 }
 
 
+_ARCH_TO_OMNIOS_ARCH = {
+    "x86_64_v2": "x86_64",
+    "x86_64_v3": "x86_64",
+    "x86_64_v4": "x86_64",
+    "armv7h": "armv7l",
+}
+
+
 _ARCH_TO_RPM_ARCH = {
     "x86_64": "x86_64",
     "x86_64_v2": "x86_64",
@@ -7191,6 +7199,10 @@ def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResu
                 source_kind=kind,
                 error="Arch package metadata is missing arch.",
             )
+        norm_arch = _ARCH_TO_OMNIOS_ARCH.get(arch.lower())
+        if norm_arch and norm_arch != arch.lower():
+            notes.append(f"Normalized Arch architecture {arch} to {norm_arch}.")
+            arch = norm_arch
         description = str(pkginfo.get("pkgdesc") or "").strip()
         scriptlets: Dict[str, str] = {}
         install_path = os.path.join(extract, ".INSTALL")

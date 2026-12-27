@@ -823,6 +823,10 @@ def _record_installed_origins(
 
 def cmd_install(args: argparse.Namespace) -> int:
     source_url = getattr(args, "source_url", None)
+    if not source_url and _is_source_repo_url(args.package):
+        # `omni install <repo URL>` builds from source, like `omni install -U <url>`.
+        source_url = args.package
+        args.package = None
     direct_source_mode = bool(source_url and not args.package)
     if not args.package and source_url:
         args.package = _infer_project_from_url(source_url)
@@ -899,7 +903,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             if _bad_omni:
                 print(
                     f"omni: warning: {_bad_omni} package file(s) in the OmniOS repos "
-                    "could not be read; zstd is required to read compressed .omni packages",
+                    "could not be read (check read permissions and that zstd is installed)",
                     file=sys.stderr,
                 )
         except Exception:
@@ -2819,6 +2823,26 @@ def _is_omnios_package_input(value: Optional[str]) -> bool:
     return clean.endswith(".omni")
 
 
+def _is_source_repo_url(value: Optional[str]) -> bool:
+    """True for a git/source repo URL, such as a GitHub repo link."""
+    text = (value or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if not low.startswith(("https://", "http://", "ssh://", "git@")):
+        return False
+    clean = low.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if clean.endswith((".deb", ".rpm", ".xbps", ".pkg.tar.zst", ".pkg.tar", ".omni")):
+        return False
+    if clean.endswith(".git"):
+        return True
+    parsed = urllib.parse.urlparse(clean)
+    parts = [p for p in parsed.path.split("/") if p]
+    if parsed.netloc in ("github.com", "www.github.com"):
+        return len(parts) == 2
+    return False
+
+
 def _is_omnios_host(info=None) -> bool:
     try:
         info = info or detect_system()
@@ -3273,7 +3297,7 @@ def _install_omnios_package_file(
     )
 
 
-def _cached_omnios_dependency(name: str, out_dir: str) -> Optional[str]:
+def _cached_omnios_dependency(name: str, out_dir: str, root: object = "/") -> Optional[str]:
     """Return an already converted dependency .omni from the cache dir."""
     from pathlib import Path as _P
     from . import omnios
@@ -3281,11 +3305,14 @@ def _cached_omnios_dependency(name: str, out_dir: str) -> Optional[str]:
     cache = _P(out_dir)
     if not cache.is_dir():
         return None
+    have = omnios._target_arch(_P(str(root or "/")))
     best: Optional[str] = None
     best_ver = ""
     for pkg in sorted(cache.glob("*.omni")):
         info = omnios.read_pkginfo(pkg)
         if not info or omnios._dep_base(info.get("pkgname")) != name:
+            continue
+        if have and not omnios._arch_matches(info.get("arch"), have):
             continue
         ver = str(info.get("pkgver") or "")
         if best is None or omnios._ver_key(ver) > omnios._ver_key(best_ver):
@@ -3360,7 +3387,7 @@ def _prepare_omnios_converted_deps(
             # Part of the OmniOS base system; never convert it from another
             # distro (Arch "filesystem" would replace /usr/lib64 with a link).
             continue
-        cached_pkg = _cached_omnios_dependency(dep, out_dir)
+        cached_pkg = _cached_omnios_dependency(dep, out_dir, root)
         if cached_pkg:
             converted = cached_pkg
         else:
