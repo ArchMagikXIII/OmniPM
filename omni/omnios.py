@@ -1975,7 +1975,7 @@ def _safe_members(tf: tarfile.TarFile, root: Path) -> List[tarfile.TarInfo]:
         if not name:
             continue
         norm_name = posixpath.normpath(name)
-        if norm_name in ("..", ".") or norm_name.startswith("../") or norm_name.startswith("/"):
+        if norm_name == ".." or norm_name.startswith("../") or norm_name.startswith("/"):
             raise ValueError(f"omni: refusing unsafe path in package: {m.name}")
         # Prevent intra-package symlink parent escape: member 1 = symlink
         # usr/foo -> /etc, member 2 = regular file usr/foo/bar.
