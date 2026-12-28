@@ -70,6 +70,41 @@ def _norm(name: str) -> str:
     return name[2:] if name.startswith("./") else name
 
 
+_BIN_REL_PREFIXES = (
+    "bin/",
+    "sbin/",
+    "usr/bin/",
+    "usr/sbin/",
+    "usr/local/bin/",
+    "usr/local/sbin/",
+)
+
+
+def _safe_file_mode(rel: str, mode: object) -> int:
+    """Return a usable mode; fall back when the archive mode is zero/broken."""
+    try:
+        value = int(mode) & 0o7777
+    except (TypeError, ValueError):
+        value = 0
+    if not value or not (value & 0o444):
+        value = 0o755 if rel.startswith(_BIN_REL_PREFIXES) else 0o644
+    return value
+
+
+def _apply_installed_mode(dest: Path, rel: str, mode: object) -> None:
+    """Set a safe file mode, adding execute bits for binary payload files."""
+    value = _safe_file_mode(rel, mode)
+    if rel.startswith(_BIN_REL_PREFIXES) and not (value & 0o111):
+        try:
+            with open(dest, "rb") as fh:
+                head = fh.read(4)
+            if head == b"\x7fELF" or head[:2] == b"#!":
+                value |= 0o111
+        except OSError:
+            pass
+    os.chmod(dest, value)
+
+
 # --------------------------------------------------------------------------
 # metadata
 # --------------------------------------------------------------------------
@@ -2331,7 +2366,19 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
         backups: Dict[str, tuple] = {}
         created_dirs: List[Path] = []
 
+        root_resolved = root.resolve()
+
         def ensure_parent(dest: Path) -> None:
+            # Refuse a parent that resolves outside the root through a symlink
+            # BEFORE creating any directories there.
+            parent_resolved = dest.parent.resolve()
+            if (
+                parent_resolved != root_resolved
+                and root_resolved not in parent_resolved.parents
+            ):
+                raise ValueError(
+                    f"omni: refusing path that escapes root: /{dest}"
+                )
             missing: List[Path] = []
             cur = dest.parent
             while cur != root and not cur.exists():
@@ -2385,7 +2432,7 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                 for m in members:
                     if m.isdir():
                         continue
-                    rel = _norm(m.name)
+                    rel = posixpath.normpath(_norm(m.name))
                     if rel.startswith("etc/omni/keys/"):
                         raise ValueError(
                             f"omni: refusing to install {name}: it would "
@@ -2442,9 +2489,9 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                 installed_files = []
                 new_file_hashes: Dict[str, str] = {}
                 conffile_notices: List[str] = []
-                by_name = {_norm(x.name): x for x in members}
+                by_name = {posixpath.normpath(_norm(x.name)): x for x in members}
                 for m in members:
-                    rel = _norm(m.name)
+                    rel = posixpath.normpath(_norm(m.name))
                     if m.isdir():
                         target_dir = root / rel
                         ensure_parent(target_dir / "x")
@@ -2481,7 +2528,7 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                                     h.update(chunk)
                                     out.write(chunk)
                             new_file_hashes[rel] = h.hexdigest()
-                            os.chmod(dest, target.mode or m.mode)
+                            _apply_installed_mode(dest, rel, target.mode or m.mode)
                         elif (root / tname).exists():
                             os.link(root / tname, dest)
                         else:
@@ -2535,8 +2582,16 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                             h.update(chunk)
                             out.write(chunk)
                     new_file_hashes[rel] = h.hexdigest()
-                    os.chmod(dest, m.mode)
+                    _apply_installed_mode(dest, rel, m.mode)
                     installed_files.append(rel)
+                # Verify every extracted file landed at its destination before
+                # recording the package in the database.
+                for rel in installed_files:
+                    dest = root / rel
+                    if not os.path.lexists(dest):
+                        raise ValueError(
+                            f"omni: install check failed: /{rel} was not created"
+                        )
                 if install_script is not None:
                     _run_scriptlet_text(
                         install_script, "post_upgrade" if upgrading else "post_install",

@@ -32,6 +32,69 @@ def _which(name: str) -> bool:
     return shutil.which(name) is not None
 
 
+_BIN_REL_PREFIXES = (
+    "bin/",
+    "sbin/",
+    "usr/bin/",
+    "usr/sbin/",
+    "usr/local/bin/",
+    "usr/local/sbin/",
+)
+
+
+def _safe_file_mode(rel: str, mode: object) -> int:
+    """Return a usable file mode; fall back when metadata mode is zero/broken."""
+    try:
+        value = int(mode) & 0o7777
+    except (TypeError, ValueError):
+        value = 0
+    if not value or not (value & 0o444):
+        value = 0o755 if rel.startswith(_BIN_REL_PREFIXES) else 0o644
+    return value
+
+
+def _apply_installed_mode(dst: str, rel: str, mode: object) -> None:
+    """Set a safe file mode, adding execute bits for binary payload files."""
+    value = _safe_file_mode(rel, mode)
+    if rel.startswith(_BIN_REL_PREFIXES) and not (value & 0o111):
+        try:
+            with open(dst, "rb") as fh:
+                head = fh.read(4)
+            if head == b"\x7fELF" or head[:2] == b"#!":
+                value |= 0o111
+        except OSError:
+            pass
+    os.chmod(dst, value)
+
+
+def _refresh_ldconfig(root_real: str) -> None:
+    """Refresh the dynamic linker cache after library changes."""
+    if root_real == os.sep:
+        ldconfig = shutil.which("ldconfig")
+        if not ldconfig:
+            for cand in ("/sbin/ldconfig", "/usr/sbin/ldconfig"):
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    ldconfig = cand
+                    break
+        if ldconfig:
+            try:
+                subprocess.run([ldconfig], capture_output=True, timeout=60, check=False)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return
+    if shutil.which("chroot"):
+        for cand in ("/sbin/ldconfig", "/usr/sbin/ldconfig"):
+            if os.path.exists(os.path.join(root_real, cand.lstrip("/"))):
+                try:
+                    subprocess.run(
+                        ["chroot", root_real, cand],
+                        capture_output=True, timeout=60, check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                break
+
+
 def _sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -1023,7 +1086,11 @@ def install_omni_package(
                     tmp_dst = dst + f".omni-tmp-{os.getpid()}"
                     installed.append({"dst": dst, "kind": "file", "tmp": tmp_dst})
                     shutil.copy2(src, tmp_dst)
-                    os.chmod(tmp_dst, int(entry.get("mode") or 0o644))
+                    _apply_installed_mode(
+                        tmp_dst,
+                        str(entry.get("path") or "").lstrip("/"),
+                        entry.get("mode"),
+                    )
                     os.replace(tmp_dst, dst)
             packages[name] = {
                 **meta,
@@ -1045,6 +1112,7 @@ def install_omni_package(
             raise
         finally:
             shutil.rmtree(backup_dir, ignore_errors=True)
+    _refresh_ldconfig(root_real)
     # Remove files that existed only in the old version.
     if old_record:
         new_paths = {str(e.get("path") or "") for e in entries}
@@ -1106,6 +1174,7 @@ def remove_omni_package(
         _remove_recorded_file(entry, root_real, removed)
     data["packages"].pop(name, None)
     save_db(data, db_file)
+    _refresh_ldconfig(root_real)
     if can_run_scriptlets:
         _run_scriptlet(
             scriptlets.get("post_remove"),

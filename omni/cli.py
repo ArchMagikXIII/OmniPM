@@ -3027,6 +3027,63 @@ def _omnios_needs_root(root: Optional[str]) -> bool:
     return str(root or "/").strip() in ("", "/") and os.geteuid() != 0
 
 
+def _warn_commands_not_in_path(
+    package_paths: Sequence[str] = (),
+    installed_names: Sequence[str] = (),
+    root: Optional[str] = "/",
+) -> None:
+    """Warn when a just-installed command directory is not in PATH."""
+    root_text = str(root or "/").strip() or "/"
+    if root_text != "/":
+        return
+    from . import omnios, sonamefix
+
+    files: List[str] = []
+    for pkg in package_paths:
+        text = str(pkg or "")
+        if not text or not os.path.isfile(text):
+            continue
+        try:
+            files.extend(rel for rel, _is_bin in sonamefix.package_members(text))
+        except Exception:
+            continue
+    if installed_names:
+        from pathlib import Path as _P
+
+        db = omnios.load_db(_P("/"))
+        for name in installed_names:
+            entry = db.get(name)
+            if isinstance(entry, dict):
+                files.extend(entry.get("files") or [])
+    path_dirs = {
+        os.path.normpath(p)
+        for p in os.environ.get("PATH", "").split(":")
+        if p
+    }
+    if not path_dirs:
+        return
+    warned: set = set()
+    for rel in files:
+        text = str(rel or "")
+        if text.startswith("./"):
+            text = text[2:]
+        text = text.lstrip("/")
+        if not text.startswith(sonamefix._BIN_PREFIXES):
+            continue
+        full = "/" + text
+        if not os.path.isfile(full) or not os.access(full, os.X_OK):
+            continue
+        directory = os.path.dirname(full)
+        if directory in path_dirs or directory in warned:
+            continue
+        warned.add(directory)
+        print(
+            f"[omni] Warning: {directory} is not in PATH; run commands "
+            "there by full path or add the directory to PATH.",
+            file=sys.stderr,
+        )
+
+
 def _verify_installed_libraries(
     package_paths: Sequence[str] = (),
     *,
@@ -3051,6 +3108,10 @@ def _verify_installed_libraries(
         return rc
 
     install = install_fn or default_install
+    try:
+        _warn_commands_not_in_path(package_paths, installed_names, root_path)
+    except Exception:
+        pass
     try:
         seen: set = set()
         for pkg in package_paths:

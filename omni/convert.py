@@ -8,6 +8,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -3141,6 +3142,42 @@ def _merge_move(src: str, dst: str) -> None:
 
 
 _MULTIARCH_LIB_DIR_RE = re.compile(r"^[a-z0-9_]+-linux-gnu[a-z0-9_]*$")
+
+
+_BIN_PATH_PREFIXES = (
+    "bin/",
+    "sbin/",
+    "usr/bin/",
+    "usr/sbin/",
+    "usr/local/bin/",
+    "usr/local/sbin/",
+)
+
+
+def _ensure_exec_permissions(pkgroot: str) -> None:
+    """Give executable payload files (ELF or #! scripts) an execute bit."""
+    for cur, dirs, files in os.walk(pkgroot):
+        dirs.sort()
+        for fname in sorted(files):
+            full = os.path.join(cur, fname)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            rel = os.path.relpath(full, pkgroot).replace(os.sep, "/")
+            if not rel.startswith(_BIN_PATH_PREFIXES):
+                continue
+            try:
+                mode = stat.S_IMODE(os.stat(full).st_mode)
+                if mode & 0o111:
+                    continue
+                with open(full, "rb") as fh:
+                    head = fh.read(4)
+            except OSError:
+                continue
+            if head[:4] == b"\x7fELF" or head[:2] == b"#!":
+                try:
+                    os.chmod(full, mode | 0o111)
+                except OSError:
+                    pass
 
 
 def _usrmerge(pkgroot: str) -> List[str]:
@@ -6978,6 +7015,8 @@ def convert_to_omni(source: str, out_dir: Optional[str] = None) -> ConvertResult
             meta_path = os.path.join(extract, meta_name)
             if os.path.isfile(meta_path) or os.path.islink(meta_path):
                 os.remove(meta_path)
+        notes.extend(_usrmerge(extract))
+        _ensure_exec_permissions(extract)
         deps = [str(d).strip() for d in (pkginfo.get("depend") or []) if str(d).strip()]
         provides = [str(d).strip() for d in (pkginfo.get("provides") or []) if str(d).strip()]
         conflicts = [str(d).strip() for d in (pkginfo.get("conflict") or []) if str(d).strip()]
@@ -7234,6 +7273,8 @@ def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResu
             meta_path = os.path.join(extract, meta_name)
             if os.path.isfile(meta_path) or os.path.islink(meta_path):
                 os.remove(meta_path)
+        notes.extend(_usrmerge(extract))
+        _ensure_exec_permissions(extract)
         deps = _map_arch_deps_to_omnios(
             [str(d) for d in (pkginfo.get("depend") or [])], mappings, notes
         )
