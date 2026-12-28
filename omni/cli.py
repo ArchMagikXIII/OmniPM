@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import glob
+import hashlib
 import json
 import os
 import re
@@ -1977,6 +1979,108 @@ def _self_update_run(cmd: List[str], *, timeout: int = 600):
         return None
 
 
+def _tree_digest(root: str) -> Dict[str, str]:
+    """Content hashes of package files, ignoring bytecode caches."""
+    result: Dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+        for filename in sorted(filenames):
+            if filename.endswith((".pyc", ".pyo")):
+                continue
+            path = os.path.join(dirpath, filename)
+            rel = os.path.relpath(path, root)
+            try:
+                with open(path, "rb") as fh:
+                    result[rel] = hashlib.sha256(fh.read()).hexdigest()
+            except OSError:
+                result[rel] = ""
+    return result
+
+
+def _system_omni_copy_dirs(repo: str) -> List[str]:
+    """System-wide omni package directories that differ from the checkout."""
+    src = os.path.realpath(os.path.join(repo, "omni"))
+    found: List[str] = []
+    patterns = (
+        "/usr/lib/python*/site-packages/omni",
+        "/usr/lib/python*/dist-packages/omni",
+        "/usr/local/lib/python*/site-packages/omni",
+        "/usr/local/lib/python*/dist-packages/omni",
+    )
+    for pattern in patterns:
+        for dest in glob.glob(pattern):
+            if not os.path.isdir(dest) or os.path.islink(dest):
+                continue
+            if os.path.realpath(dest) == src:
+                continue
+            if dest not in found:
+                found.append(dest)
+    return sorted(found)
+
+
+def _sync_system_omni_copy(
+    repo: str, dests: Optional[Sequence[str]] = None
+) -> int:
+    """Bring root-owned system-wide omni copies in line with a checkout.
+
+    Running `omni` from an editable checkout updates the checkout itself, but
+    `sudo omni` resolves the system Python copy. Keep that copy in sync so
+    fixed code is used for root installs too. Uses sudo when not root.
+    """
+    src = os.path.join(repo, "omni")
+    if not os.path.isdir(src):
+        return 0
+    targets = list(dests) if dests is not None else _system_omni_copy_dirs(repo)
+    if not targets:
+        return 0
+    src_digest = _tree_digest(src)
+    failed = False
+    for dest in targets:
+        if not os.path.isdir(dest):
+            continue
+        if _tree_digest(dest) == src_digest:
+            print(f"[omni] system-wide omni copy is up to date: {dest}")
+            continue
+        prefix = [] if os.geteuid() == 0 else ["sudo"]
+        if prefix and shutil.which("sudo") is None:
+            print(
+                f"[omni] cannot update system-wide omni copy {dest}: sudo not found",
+                file=sys.stderr,
+            )
+            failed = True
+            continue
+        print(f"[omni] Updating system-wide omni copy: {dest}")
+        commands = [
+            [*prefix, "rm", "-rf", dest],
+            [*prefix, "cp", "-a", src, dest],
+            [*prefix, "chown", "-R", "root:root", dest],
+            [*prefix, "chmod", "-R", "go-w", dest],
+        ]
+        ok = True
+        for cmd in commands:
+            try:
+                p = subprocess.run(cmd, check=False)
+            except OSError as e:
+                print(
+                    f"[omni] system-wide omni copy update failed: {e}",
+                    file=sys.stderr,
+                )
+                ok = False
+                break
+            if p.returncode != 0:
+                print(
+                    f"[omni] system-wide omni copy update failed: {shlex.join(cmd)}",
+                    file=sys.stderr,
+                )
+                ok = False
+                break
+        if not ok:
+            failed = True
+        else:
+            print(f"[omni] Updated system-wide omni copy: {dest}")
+    return 1 if failed else 0
+
+
 def _install_from_github_main(version: str) -> int:
     """Install the current GitHub main branch with pipx or pip."""
     pipx_managed = _pipx_manages_omnipkg()
@@ -2737,6 +2841,14 @@ def cmd_self_update(args: argparse.Namespace) -> int:
                     p = _self_update_run(["pipx", "install", "-e", repo])
                 if p is None or p.returncode != 0:
                     return p.returncode if p is not None else 1
+        sync_rc = _sync_system_omni_copy(repo)
+        if sync_rc != 0:
+            print(
+                "[omni] system-wide omni copy was not updated; "
+                "run `sudo omni` after fixing the copy.",
+                file=sys.stderr,
+            )
+            return sync_rc
         print("Omni updated.")
         return 0
 

@@ -438,6 +438,42 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         self.assertIn(["pipx", "uninstall", "omnipkg"], calls)
         self.assertIn(["pipx", "install", "-e", "/fake/repo"], calls)
 
+    def test_self_update_syncs_stale_system_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            src = repo / "omni"
+            src.mkdir(parents=True)
+            (src / "__init__.py").write_text("new", encoding="utf-8")
+            dest = Path(td) / "system" / "omni"
+            dest.mkdir(parents=True)
+            (dest / "__init__.py").write_text("old", encoding="utf-8")
+            calls = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(cmd)
+                return types.SimpleNamespace(returncode=0)
+
+            buf = io.StringIO()
+            with mock.patch("omni.cli.os.geteuid", return_value=0), mock.patch(
+                "omni.cli.subprocess.run", side_effect=fake_run
+            ), contextlib.redirect_stdout(buf):
+                rc = cli_module._sync_system_omni_copy(
+                    str(repo), dests=[str(dest)]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls[0], ["rm", "-rf", str(dest)])
+            self.assertEqual(calls[1], ["cp", "-a", str(src), str(dest)])
+            self.assertIn("Updating system-wide omni copy", buf.getvalue())
+
+            # Up-to-date copies do not invoke sudo or copy commands.
+            with mock.patch("omni.cli.os.geteuid", return_value=0), mock.patch(
+                "omni.cli.subprocess.run", side_effect=AssertionError("no commands")
+            ), contextlib.redirect_stdout(io.StringIO()):
+                rc = cli_module._sync_system_omni_copy(
+                    str(repo), dests=[str(src)]
+                )
+            self.assertEqual(rc, 0)
+
     def test_setup_arch_includes_base_devel(self):
         info = types.SimpleNamespace(distro_family="arch", primary_manager="pacman")
         captured = {}
