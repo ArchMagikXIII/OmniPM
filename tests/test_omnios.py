@@ -183,6 +183,17 @@ def test_force_with_base_only_dep(tmp_path):
     assert (root / "usr/bin/top").exists()
 
 
+def test_find_ldconfig_falls_back_to_sbin():
+    from omni import omnios
+
+    with (
+        mock.patch.object(omnios.shutil, "which", return_value=None),
+        mock.patch.object(omnios.os.path, "isfile", side_effect=lambda p: p == "/sbin/ldconfig"),
+        mock.patch.object(omnios.os, "access", side_effect=lambda p, m: p == "/sbin/ldconfig"),
+    ):
+        assert omnios._find_ldconfig() == "/sbin/ldconfig"
+
+
 def test_detect_omnios(monkeypatch):
     from omni import detect
     info = detect._family_from("omnios", ["arch"], ["omni"])

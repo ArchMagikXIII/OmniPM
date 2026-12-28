@@ -2596,9 +2596,10 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
         finally:
             shutil.rmtree(backup_dir, ignore_errors=True)
     if root.resolve() == Path("/").resolve():
-        if shutil.which("ldconfig"):
+        ldconfig_bin = _find_ldconfig()
+        if ldconfig_bin:
             try:
-                subprocess.run(["ldconfig"], capture_output=True, timeout=60, check=False)
+                subprocess.run([ldconfig_bin], capture_output=True, timeout=60, check=False)
             except (OSError, subprocess.SubprocessError):
                 pass
     elif shutil.which("chroot"):
@@ -2613,6 +2614,17 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                     pass
                 break
     return 0
+
+
+def _find_ldconfig() -> Optional[str]:
+    """Locate ldconfig even when /sbin is not on PATH (normal user PATH)."""
+    found = shutil.which("ldconfig")
+    if found:
+        return found
+    for cand in ("/sbin/ldconfig", "/usr/sbin/ldconfig"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
 
 
 def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False,

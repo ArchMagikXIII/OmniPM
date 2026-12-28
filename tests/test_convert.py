@@ -2052,6 +2052,47 @@ class TestConvertDebToArch(unittest.TestCase):
             mtree = gzip.decompress(mtree_raw).decode("utf-8", "ignore")
             self.assertIn("sha256digest=", mtree)
             self.assertIn("./usr/lib/libhello.so", mtree)
+    def test_deb_multiarch_library_dir_is_flattened(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            control = (
+                "Package: test-multi\n"
+                "Version: 1.0-1\n"
+                "Architecture: amd64\n"
+                "Maintainer: Test <test@example.com>\n"
+                "Description: Test multiarch package\n"
+            )
+            control_tar = _tar_xz({"control": control})
+            data_tar = _tar_xz(
+                {
+                    "usr/lib/x86_64-linux-gnu/libupower-glib.so.3": "lib\n",
+                    "usr/lib/x86_64-linux-gnu/gio/modules/mod.so": "mod\n",
+                    "usr/lib/libother.so.1": "other\n",
+                }
+            )
+            deb = root / "test-multi.deb"
+            deb.write_bytes(
+                _ar(
+                    [
+                        ("debian-binary", b"2.0\n"),
+                        ("control.tar.xz", control_tar),
+                        ("data.tar.xz", data_tar),
+                    ]
+                )
+            )
+            result = convert_deb_to_arch_package(str(deb), out_dir=str(root / "out"))
+            self.assertTrue(result.ok, result.error)
+            listing = subprocess.run(
+                ["bsdtar", "-tf", str(result.target_package)],
+                capture_output=True, text=True, check=True,
+            ).stdout.splitlines()
+            self.assertIn("usr/lib/libupower-glib.so.3", listing)
+            self.assertIn("usr/lib/gio/modules/mod.so", listing)
+            self.assertIn("usr/lib/libother.so.1", listing)
+            self.assertFalse(
+                any(p.startswith("usr/lib/x86_64-linux-gnu/") for p in listing)
+            )
+
     def test_debian_index_parsing_and_entry_choice(self):
         text = (
             "Package: bat\n"

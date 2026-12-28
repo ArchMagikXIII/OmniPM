@@ -3140,6 +3140,9 @@ def _merge_move(src: str, dst: str) -> None:
             shutil.move(s, d)
 
 
+_MULTIARCH_LIB_DIR_RE = re.compile(r"^[a-z0-9_]+-linux-gnu[a-z0-9_]*$")
+
+
 def _usrmerge(pkgroot: str) -> List[str]:
     notes: List[str] = []
     for src_name, dst_rel in (("lib", "usr/lib"), ("lib64", "usr/lib"), ("bin", "usr/bin"), ("sbin", "usr/bin")):
@@ -3158,6 +3161,24 @@ def _usrmerge(pkgroot: str) -> List[str]:
             except OSError:
                 shutil.rmtree(src, ignore_errors=True)
             notes.append(f"usrmerge: merged /{src_name} -> /{dst_rel}")
+    # Debian multiarch library directories (usr/lib/x86_64-linux-gnu, ...) are
+    # not on the dynamic loader path of non-Debian hosts such as Arch or
+    # OmniOS. Flatten them into usr/lib so the converted package's libraries
+    # are actually found (otherwise e.g. upowerd cannot load libupower-glib).
+    libdir = os.path.join(pkgroot, "usr", "lib")
+    if os.path.isdir(libdir) and not os.path.islink(libdir):
+        for entry in sorted(os.listdir(libdir)):
+            if not _MULTIARCH_LIB_DIR_RE.match(entry):
+                continue
+            src = os.path.join(libdir, entry)
+            if not os.path.isdir(src) or os.path.islink(src):
+                continue
+            _merge_move(src, libdir)
+            try:
+                os.rmdir(src)
+            except OSError:
+                shutil.rmtree(src, ignore_errors=True)
+            notes.append(f"usrmerge: merged /usr/lib/{entry} -> usr/lib")
     return notes
 
 
