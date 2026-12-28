@@ -1962,6 +1962,8 @@ def _safe_members(tf: tarfile.TarFile, root: Path) -> List[tarfile.TarInfo]:
         if not name:
             continue
         norm_name = posixpath.normpath(name)
+        if norm_name == "." and m.isdir():
+            continue
         if norm_name in ("..", ".") or norm_name.startswith("../") or norm_name.startswith("/"):
             raise ValueError(f"omni: refusing unsafe path in package: {m.name}")
         # Prevent intra-package symlink parent escape: member 1 = symlink
@@ -2101,11 +2103,50 @@ _ARCH_ALIASES = {
     "x86": "i686",
 }
 
+_X86_64_LEVEL_FLAGS = {
+    2: {"cx16", "lahf_lm", "popcnt", "sse4_1", "sse4_2", "ssse3"},
+    # Linux /proc/cpuinfo exposes x86-64-v3's LZCNT requirement as "abm".
+    3: {"avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe"},
+    4: {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"},
+}
+
+
+def _x86_64_microarch_level(arch: str) -> Optional[int]:
+    if arch == "x86_64":
+        return 1
+    for lvl in (2, 3, 4):
+        if arch == f"x86_64_v{lvl}":
+            return lvl
+    return None
+
+
+def _host_x86_64_level() -> int:
+    """Return the highest x86_64 micro-arch level supported by the running CPU."""
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return 1
+    flags: set[str] = set()
+    for line in cpuinfo.splitlines():
+        if line.startswith("flags"):
+            _, _, rhs = line.partition(":")
+            flags = set(rhs.split())
+            break
+    level = 1
+    for lvl in (2, 3, 4):
+        req = _X86_64_LEVEL_FLAGS[lvl]
+        if req.issubset(flags):
+            level = lvl
+        else:
+            break
+    return level
+
 
 def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
     """Refuse an architecture mismatch on the host root or a target declaring /etc/omni/arch."""
     have_raw: Optional[str] = None
-    if root.resolve() == Path("/").resolve():
+    is_host_root = root.resolve() == Path("/").resolve()
+    if is_host_root:
         have_raw = platform.machine().lower()
     else:
         arch_file = root / "etc/omni/arch"
@@ -2124,10 +2165,21 @@ def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
         return
     want = _ARCH_ALIASES.get(pkg_arch, pkg_arch)
     have = _ARCH_ALIASES.get(have_raw, have_raw)
-    if want != have:
+    if want == have:
+        return
+    want_lvl = _x86_64_microarch_level(want)
+    have_lvl = _x86_64_microarch_level(have)
+    if want_lvl is not None and have_lvl is not None:
+        supported = _host_x86_64_level() if is_host_root else have_lvl
+        if want_lvl <= supported:
+            return
         raise ValueError(
-            f"omni: package architecture {pkg_arch} does not match target architecture {have_raw}"
+            f"omni: package architecture {pkg_arch} requires x86_64_v{want_lvl} CPU support "
+            f"(target supports x86_64_v{supported})"
         )
+    raise ValueError(
+        f"omni: package architecture {pkg_arch} does not match target architecture {have_raw}"
+    )
 
 
 def _refuse_base_packages(plan: List[Dict[str, object]],
