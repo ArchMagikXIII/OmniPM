@@ -157,10 +157,18 @@ def sign_index(repo: Path, key: Path) -> int:
     index = repo / "index.txt"
     sig = repo / "index.txt.sig"
     sig_tmp = repo / ".index.txt.sig.tmp"
-    proc = subprocess.run(
-        ["openssl", "dgst", "-sha256", "-sign", str(key), "-out", str(sig_tmp), str(index)],
-        capture_output=True, text=True, check=False, timeout=120,
-    )
+    try:
+        proc = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(key), "-out", str(sig_tmp), str(index)],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        try:
+            sig_tmp.unlink()
+        except OSError:
+            pass
+        print(f"error: openssl signing failed: {e}", file=sys.stderr)
+        return 1
     if proc.returncode != 0:
         try:
             sig_tmp.unlink()

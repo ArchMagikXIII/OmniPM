@@ -11,6 +11,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -136,8 +137,16 @@ class ConvertResult:
     scripts: List[str] = field(default_factory=list)
 
 
-def _run(cmd: List[str], cwd: Optional[str] = None, input_data: Optional[bytes] = None) -> Tuple[int, bytes, bytes]:
-    p = subprocess.run(cmd, cwd=cwd, input=input_data, capture_output=True)
+def _run(cmd: List[str], cwd: Optional[str] = None, input_data: Optional[bytes] = None,
+         timeout: float = 300) -> Tuple[int, bytes, bytes]:
+    try:
+        p = subprocess.run(
+            cmd, cwd=cwd, input=input_data, capture_output=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return 124, b"", f"command timed out after {timeout}s: {' '.join(cmd)}".encode()
+    except OSError as e:
+        return 127, b"", str(e).encode()
     return p.returncode, p.stdout or b"", p.stderr or b""
 
 
@@ -3604,6 +3613,7 @@ def _load_fedora_index(release: str, arch: str) -> Tuple[str, Dict[str, Dict[str
                 return ""
 
             proc = None
+            timer = None
             stream = None
             close_stream = False
             try:
@@ -3611,6 +3621,10 @@ def _load_fedora_index(release: str, arch: str) -> Tuple[str, Dict[str, Dict[str
                     if not _which("zstd"):
                         raise RuntimeError("zstd required to read Fedora repo metadata")
                     proc = subprocess.Popen(["zstd", "-dc", primary_path], stdout=subprocess.PIPE)
+                    timer = threading.Timer(
+                        120.0, lambda: proc.kill() if proc.poll() is None else None
+                    )
+                    timer.start()
                     stream = proc.stdout
                 elif primary_path.endswith(".gz"):
                     stream = gzip.open(primary_path, "rb")
@@ -3659,6 +3673,11 @@ def _load_fedora_index(release: str, arch: str) -> Tuple[str, Dict[str, Dict[str
                 if proc is not None:
                     proc.wait(timeout=60)
             finally:
+                if timer is not None:
+                    timer.cancel()
+                if proc is not None:
+                    if proc.poll() is None:
+                        proc.kill()
                 if stream is not None and close_stream:
                     try:
                         stream.close()
@@ -3667,6 +3686,11 @@ def _load_fedora_index(release: str, arch: str) -> Tuple[str, Dict[str, Dict[str
                 if proc is not None and proc.stdout is not None:
                     try:
                         proc.stdout.close()
+                    except Exception:
+                        pass
+                if proc is not None:
+                    try:
+                        proc.wait(timeout=5)
                     except Exception:
                         pass
 
@@ -3884,7 +3908,12 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
                     f"Cannot read CachyOS repo {db_name}: Python zstd support and the "
                     "zstd tool are both missing. Install zstd and try again."
                 )
-            proc = subprocess.run(["zstd", "-dc", db_path], capture_output=True)
+            try:
+                proc = subprocess.run(
+                    ["zstd", "-dc", db_path], capture_output=True, timeout=300
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"Timed out decompressing {db_name}")
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"Failed to decompress {db_name}: {proc.stderr.decode('utf-8', 'ignore').strip()[-300:]}"

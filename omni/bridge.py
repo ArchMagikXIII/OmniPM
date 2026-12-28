@@ -732,8 +732,15 @@ def _remove_manifest_entry(
             if not (isinstance(e, dict) and _entry_matches(e, target))
         ]
         origins = data.get("package_origins")
-        if origin_name and isinstance(origins, dict):
-            origins.pop(origin_name, None)
+        if isinstance(origins, dict):
+            for key in {
+                origin_name,
+                target.get("project"),
+                target.get("pacman_name"),
+                target.get("package_name"),
+            }:
+                if key:
+                    origins.pop(str(key), None)
         _save_manifest(data)
 
 
@@ -867,7 +874,7 @@ def remove_install(
             if not isinstance(p, str) or not p.strip():
                 continue
             p = p.strip()
-            if not _path_within_roots(p, allowed_roots):
+            if not any(_path_strictly_within(p, r) for r in allowed_roots):
                 print(
                     f"[omni] Warning: refusing to delete recorded path outside "
                     f"the install prefix: {p}",
@@ -876,15 +883,21 @@ def remove_install(
                 continue
             if not os.path.exists(p) and not os.path.islink(p):
                 continue
+            # Never recursively delete an existing directory from a tracking
+            # record: it can contain unrelated files. Only delete files and
+            # symlinks listed in the record.
+            if os.path.isdir(p) and not os.path.islink(p):
+                print(
+                    f"[omni] Warning: refusing to recursively delete directory: {p}",
+                    file=sys.stderr,
+                )
+                continue
             try:
                 if os.access(p, os.W_OK) or os.access(os.path.dirname(p) or ".", os.W_OK):
-                    if os.path.isdir(p) and not os.path.islink(p):
-                        shutil.rmtree(p, ignore_errors=True)
-                    else:
-                        os.remove(p)
+                    os.remove(p)
                     removed.append(p)
                 else:
-                    sudo_pending.append((p, True))
+                    sudo_pending.append((p, False))
             except Exception:
                 pass
 
@@ -896,12 +909,14 @@ def remove_install(
                 p = line.strip()
                 if not p or p in removed:
                     continue
-                if not _path_within_roots(p, allowed_roots):
+                if not any(_path_strictly_within(p, r) for r in allowed_roots):
                     print(
                         f"[omni] Warning: refusing to delete manifest path outside "
                         f"the install prefix: {p}",
                         file=sys.stderr,
                     )
+                    continue
+                if os.path.isdir(p) and not os.path.islink(p):
                     continue
                 if os.path.exists(p) or os.path.islink(p):
                     try:
@@ -1001,9 +1016,12 @@ def build_from_source(
     if source_url:
         source_url = _normalize_source_url(source_url)
     candidates = [source_url] if source_url else _guess_source_urls(project)
-    candidates = [c for c in candidates if c]
+    candidates = [
+        c for c in candidates
+        if c and not c.startswith("-") and "\x00" not in c
+    ]
     if not candidates:
-        result.error = "No source URL found (best-effort lookup failed)."
+        result.error = "No valid source URL found (best-effort lookup failed)."
         return result
 
     if not _which("git"):
@@ -1011,12 +1029,23 @@ def build_from_source(
         return result
 
     base = os.path.expanduser("~/.cache/omnipkg/builds")
-    os.makedirs(base, exist_ok=True)
-    safe = "".join(c for c in project if c.isalnum() or c in "._-") or "project"
+    safe = "".join(
+        c for c in str(project or "") if c.isalnum() or c in "._-"
+    ).lstrip(".")
+    if not safe or safe in (".", ".."):
+        safe = "project"
     src_dir = os.path.join(base, safe)
-    if os.path.exists(src_dir):
-        shutil.rmtree(src_dir, ignore_errors=True)
+    if not _path_strictly_within(src_dir, base):
+        result.error = f"Invalid project name for source build: {project!r}"
+        return result
     result.build_dir = src_dir
+    if execute:
+        os.makedirs(base, exist_ok=True)
+        if os.path.islink(src_dir) or not _path_strictly_within(src_dir, base):
+            result.error = f"Refusing unsafe build directory: {src_dir}"
+            return result
+        if os.path.exists(src_dir):
+            shutil.rmtree(src_dir, ignore_errors=True)
 
     # plan mode: pick first candidate and show generic plan
     if not execute:
@@ -1031,7 +1060,7 @@ def build_from_source(
     last_err = None
     for url in candidates:
         tried.append(url)
-        clone_cmd = ["git", "clone", "--depth", "1", url, src_dir]
+        clone_cmd = ["git", "clone", "--depth", "1", "--", url, src_dir]
         result.steps.append(" ".join(clone_cmd))
         print(f"[omni] Cloning source: {url}")
         code, out, err = _run(clone_cmd, timeout=300, stream=True)

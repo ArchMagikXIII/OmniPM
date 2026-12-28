@@ -8,6 +8,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -575,6 +576,100 @@ class DryRunAndSafetyTests(unittest.TestCase):
                 tf.addfile(ti, io.BytesIO(data))
             with self.assertRaises(RuntimeError):
                 native.read_omni_package(str(pkg))
+
+    def test_remove_refuses_recursive_directory_and_prefix_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            prefix = base / "prefix"
+            keep_dir = prefix / "bin"
+            keep_dir.mkdir(parents=True)
+            keep_file = keep_dir / "unrelated"
+            keep_file.write_text("keep", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HOME": str(base)}):
+                bridge._record_entry(
+                    {
+                        "type": "source",
+                        "project": "demo",
+                        "source_url": "https://example.invalid/demo",
+                        "install_prefix": str(prefix),
+                        "build_dir": "",
+                        "installed_files": [str(keep_dir), str(prefix)],
+                    }
+                )
+                ok, _msg = bridge.remove_install("demo")
+            self.assertTrue(ok)
+            self.assertTrue(keep_file.exists())
+
+    def test_build_plan_does_not_delete_existing_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache_project = Path(td) / ".cache/omnipkg/builds/demo"
+            cache_project.mkdir(parents=True)
+            marker = cache_project / "keep.txt"
+            marker.write_text("keep", encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {"HOME": td}),
+                mock.patch.object(bridge, "_which", return_value=True),
+            ):
+                plan = bridge.build_from_source(
+                    "demo", source_url="https://example.invalid/demo.git", execute=False
+                )
+            self.assertTrue(plan.ok)
+            self.assertEqual(plan.build_dir, str(cache_project))
+            self.assertTrue(marker.exists())
+
+    def test_build_from_source_sanitizes_dotdot_project(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td) / ".cache/omnipkg"
+            cache.mkdir(parents=True)
+            marker = cache / "keep.txt"
+            marker.write_text("keep", encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {"HOME": td}),
+                mock.patch.object(bridge, "_which", return_value=True),
+                mock.patch.object(bridge, "_run", return_value=(1, "", "clone failed")),
+            ):
+                plan = bridge.build_from_source(
+                    "..", source_url="https://example.invalid/demo.git", execute=True
+                )
+            self.assertFalse(plan.ok)
+            self.assertTrue(marker.exists())
+            self.assertEqual(
+                plan.build_dir, str(Path(td) / ".cache/omnipkg/builds/project")
+            )
+
+    def test_update_subprocesses_get_noninteractive_stdin(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(cli, "detect_system", return_value=object()),
+            mock.patch.object(
+                cli, "_update_steps", return_value=[("System update", [["fake-sys"]])]
+            ),
+            mock.patch.object(cli, "_self_update_available", return_value=False),
+            mock.patch.object(cli, "_has_converted_installs", return_value=False),
+            mock.patch.object(cli, "_native_installed_packages", return_value=[]),
+            mock.patch.object(cli.subprocess, "run", side_effect=fake_run),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = cli.cmd_update(types.SimpleNamespace(yes=True))
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0][0], ["fake-sys"])
+        self.assertIs(calls[0][1]["stdin"], subprocess.DEVNULL)
+        self.assertEqual(calls[0][1]["env"].get("DEBIAN_FRONTEND"), "noninteractive")
+
+    def test_convert_run_times_out(self):
+        with mock.patch.object(
+            convert.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired("bsdtar", 300),
+        ):
+            code, _out, err = convert._run(["bsdtar", "-tf", "x"])
+        self.assertEqual(code, 124)
+        self.assertIn(b"timed out", err)
 
     def test_remove_refuses_build_dir_outside_cache(self):
         with tempfile.TemporaryDirectory() as td:

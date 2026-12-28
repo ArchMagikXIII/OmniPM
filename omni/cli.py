@@ -2437,11 +2437,24 @@ def cmd_update(args: argparse.Namespace) -> int:
             rc = 1
         results.append(("Self update", rc == 0))
 
+    update_env = None
+    if args.yes:
+        update_env = dict(os.environ)
+        update_env.setdefault("DEBIAN_FRONTEND", "noninteractive")
     for name, cmds in steps:
         print(f"\n[{name}]")
         step_ok = True
         for cmd in cmds:
-            p = subprocess.run(cmd)
+            run_kwargs: dict[str, Any] = {}
+            if args.yes:
+                run_kwargs["stdin"] = subprocess.DEVNULL
+                run_kwargs["env"] = update_env
+            try:
+                p = subprocess.run(cmd, **run_kwargs)
+            except (OSError, subprocess.SubprocessError) as e:
+                print(f"[omni] {name} step failed to run: {e}")
+                step_ok = False
+                continue
             if p.returncode != 0:
                 step_ok = False
         results.append((name, step_ok))
