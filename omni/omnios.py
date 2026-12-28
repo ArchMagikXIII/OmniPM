@@ -532,9 +532,22 @@ def _rewrite_repo_conf(root: Path, lines: List[str]) -> None:
     conf = Path(root) / REPOS_CONF
     conf.parent.mkdir(parents=True, exist_ok=True)
     body = "".join(ln if ln.endswith("\n") else ln + "\n" for ln in lines)
-    tmp = conf.with_name(conf.name + ".tmp")
-    tmp.write_text(body, encoding="utf-8")
-    os.replace(tmp, conf)
+    tmp: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=conf.name + ".", suffix=".tmp", dir=str(conf.parent)
+        )
+        os.close(fd)
+        tmp = Path(tmp_name)
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, conf)
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def add_repo(root: Path, target: str) -> Tuple[str, bool]:
@@ -2268,10 +2281,15 @@ def build_omnios_package(
         tmp_tar = Path(tmp.name)
         with tarfile.open(tmp_tar, "w", format=tarfile.PAX_FORMAT) as tf:
             _add_tree(tf, staging)
-        subprocess.run(
-            ["zstd", f"-{level}", "-T0", "-q", "-f", "-o", str(out_path), str(tmp_tar)],
-            check=True,
-        )
+        try:
+            subprocess.run(
+                ["zstd", f"-{level}", "-T0", "-q", "-f", "-o", str(out_path), str(tmp_tar)],
+                check=True, timeout=300,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError("zstd timed out while building the OmniOS package") from e
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(f"zstd failed while building the OmniOS package: {e}") from e
     finally:
         if tmp_tar is not None:
             try:

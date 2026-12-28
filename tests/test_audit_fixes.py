@@ -577,6 +577,88 @@ class DryRunAndSafetyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 native.read_omni_package(str(pkg))
 
+    def test_http_download_limit_leaves_no_partial_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "cache.gz"
+            with mock.patch.object(
+                convert.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * 100)
+            ):
+                with self.assertRaises(RuntimeError):
+                    convert._http_download_to_file(
+                        "https://example.invalid/cache.gz", str(dest), max_bytes=10
+                    )
+            self.assertFalse(dest.exists())
+            self.assertEqual([p for p in os.listdir(td) if "part" in p], [])
+
+    def test_corrupt_arch_repo_cache_is_refetched(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td) / ".cache/omnipkg/arch-index"
+            cache_dir.mkdir(parents=True)
+            cache_file = cache_dir / "core-x86_64.json"
+            cache_file.write_text("{broken", encoding="utf-8")
+            desc = b"%NAME%\nfoo\n\n%FILENAME%\nfoo-1.0-1-x86_64.pkg.tar.zst\n\n%SHA256SUM%\n" + b"a" * 64 + b"\n\n"
+            raw = io.BytesIO()
+            with tarfile.open(fileobj=raw, mode="w:gz") as tf:
+                info = tarfile.TarInfo("foo-1.0-1/desc")
+                info.size = len(desc)
+                tf.addfile(info, io.BytesIO(desc))
+            payload = raw.getvalue()
+            with (
+                mock.patch.dict(os.environ, {"HOME": td}),
+                mock.patch.object(
+                    convert.urllib.request,
+                    "urlopen",
+                    side_effect=lambda req, timeout=None: io.BytesIO(payload),
+                ),
+            ):
+                convert._ARCH_INDEX_MEMO.clear()
+                index = convert._load_arch_repo_index("core", "x86_64")
+            self.assertIn("foo", index)
+            self.assertIn("foo", json.loads(cache_file.read_text(encoding="utf-8")))
+
+    def test_build_omnios_package_zstd_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            staging = Path(td) / "stage"
+            staging.mkdir()
+            (staging / "bin").write_text("x", encoding="utf-8")
+            with (
+                mock.patch.object(omnios.shutil, "which", return_value="/usr/bin/zstd"),
+                mock.patch.object(
+                    omnios.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired("zstd", 300),
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    omnios.build_omnios_package(
+                        staging, Path(td) / "out", name="demo", version="1.0"
+                    )
+
+    def test_remove_dry_run_matches_url_basename(self):
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.dict(os.environ, {"HOME": td}),
+                mock.patch.object(cli, "_is_omnios_host", return_value=False),
+                contextlib.redirect_stdout(io.StringIO()) as buf,
+            ):
+                bridge._record_entry(
+                    {
+                        "type": "source",
+                        "project": "demo",
+                        "source_url": "https://example.invalid/demo.deb",
+                        "install_prefix": str(Path(td) / "prefix"),
+                        "build_dir": "",
+                        "installed_files": [],
+                    }
+                )
+                args = types.SimpleNamespace(
+                    name="demo.deb", url=None, recent=False, root=None,
+                    dry_run=True, yes=False, force=False,
+                )
+                rc = cli.cmd_remove(args)
+            self.assertEqual(rc, 0)
+            self.assertIn("would remove", buf.getvalue())
+
     def test_remove_refuses_recursive_directory_and_prefix_root(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)

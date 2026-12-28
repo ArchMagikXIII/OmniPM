@@ -4664,13 +4664,18 @@ def cmd_remove(args: argparse.Namespace) -> int:
             found = bool(list_installs())
         elif not found:
             for e in list_installs():
-                if key in (
+                fields = [
                     str(e.get("project", "")).lower(),
                     str(e.get("pacman_name", "")).lower(),
                     str(e.get("source_url", "")).lower(),
                     str(e.get("package_file", "")).lower(),
                     str(e.get("package_name", "")).lower(),
-                ):
+                ]
+                su = str(e.get("source_url", "") or e.get("package_file", ""))
+                fields.append(
+                    su.rstrip("/").split("/")[-1].replace(".git", "").lower()
+                )
+                if key in fields:
                     found = True
                     break
         if not found:

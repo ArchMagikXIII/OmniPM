@@ -74,10 +74,23 @@ def load_generation(root: Path = Path("/")) -> Optional[Dict[str, Any]]:
 def save_generation(root: Path, state: Dict[str, Any]) -> None:
     path = generation_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
+    tmp: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+        )
+        os.close(fd)
+        tmp = Path(tmp_name)
+        tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def _now_iso() -> str:
@@ -396,15 +409,28 @@ def install_trusted_key(root: Path, key_file: Path) -> Path:
         except OSError:
             pass
     dest = key_dir / src.name
-    tmp = dest.with_name(dest.name + ".tmp")
-    tmp.write_bytes(data)
-    os.chmod(tmp, 0o644)
-    if os.geteuid() == 0:
-        try:
-            os.chown(tmp, 0, 0)
-        except OSError:
-            pass
-    os.replace(tmp, dest)
+    tmp: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=dest.name + ".", suffix=".tmp", dir=str(key_dir)
+        )
+        os.close(fd)
+        tmp = Path(tmp_name)
+        tmp.write_bytes(data)
+        os.chmod(tmp, 0o644)
+        if os.geteuid() == 0:
+            try:
+                os.chown(tmp, 0, 0)
+            except OSError:
+                pass
+        os.replace(tmp, dest)
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
     return dest
 
 

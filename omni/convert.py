@@ -150,6 +150,74 @@ def _run(cmd: List[str], cwd: Optional[str] = None, input_data: Optional[bytes] 
     return p.returncode, p.stdout or b"", p.stderr or b""
 
 
+def _http_read_limited(url: str, max_bytes: int, timeout: float = 60) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
+    chunks: List[bytes] = []
+    total = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise RuntimeError(f"Download from {url} exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _http_download_to_file(
+    url: str, dest: str, max_bytes: int, timeout: float = 120
+) -> None:
+    parent = os.path.dirname(os.path.abspath(dest))
+    os.makedirs(parent, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
+    tmp_path: Optional[str] = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=os.path.basename(dest) + ".", suffix=".part", dir=parent
+        )
+        os.close(fd)
+        total = 0
+        with open(tmp_path, "wb") as f, urllib.request.urlopen(req, timeout=timeout) as resp:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(f"Download from {url} exceeds {max_bytes} bytes")
+                f.write(chunk)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _write_json_atomic(path: str, data: object) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=os.path.basename(path) + ".", suffix=".tmp", dir=parent
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def _which(name: str) -> bool:
     return shutil.which(name) is not None
 
@@ -3425,15 +3493,14 @@ def _debian_index_text(suite: str, arch: str) -> str:
     os.makedirs(cache_dir, exist_ok=True)
     cache_path = os.path.join(cache_dir, f"{suite}-{arch}.Packages.gz")
     fresh = os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path) < 86400)
-    if not fresh:
-        url = f"https://deb.debian.org/debian/dists/{suite}/main/binary-{arch}/Packages.gz"
-        req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = resp.read()
-        tmp_path = cache_path + ".tmp"
-        with open(tmp_path, "wb") as f:
-            f.write(data)
-        os.replace(tmp_path, cache_path)
+    if fresh:
+        try:
+            with open(cache_path, "rb") as f:
+                return gzip.decompress(f.read()).decode("utf-8", "ignore")
+        except Exception:
+            pass  # corrupt or partial cache: refetch below
+    url = f"https://deb.debian.org/debian/dists/{suite}/main/binary-{arch}/Packages.gz"
+    _http_download_to_file(url, cache_path, 256 * 1024 * 1024, timeout=60)
     with open(cache_path, "rb") as f:
         return gzip.decompress(f.read()).decode("utf-8", "ignore")
 
@@ -3579,27 +3646,31 @@ def _load_fedora_index(release: str, arch: str) -> Tuple[str, Dict[str, Dict[str
     os.makedirs(cache_dir, exist_ok=True)
     cache_path = os.path.join(cache_dir, f"{release}-{arch}.json")
     if os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path) < 86400):
-        with open(cache_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return str(data.get("base", "")), data.get("packages", {})
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return str(data.get("base", "")), data.get("packages", {})
+        except Exception:
+            pass  # corrupt or partial cache: refetch below
 
     last_error: Optional[Exception] = None
     for base in _fedora_bases(release, arch):
         try:
             repomd_url = f"{base}/repodata/repomd.xml"
-            req = urllib.request.Request(repomd_url, headers={"User-Agent": f"OmniPM/{__version__}"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                repomd_text = resp.read().decode("utf-8", "ignore")
+            repomd_text = _http_read_limited(
+                repomd_url, 8 * 1024 * 1024, timeout=60
+            ).decode("utf-8", "ignore")
             href = _find_primary_href(repomd_text)
             if not href:
                 continue
             primary_name = os.path.basename(urllib.parse.urlparse(href).path)
             primary_path = os.path.join(cache_dir, f"{release}-{arch}-{primary_name}")
             if not os.path.exists(primary_path):
-                req2 = urllib.request.Request(f"{base}/{href}", headers={"User-Agent": f"OmniPM/{__version__}"})
-                with urllib.request.urlopen(req2, timeout=300) as resp, open(primary_path + ".tmp", "wb") as f:
-                    shutil.copyfileobj(resp, f)
-                os.replace(primary_path + ".tmp", primary_path)
+                _http_download_to_file(
+                    f"{base}/{href}", primary_path,
+                    2 * 1024 * 1024 * 1024, timeout=300,
+                )
 
             packages: Dict[str, Dict[str, str]] = {}
 
@@ -3695,10 +3766,7 @@ def _load_fedora_index(release: str, arch: str) -> Tuple[str, Dict[str, Dict[str
                         pass
 
             payload = {"base": base, "packages": packages}
-            tmp_cache = cache_path + ".tmp"
-            with open(tmp_cache, "w", encoding="utf-8") as f:
-                json.dump(payload, f)
-            os.replace(tmp_cache, cache_path)
+            _write_json_atomic(cache_path, payload)
             return base, packages
         except Exception as e:  # try next base / release
             last_error = e
@@ -3878,11 +3946,14 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
         if memo is not None:
             return memo
         if time.time() - st.st_mtime < 86400:
-            with open(cache_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            index = data if isinstance(data, dict) else {}
-            _ARCH_INDEX_MEMO[memo_key] = index
-            return index
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    _ARCH_INDEX_MEMO[memo_key] = data
+                    return data
+            except Exception:
+                pass  # corrupt or partial cache: refetch below
 
     db_url = _arch_repo_db_url(repo, arch)
     if db_url is None:
@@ -3890,10 +3961,9 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
     is_zstd = repo in _CACHYOS_REPOS
     db_name = f"{repo}.db.tar.zst" if is_zstd else f"{repo}.db.tar.gz"
     db_path = os.path.join(cache_dir, f"{repo}-{arch}.{'db.tar.zst' if is_zstd else 'db.tar.gz'}")
-    req = urllib.request.Request(db_url, headers={"User-Agent": f"OmniPM/{__version__}"})
-    with urllib.request.urlopen(req, timeout=120) as resp, open(db_path + ".tmp", "wb") as f:
-        shutil.copyfileobj(resp, f)
-    os.replace(db_path + ".tmp", db_path)
+    _http_download_to_file(
+        db_url, db_path, 2 * 1024 * 1024 * 1024, timeout=120
+    )
 
     index: Dict[str, object] = {}
     if is_zstd:
@@ -3935,8 +4005,7 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
             sha256 = (fields.get("SHA256SUM") or "").strip()
             if name and filename:
                 index[name] = {"filename": filename, "sha256": sha256}
-    with open(cache_path, "w", encoding="utf-8") as f:
-        json.dump(index, f)
+    _write_json_atomic(cache_path, index)
     try:
         st2 = os.stat(cache_path)
         _ARCH_INDEX_MEMO[(cache_path, st2.st_mtime_ns, st2.st_size)] = index
@@ -4070,10 +4139,9 @@ def _load_void_repo_index(arch: str) -> Dict[str, object]:
 
     repodata_path = os.path.join(cache_dir, f"{arch}-repodata.zst")
     url = f"https://repo-default.voidlinux.org/current/{arch}-repodata"
-    req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
-    with urllib.request.urlopen(req, timeout=300) as resp, open(repodata_path + ".tmp", "wb") as f:
-        shutil.copyfileobj(resp, f)
-    os.replace(repodata_path + ".tmp", repodata_path)
+    _http_download_to_file(
+        url, repodata_path, 2 * 1024 * 1024 * 1024, timeout=300
+    )
 
     index: Dict[str, object] = {}
     raw: Optional[bytes] = None
@@ -4096,8 +4164,7 @@ def _load_void_repo_index(arch: str) -> Dict[str, object]:
         loaded = plistlib.loads(raw)
         if isinstance(loaded, dict):
             index = _slim_void_index(loaded)
-    with open(cache_path, "w", encoding="utf-8") as f:
-        json.dump(index, f)
+    _write_json_atomic(cache_path, index)
     return index
 
 

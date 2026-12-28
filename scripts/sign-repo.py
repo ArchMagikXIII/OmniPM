@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 from pathlib import Path
 
@@ -142,9 +143,20 @@ def build_index(repo: Path, with_meta: bool = True) -> int:
             record["arch"] = str(info["arch"])
         meta_lines.append(json.dumps(record, separators=(",", ":")) + "\n")
     index = repo / "index.txt"
-    tmp = repo / ".index.txt.tmp"
-    tmp.write_text("".join(lines) + ("".join(meta_lines) if meta_lines else ""), encoding="utf-8")
-    tmp.replace(index)
+    tmp_name = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".index.txt.", suffix=".tmp", dir=str(repo))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("".join(lines) + ("".join(meta_lines) if meta_lines else ""))
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, index)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
     suffix = f" + {len(meta_lines)} metadata lines" if meta_lines else ""
     print(f"wrote {index} ({len(packages)} packages{suffix})")
     return 0
@@ -156,37 +168,48 @@ def sign_index(repo: Path, key: Path) -> int:
         return 1
     index = repo / "index.txt"
     sig = repo / "index.txt.sig"
-    sig_tmp = repo / ".index.txt.sig.tmp"
+    sig_tmp: Path
+    fd, sig_tmp_name = tempfile.mkstemp(prefix=".index.txt.sig.", suffix=".tmp", dir=str(repo))
+    os.close(fd)
+    sig_tmp = Path(sig_tmp_name)
     try:
-        proc = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", str(key), "-out", str(sig_tmp), str(index)],
-            capture_output=True, text=True, check=False, timeout=120,
-        )
-    except (OSError, subprocess.SubprocessError) as e:
         try:
-            sig_tmp.unlink()
-        except OSError:
-            pass
-        print(f"error: openssl signing failed: {e}", file=sys.stderr)
-        return 1
-    if proc.returncode != 0:
-        try:
-            sig_tmp.unlink()
-        except OSError:
-            pass
-        print(f"error: openssl signing failed: {proc.stderr.strip()}", file=sys.stderr)
-        return 1
-    os.replace(sig_tmp, sig)
-    print(f"wrote {sig}")
-    return 0
+            proc = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-sign", str(key), "-out", str(sig_tmp), str(index)],
+                capture_output=True, text=True, check=False, timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"error: openssl signing failed: {e}", file=sys.stderr)
+            return 1
+        if proc.returncode != 0:
+            print(f"error: openssl signing failed: {proc.stderr.strip()}", file=sys.stderr)
+            return 1
+        os.chmod(sig_tmp, 0o644)
+        os.replace(sig_tmp, sig)
+        sig_tmp = None
+        print(f"wrote {sig}")
+        return 0
+    finally:
+        if sig_tmp is not None:
+            try:
+                sig_tmp.unlink()
+            except OSError:
+                pass
 
 
 def verify_index(repo: Path, pubkey: Path) -> int:
-    proc = subprocess.run(
-        ["openssl", "dgst", "-sha256", "-verify", str(pubkey),
-         "-signature", str(repo / "index.txt.sig"), str(repo / "index.txt")],
-        capture_output=True, text=True, check=False,
-    )
+    if not shutil.which("openssl"):
+        print("error: openssl is required to verify the index", file=sys.stderr)
+        return 1
+    try:
+        proc = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", str(pubkey),
+             "-signature", str(repo / "index.txt.sig"), str(repo / "index.txt")],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"error: signature verification failed to run: {e}", file=sys.stderr)
+        return 1
     if proc.returncode != 0:
         print(f"error: signature does not verify: {proc.stdout.strip()}", file=sys.stderr)
         return 1
@@ -213,24 +236,38 @@ def main() -> int:
         print(f"error: private key not found: {args.key}", file=sys.stderr)
         return 1
     index = repo / "index.txt"
+    sig = repo / "index.txt.sig"
     old_index = index.read_bytes() if index.is_file() else None
+    old_sig = sig.read_bytes() if sig.is_file() else None
+
+    def restore_previous() -> None:
+        try:
+            if old_index is None:
+                index.unlink(missing_ok=True)
+            else:
+                index.write_bytes(old_index)
+            if old_sig is None:
+                sig.unlink(missing_ok=True)
+            else:
+                sig.write_bytes(old_sig)
+            print("restored previous index.txt and signature", file=sys.stderr)
+        except OSError as e:
+            print(f"warning: could not restore previous repo index: {e}", file=sys.stderr)
+
     rc = build_index(repo, with_meta=not args.no_meta)
     if rc:
         return rc
     rc = sign_index(repo, args.key)
     if rc:
-        # Keep the repo consistent: restore the previous index if signing fails.
-        try:
-            if old_index is None:
-                index.unlink()
-            else:
-                index.write_bytes(old_index)
-            print("restored previous index.txt after signing failure", file=sys.stderr)
-        except OSError as e:
-            print(f"warning: could not restore previous index.txt: {e}", file=sys.stderr)
+        # Keep the repo consistent: restore the previous index and signature
+        # if signing fails.
+        restore_previous()
         return rc
     if args.pubkey:
-        return verify_index(repo, args.pubkey)
+        rc = verify_index(repo, args.pubkey)
+        if rc:
+            restore_previous()
+        return rc
     return 0
 
 

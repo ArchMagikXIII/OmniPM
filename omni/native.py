@@ -789,11 +789,22 @@ def write_base_provides(names: List[str], path: str) -> str:
     """Write a base-provides JSON sidecar and return its path."""
     out_dir = os.path.dirname(os.path.abspath(path))
     os.makedirs(out_dir, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"provides": sorted({str(n).strip() for n in names if str(n).strip()})}, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+    tmp: Optional[str] = None
+    try:
+        fd, tmp = tempfile.mkstemp(
+            prefix=os.path.basename(path) + ".", suffix=".tmp", dir=out_dir
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"provides": sorted({str(n).strip() for n in names if str(n).strip()})}, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     return path
 
 
