@@ -169,43 +169,7 @@ def _safe_extract_archive(
         if name.startswith(("/", "\\")) or any(part == ".." for part in name.replace("\\", "/").split("/")):
             msg = f"Refusing to extract {label}: unsafe path {name!r} (absolute or '..' escape)."
             return 1, b"", msg.encode("utf-8")
-    verbose_cmd = ["bsdtar", "-tvf", "-"] if is_stdin else ["bsdtar", "-tvf", archive]
-    vcode, vout, verr = _run(verbose_cmd, input_data=input_data)
-    if vcode != 0:
-        return vcode, vout, verr
-
-    def _norm_entry(name: str) -> str:
-        n = name.strip()
-        if n.startswith("./"):
-            n = n[2:]
-        return n.rstrip("/")
-
-    entries: List[Tuple[str, str]] = []
-    for line in vout.decode("utf-8", "ignore").splitlines():
-        if not line.strip():
-            continue
-        m = re.match(r"^(\S)\S*\s+\d+\s+\S+\s+\S+\s+\d+\s+\S+\s+\S+\s+\S+\s+(.*)$", line)
-        if not m:
-            continue
-        ftype = m.group(1)
-        name = m.group(2)
-        if ftype == "l" and " -> " in name:
-            name = name.rsplit(" -> ", 1)[0]
-        entries.append((ftype, name))
-    non_dirs = {_norm_entry(name) for ftype, name in entries if ftype != "d" and _norm_entry(name)}
-    for _ftype, name in entries:
-        norm = _norm_entry(name)
-        if not norm:
-            continue
-        parts = norm.split("/")
-        for i in range(1, len(parts)):
-            prefix = "/".join(parts[:i])
-            if prefix in non_dirs:
-                msg = (
-                    f"Refusing to extract {label}: entry {name!r} would be extracted "
-                    f"through non-directory {prefix!r}."
-                )
-                return 1, b"", msg.encode("utf-8")
+    os.makedirs(dest, exist_ok=True)
     extract_cmd = [
         "bsdtar",
         "-xf",
@@ -214,7 +178,44 @@ def _safe_extract_archive(
         dest,
         "--no-same-owner",
     ]
-    return _run(extract_cmd, input_data=input_data)
+    code, out, err = _run(extract_cmd, input_data=input_data)
+    if code != 0:
+        if b"through symlink" in (err or b""):
+            msg = (
+                f"Refusing to extract {label}: an entry would be extracted "
+                "through non-directory or symlink prefix."
+            )
+            return 1, b"", msg.encode("utf-8")
+        return code, out, err
+    # Validate the extracted tree instead of parsing human-readable
+    # bsdtar listings. Relative symlinks must stay inside the destination;
+    # absolute symlinks are package-root links and must not contain '..'.
+    dest_root = os.path.realpath(dest)
+    for cur, dirs, files in os.walk(dest, followlinks=False):
+        for name in list(dirs) + list(files):
+            p = os.path.join(cur, name)
+            if not os.path.islink(p):
+                continue
+            try:
+                target = os.readlink(p)
+            except OSError as e:
+                return 1, b"", str(e).encode("utf-8")
+            if os.path.isabs(target):
+                if any(part == ".." for part in target.replace("\\", "/").split("/")):
+                    msg = (
+                        f"Refusing to extract {label}: symlink {p!r} has an "
+                        f"unsafe absolute target {target!r}."
+                    )
+                    return 1, b"", msg.encode("utf-8")
+                continue
+            resolved = os.path.realpath(os.path.join(cur, target))
+            if resolved != dest_root and not resolved.startswith(dest_root + os.sep):
+                msg = (
+                    f"Refusing to extract {label}: symlink {p!r} escapes the "
+                    f"extraction directory (target {target!r})."
+                )
+                return 1, b"", msg.encode("utf-8")
+    return 0, out, err
 
 
 def _is_single_token(line: str) -> bool:
@@ -4130,12 +4131,40 @@ def _download_file(
             file=sys.stderr,
         )
     dest = os.path.join(out_dir, name)
+    max_bytes = 2 * 1024 * 1024 * 1024
     req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
-    with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as f:
-        shutil.copyfileobj(resp, f)
-    if expected:
-        _verify_sha256(dest, expected, name)
-    return dest
+    tmp_path: Optional[str] = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=name + ".", suffix=".part", dir=out_dir
+        )
+        os.close(fd)
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as f:
+            total = 0
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(
+                        f"Download too large for {label or name} "
+                        f"(limit {max_bytes} bytes)"
+                    )
+                f.write(chunk)
+        if total == 0:
+            raise RuntimeError(f"Empty download for {label or name}")
+        if expected:
+            _verify_sha256(tmp_path, expected, name)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+        return dest
+    finally:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def _download_deb(url: str, out_dir: str, **kwargs) -> str:
@@ -7002,6 +7031,13 @@ def convert_to_omni(source: str, out_dir: Optional[str] = None) -> ConvertResult
                 source_kind=kind,
                 error="Arch package metadata is missing pkgname or pkgver.",
             )
+        if not _PKGNAME_RE.match(pkgname):
+            return ConvertResult(
+                ok=False,
+                source=source,
+                source_kind=kind,
+                error=f"Invalid Arch package name for conversion: {pkgname!r}",
+            )
         scriptlets: Dict[str, str] = {}
         install_path = os.path.join(extract, ".INSTALL")
         if os.path.exists(install_path):
@@ -7258,6 +7294,13 @@ def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResu
                 source=source,
                 source_kind=kind,
                 error="Arch package metadata is missing arch.",
+            )
+        if not _PKGNAME_RE.match(pkgname):
+            return ConvertResult(
+                ok=False,
+                source=source,
+                source_kind=kind,
+                error=f"Invalid Arch package name for conversion: {pkgname!r}",
             )
         norm_arch = _ARCH_TO_OMNIOS_ARCH.get(arch.lower())
         if norm_arch and norm_arch != arch.lower():

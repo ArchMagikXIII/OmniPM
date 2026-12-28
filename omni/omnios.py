@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import atexit
 import email.utils
+import fcntl
 import functools
 import hashlib
 import json
@@ -31,6 +32,7 @@ import os
 import platform
 import posixpath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -42,7 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -1040,14 +1042,34 @@ def _meta_index_sha256(cache: Path) -> str:
 
 
 def _meta_bound_to_index(cache: Path, meta: Optional[Dict[str, object]]) -> bool:
-    """True when cached metadata is bound to the saved signed index.
+    """True when cached metadata is bound to and matches the saved signed index.
 
     Metadata saved without an index binding (older caches) is not trusted.
+    The stored metadata must also equal the JSON lines parsed from the saved
+    index, so a cache writer cannot inject different package metadata while
+    keeping the signed index unchanged.
     """
     if not meta:
         return False
     bound = str(meta.get("index_sha256") or "")
-    return bool(bound) and bound == _meta_index_sha256(cache)
+    if not bound or bound != _meta_index_sha256(cache):
+        return False
+    idx = Path(cache) / ".index.txt"
+    if not idx.is_file() or idx.is_symlink():
+        return False
+    try:
+        index_text = idx.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    parsed = _parse_index_meta(index_text)
+    stored = meta.get("packages")
+    if not isinstance(stored, dict) or set(stored) != set(parsed):
+        return False
+    for fname, entry in parsed.items():
+        other = stored.get(fname)
+        if not isinstance(other, dict) or other != entry:
+            return False
+    return True
 
 
 def _save_repo_meta(cache: Path, meta: Dict[str, Dict[str, object]], url: str) -> None:
@@ -1639,9 +1661,46 @@ def load_db(root: Path) -> Dict[str, Dict[str, object]]:
 def save_db(root: Path, db: Dict[str, Dict[str, object]]) -> None:
     db_file = root / DB_REL
     db_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = db_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(db, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, db_file)
+    tmp: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=db_file.name + ".", suffix=".tmp", dir=str(db_file.parent)
+        )
+        os.close(fd)
+        tmp = Path(tmp_name)
+        tmp.write_text(
+            json.dumps(db, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        os.replace(tmp, db_file)
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+@contextmanager
+def _db_lock(root: Path) -> Iterator[None]:
+    """Serialize package DB changes for one root across processes."""
+    db_file = Path(root) / DB_REL
+    lock_file = db_file.with_name(db_file.name + ".lock")
+    try:
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_file, "a+")
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
 
 
 def is_installed_omnios(package: str, root: Path = Path("/")) -> Optional[bool]:
@@ -1923,7 +1982,7 @@ def _safe_scriptlet_path(root: Path, name: str) -> Optional[Path]:
 def _run_scriptlet_text(script: str, func: str, version: str, root: Path) -> int:
     if not script:
         return 0
-    script = script + f"\n{func} {version!r}\n"
+    script = script + f"\n{func} {shlex.quote(str(version))}\n"
     use_chroot = root != Path("/")
     if use_chroot:
         if shutil.which("chroot") is None:
@@ -2299,6 +2358,27 @@ def _materialize_plan(plan: List[Dict[str, object]], root: Path) -> int:
             if not dest.is_file():
                 print(f"omni: downloading {name} did not produce {dest}")
                 return 1
+    # The signed index metadata must describe the real package metadata.
+    for info in plan:
+        if not info.get("lazy"):
+            continue
+        pkg = Path(str(info.get("file") or ""))
+        actual = read_pkginfo(pkg)
+        if not actual or not actual.get("pkgname"):
+            print(f"omni: downloaded package {pkg.name} has no readable .PKGINFO")
+            return 1
+        if _dep_base(actual.get("pkgname")) != _dep_base(info.get("pkgname")):
+            print(
+                f"omni: downloaded package {pkg.name} name mismatch: "
+                f"index says {info.get('pkgname')}, package says {actual.get('pkgname')}"
+            )
+            return 1
+        if str(actual.get("pkgver") or "") != str(info.get("pkgver") or ""):
+            print(
+                f"omni: downloaded package {pkg.name} version mismatch: "
+                f"index says {info.get('pkgver')}, package says {actual.get('pkgver')}"
+            )
+            return 1
     return 0
 
 
@@ -2481,11 +2561,16 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                             file=sys.stderr,
                         )
                 install_script = _read_install_script(tf)
+                pre_func = "pre_upgrade" if upgrading else "pre_install"
+                post_func = "post_upgrade" if upgrading else "post_install"
                 if install_script is not None:
-                    _run_scriptlet_text(
-                        install_script, "pre_upgrade" if upgrading else "pre_install",
-                        version, root,
+                    pre_rc = _run_scriptlet_text(
+                        install_script, pre_func, version, root,
                     )
+                    if pre_rc not in (None, 0):
+                        raise RuntimeError(
+                            f"omni: {name}: {pre_func} scriptlet failed; install aborted"
+                        )
                 installed_files = []
                 new_file_hashes: Dict[str, str] = {}
                 conffile_notices: List[str] = []
@@ -2560,7 +2645,7 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                                 new_path = root / new_rel
                                 backup_dest(new_rel, new_path)
                                 new_path.write_bytes(new_bytes)
-                                os.chmod(new_path, m.mode)
+                                _apply_installed_mode(new_path, new_rel, m.mode)
                                 conffile_notices.append(
                                     f"omni: kept modified config /{rel}; "
                                     f"saved package version as /{new_rel}"
@@ -2593,10 +2678,13 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                             f"omni: install check failed: /{rel} was not created"
                         )
                 if install_script is not None:
-                    _run_scriptlet_text(
-                        install_script, "post_upgrade" if upgrading else "post_install",
-                        version, root,
+                    post_rc = _run_scriptlet_text(
+                        install_script, post_func, version, root,
                     )
+                    if post_rc not in (None, 0):
+                        raise RuntimeError(
+                            f"omni: {name}: {post_func} scriptlet failed; install rolled back"
+                        )
             if upgrading:
                 new_set = set(installed_files)
                 for old_rel in sorted(old_files - new_set):
@@ -2713,8 +2801,9 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
     print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
     if dry_run:
         return 0
-    return _execute_plan(plan, root, force=force, allow_replace=allow_replace,
-                         allow_base=allow_base)
+    with _db_lock(root):
+        return _execute_plan(plan, root, force=force, allow_replace=allow_replace,
+                             allow_base=allow_base)
 
 
 def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool = False,
@@ -2809,8 +2898,9 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
     print("omni: will install: " + " ".join(f"{p['pkgname']}-{p.get('pkgver','')}" for p in plan))
     if dry_run:
         return 0
-    return _execute_plan(plan, root, force=force, allow_replace=allow_replace,
-                         allow_base=allow_base)
+    with _db_lock(root):
+        return _execute_plan(plan, root, force=force, allow_replace=allow_replace,
+                             allow_base=allow_base)
 
 
 def install_local_packages(pkg_paths: Iterable[Path], root: Path = Path("/"),
@@ -2847,6 +2937,13 @@ def _safe_remove_target(root_resolved: Path, rel: object) -> Optional[Path]:
 
 def remove_packages(names: List[str], root: Path = Path("/"), dry_run: bool = False,
                     force: bool = False) -> int:
+    guard = nullcontext() if dry_run else _db_lock(Path(root))
+    with guard:
+        return _remove_packages_unlocked(names, root=root, dry_run=dry_run, force=force)
+
+
+def _remove_packages_unlocked(names: List[str], root: Path = Path("/"), dry_run: bool = False,
+                              force: bool = False) -> int:
     root = Path(root)
     root_resolved = root.resolve()
     db = load_db(root)

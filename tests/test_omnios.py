@@ -442,6 +442,10 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         with (
             mock.patch.object(cli_module.os, "geteuid", return_value=1000),
             mock.patch.object(cli_module.shutil, "which", return_value="/usr/bin/sudo"),
+            mock.patch.object(
+                cli_module, "_root_helper_package_path",
+                return_value=cli_module._omni_package_parent(),
+            ),
             mock.patch.object(cli_module.subprocess, "run", side_effect=fake_run),
         ):
             rc = cli_module._omnios_install_command(
@@ -1889,6 +1893,10 @@ class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
             ),
             mock.patch.object(cli_module.os, "geteuid", return_value=1000),
             mock.patch.object(cli_module.shutil, "which", return_value="/usr/bin/sudo"),
+            mock.patch.object(
+                cli_module, "_root_helper_package_path",
+                return_value=cli_module._omni_package_parent(),
+            ),
             mock.patch.object(
                 cli_module.subprocess, "run",
                 side_effect=lambda cmd, *a, **k: (calls.append(cmd), mock.Mock(returncode=0))[1],

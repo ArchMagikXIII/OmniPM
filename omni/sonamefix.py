@@ -67,16 +67,49 @@ def _ldconfig_sonames() -> set:
     return names
 
 
+def _resolves_inside(root_abs: Path, cand: Path) -> bool:
+    """True when ``cand`` resolves to an existing file inside ``root_abs``.
+
+    Symlinks are followed inside the target root, so absolute link targets
+    are interpreted relative to ``root_abs`` and links that escape the root
+    or point to a missing file are rejected.
+    """
+    cur = Path(os.path.normpath(str(cand)))
+    for _ in range(40):
+        try:
+            rel = cur.relative_to(root_abs)
+        except ValueError:
+            return False
+        if not cur.is_symlink():
+            try:
+                return cur.exists() and cur.is_file()
+            except OSError:
+                return False
+        try:
+            target = os.readlink(cur)
+        except OSError:
+            return False
+        if os.path.isabs(target):
+            cur = root_abs / target.lstrip("/")
+        else:
+            cur = cur.parent / target
+        cur = Path(os.path.normpath(str(cur)))
+    return False
+
+
 def soname_present(soname: str, root: object = "/") -> bool:
-    """True when the target root (or live loader cache) can resolve soname."""
+    """True when the target root (or live loader cache) can resolve soname.
+
+    A dangling symlink does not count as present.
+    """
     if not soname:
         return False
-    root_path = Path(str(root or "/"))
+    root_abs = Path(os.path.abspath(str(Path(str(root or "/")))))
     for rel in _LIB_DIRS:
-        cand = root_path / rel / soname
-        if cand.is_symlink() or cand.exists():
+        cand = root_abs / rel / soname
+        if _resolves_inside(root_abs, cand):
             return True
-    if root_path.resolve() == Path("/").resolve():
+    if Path(str(root or "/")).resolve() == Path("/").resolve():
         return soname in _ldconfig_sonames()
     return False
 
@@ -391,7 +424,7 @@ def build_compat_package(
             # If the archive omitted the SONAME symlink, add it when a real
             # member carries the requested DT_SONAME.
             soname_path = libdir / soname
-            if not soname_path.exists() and not soname_path.is_symlink():
+            if not soname_path.exists():
                 from .convert import _elf_soname
 
                 for base, (kind, _value) in sorted(members.items()):
@@ -401,7 +434,9 @@ def build_compat_package(
                     if _elf_soname(str(cand)) == soname:
                         os.symlink(base, soname_path)
                         break
-            if not soname_path.exists() and not soname_path.is_symlink():
+            # The required library must resolve to a real file, not a
+            # dangling symlink from the provider package.
+            if not soname_path.exists() or not soname_path.is_file():
                 return None
             compat_name = _compat_name(soname)
             if package_format == "omni-native":
@@ -507,6 +542,10 @@ def verify_and_repair_package(
 
     Give either ``pkg_path`` (a package archive) or ``files`` (installed
     relative paths from the package database).
+
+    By default only the ELF headers are scanned. Soft launching installed
+    binaries (running them with ``--version``) is off unless the user sets
+    ``OMNI_ALLOW_SOFT_LAUNCH=1``.
     """
     result: Dict[str, object] = {
         "missing": [],
@@ -530,7 +569,16 @@ def verify_and_repair_package(
             for soname in missing_sonames_for_files([target], root):
                 if soname not in missing:
                     missing.append(soname)
-    elif soft_launch and not os.environ.get("OMNI_SKIP_LAUNCH_CHECK"):
+    elif (
+        soft_launch
+        and not os.environ.get("OMNI_SKIP_LAUNCH_CHECK")
+        and os.environ.get("OMNI_ALLOW_SOFT_LAUNCH", "").strip().lower()
+        in ("1", "true", "yes", "on")
+    ):
+        log(
+            "[omni] Warning: soft launching installed binaries "
+            "(OMNI_ALLOW_SOFT_LAUNCH=1)."
+        )
         for target in targets:
             pre_missing = missing_sonames_for_files([target], root)
             launch = soft_launch_error(target, timeout=timeout)

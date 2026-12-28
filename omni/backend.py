@@ -168,22 +168,22 @@ def is_installed(package: str, manager: Optional[str]) -> Optional[bool]:
         if manager in ("pacman", "yay", "paru"):
             if not _which("pacman"):
                 return None
-            p = subprocess.run(["pacman", "-Qi", package], capture_output=True, text=True)
+            p = subprocess.run(["pacman", "-Qi", package], capture_output=True, text=True, timeout=20)
             return p.returncode == 0
         if manager in ("apt", "apt-get"):
             if not _which("dpkg-query"):
                 return None
-            p = subprocess.run(["dpkg-query", "-W", "-f=${Status}", package], capture_output=True, text=True)
+            p = subprocess.run(["dpkg-query", "-W", "-f=${Status}", package], capture_output=True, text=True, timeout=20)
             return p.returncode == 0 and "installed" in (p.stdout or "")
         if manager in ("dnf", "yum"):
             if not _which("rpm"):
                 return None
-            p = subprocess.run(["rpm", "-q", package], capture_output=True, text=True)
+            p = subprocess.run(["rpm", "-q", package], capture_output=True, text=True, timeout=20)
             return p.returncode == 0
         if manager == "xbps-install":
             if not _which("xbps-query"):
                 return None
-            p = subprocess.run(["xbps-query", "-S", package], capture_output=True, text=True)
+            p = subprocess.run(["xbps-query", "-S", package], capture_output=True, text=True, timeout=20)
             return p.returncode == 0
     except Exception:
         return None
@@ -198,11 +198,11 @@ def local_package_exists(package: str, manager: Optional[str]) -> Optional[bool]
         if manager in ("pacman", "yay", "paru"):
             # check sync db / AUR helper
             if _which("pacman"):
-                p = subprocess.run(["pacman", "-Si", package], capture_output=True, text=True)
+                p = subprocess.run(["pacman", "-Si", package], capture_output=True, text=True, timeout=20)
                 if p.returncode == 0:
                     return True
             if manager in ("yay", "paru") and _which(manager):
-                p2 = subprocess.run([manager, "-Si", package], capture_output=True, text=True)
+                p2 = subprocess.run([manager, "-Si", package], capture_output=True, text=True, timeout=20)
                 if p2.returncode == 0:
                     return True
             # if pacman said not found, return False (best-effort)
@@ -212,17 +212,17 @@ def local_package_exists(package: str, manager: Optional[str]) -> Optional[bool]
         if manager in ("apt", "apt-get"):
             if not _which("apt-cache"):
                 return None
-            p = subprocess.run(["apt-cache", "show", package], capture_output=True, text=True)
+            p = subprocess.run(["apt-cache", "show", package], capture_output=True, text=True, timeout=20)
             return p.returncode == 0
         if manager == "dnf":
             if not _which("dnf"):
                 return None
-            p = subprocess.run(["dnf", "-q", "info", package], capture_output=True, text=True)
+            p = subprocess.run(["dnf", "-q", "info", package], capture_output=True, text=True, timeout=30)
             return p.returncode == 0
         if manager == "xbps-install":
             if not _which("xbps-query"):
                 return None
-            p = subprocess.run(["xbps-query", "-R", package], capture_output=True, text=True)
+            p = subprocess.run(["xbps-query", "-R", package], capture_output=True, text=True, timeout=20)
             return p.returncode == 0
     except Exception:
         return None
@@ -246,13 +246,13 @@ def local_package_info(package: str, manager: Optional[str]) -> Dict[str, Any]:
     try:
         if manager in ("pacman", "yay", "paru"):
             if _which("pacman"):
-                p = subprocess.run(["pacman", "-Si", package], capture_output=True, text=True)
+                p = subprocess.run(["pacman", "-Si", package], capture_output=True, text=True, timeout=20)
                 if p.returncode == 0:
                     m = re.search(r"^Repository\s*:\s*(\S+)", p.stdout or "", re.MULTILINE)
                     result.update(exists=True, repo=m.group(1) if m else "arch", manager="pacman")
                     return result
             if manager in ("yay", "paru") and _which(manager):
-                p = subprocess.run([manager, "-Si", package], capture_output=True, text=True)
+                p = subprocess.run([manager, "-Si", package], capture_output=True, text=True, timeout=20)
                 if p.returncode == 0:
                     m = re.search(r"^Repository\s*:\s*(\S+)", p.stdout or "", re.MULTILINE)
                     result.update(exists=True, repo=m.group(1) if m else "aur", manager=manager)

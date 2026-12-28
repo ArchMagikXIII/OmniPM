@@ -338,7 +338,7 @@ class NativeFormatTests(unittest.TestCase):
     def test_host_satisfies_xbps_uses_installed_list(self):
         called = []
 
-        def fake_run(cmd, capture_output=True, text=True):
+        def fake_run(cmd, capture_output=True, text=True, timeout=None, **_kwargs):
             called.append(cmd)
             if cmd == ["xbps-query", "-l"]:
                 return mock.Mock(returncode=0, stdout="ii  glibc-2.39_1  GNU C library\n", stderr="")
@@ -377,7 +377,7 @@ class NativeFormatTests(unittest.TestCase):
             stderr="",
         )
 
-        def fake_run(cmd, capture_output=True, text=True):
+        def fake_run(cmd, capture_output=True, text=True, timeout=None, **_kwargs):
             called.append(cmd)
             return fake
 
@@ -576,6 +576,10 @@ class NativeFormatTests(unittest.TestCase):
                 mock.patch.object(native, "load_db", side_effect=fake_load_db),
                 mock.patch.object(cli_module.os, "geteuid", return_value=1000),
                 mock.patch.object(cli_module.shutil, "which", return_value="/usr/bin/sudo"),
+                mock.patch.object(
+                    cli_module, "_root_helper_package_path",
+                    return_value=cli_module._omni_package_parent(),
+                ),
                 mock.patch.object(
                     cli_module.subprocess, "run", return_value=mock.Mock(returncode=4)
                 ),

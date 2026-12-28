@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
 import subprocess
@@ -1030,9 +1031,20 @@ def execute_upgrade(
     manifest: Dict[str, Any],
     *,
     force: bool = False,
+    manifest_bytes: Optional[bytes] = None,
 ) -> Dict[str, Any]:
-    """Download, verify, snapshot, apply packages, and atomically record generation."""
+    """Download, verify, snapshot, apply packages, and atomically record generation.
+
+    Pass the raw signed ``manifest_bytes`` so the digest is checked again
+    here; callers that omit it still get the field-by-field plan check.
+    """
     root = Path(root)
+    if manifest_bytes is not None:
+        actual_digest = hashlib.sha256(manifest_bytes).hexdigest()
+        if actual_digest != str(plan.manifest_sha256 or "").lower():
+            raise ValueError(
+                "omni: manifest digest does not match the reviewed upgrade plan"
+            )
     # Re-validate the manifest so a swapped or edited manifest can never be
     # applied against a plan the user already reviewed.
     validated = validate_manifest(manifest, force=True)
@@ -1228,7 +1240,22 @@ def rollback_generation(root: Path = Path("/")) -> Dict[str, Any]:
     prev_files = db_files(prev_db_data)
     cur_files = db_files(current_db)
     root_resolved = root.resolve()
+    snapshot_resolved = snapshot.resolve()
     backup_rel = omnios._norm(str(STATE_BACKUP_REL))
+
+    def safe_rel(rel: str) -> Optional[str]:
+        text = str(rel or "")
+        if not text or "\x00" in text or os.path.isabs(text):
+            return None
+        norm = posixpath.normpath(omnios._norm(text))
+        if (
+            not norm
+            or norm in (".", "..")
+            or norm.startswith("../")
+            or norm.startswith("/")
+        ):
+            return None
+        return norm
 
     # Files the upgrade added: delete them (never touch the backups tree or
     # the snapshots directory itself).
@@ -1247,8 +1274,23 @@ def rollback_generation(root: Path = Path("/")) -> Dict[str, Any]:
     for rel in sorted(prev_files):
         if rel == backup_rel or rel.startswith(backup_rel + "/"):
             continue
-        src = snapshot / rel
-        dest = root / rel
+        norm = safe_rel(rel)
+        if norm is None:
+            raise ValueError(f"omni: rollback: refusing unsafe path in backup DB: {rel!r}")
+        src = snapshot / norm
+        dest = root / norm
+        parent_resolved = dest.parent.resolve()
+        if (
+            parent_resolved != root_resolved
+            and root_resolved not in parent_resolved.parents
+        ):
+            raise ValueError(f"omni: rollback: refusing escaping path: {rel!r}")
+        src_parent_resolved = src.parent.resolve()
+        if (
+            src_parent_resolved != snapshot_resolved
+            and snapshot_resolved not in src_parent_resolved.parents
+        ):
+            raise ValueError(f"omni: rollback: refusing escaping snapshot path: {rel!r}")
         if src.is_symlink() or src.is_file():
             _restore_file_from_snapshot(src, dest)
         elif dest.is_symlink() or dest.is_file():

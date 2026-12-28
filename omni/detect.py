@@ -114,6 +114,23 @@ def detect_system() -> SystemInfo:
     arch = platform.machine() or "unknown"
     managers = _detect_package_managers()
     family = _family_from(os_id, id_like, managers)
+    if family == "unknown":
+        # An OmniOS image may omit ID=omnios in os-release; its install
+        # markers still identify the system.
+        try:
+            if any(
+                os.path.exists(p)
+                for p in (
+                    "/etc/omni/repos.conf",
+                    "/etc/omni/generation.json",
+                    "/var/lib/omni/installed.json",
+                )
+            ):
+                family = "omnios"
+                if "omni" not in managers:
+                    managers.append("omni")
+        except OSError:
+            pass
     primary = _primary_manager(family, managers)
 
     # On Arch family, prefer pacman as primary but note AUR helpers.

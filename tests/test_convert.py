@@ -4534,7 +4534,10 @@ class DownloadVerificationTests(unittest.TestCase):
                         "https://example.invalid/sl.deb", td, expected_sha256=good_sha
                     )
             self.assertIn("Checksum mismatch", str(ctx.exception))
-            self.assertFalse(os.path.exists(os.path.join(td, "sl.deb")))
+            # A rejected download does not replace the previous good file and
+            # leaves no temporary part file behind.
+            self.assertEqual(Path(path).read_bytes(), payload)
+            self.assertEqual([p for p in os.listdir(td) if p.endswith(".part")], [])
 
     def test_arch_fetch_refuses_missing_digest(self):
         with tempfile.TemporaryDirectory() as td:

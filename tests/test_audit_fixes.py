@@ -1,0 +1,278 @@
+import hashlib
+import io
+import json
+import os
+import stat
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from omni import cli, convert, native, omnios, sonamefix, upgrade
+from omni.detect import SystemInfo
+
+
+class SonameFixTests(unittest.TestCase):
+    def test_dangling_symlink_is_not_a_present_soname(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "usr/lib").mkdir(parents=True)
+            (root / "usr/lib/libfoo.so.1").symlink_to("libfoo.so.1.0")
+            self.assertFalse(sonamefix.soname_present("libfoo.so.1", root))
+            (root / "usr/lib/libfoo.so.1.0").write_bytes(b"x")
+            self.assertTrue(sonamefix.soname_present("libfoo.so.1", root))
+
+    def test_relative_symlink_escaping_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            lib = root / "usr/lib"
+            lib.mkdir(parents=True)
+            outside = Path(td) / "outside.so"
+            outside.write_bytes(b"x")
+            (lib / "libfoo.so.1").symlink_to("../../../outside.so")
+            self.assertFalse(sonamefix.soname_present("libfoo.so.1", root))
+
+    def test_soft_launch_is_off_unless_explicitly_enabled(self):
+        target = Path("/bin/sh")
+        with mock.patch.object(
+            sonamefix, "launch_targets_from_files", return_value=[target]
+        ), mock.patch.object(
+            sonamefix, "missing_sonames_for_files", return_value=[]
+        ) as scan, mock.patch.object(
+            sonamefix, "soft_launch_error"
+        ) as launch, mock.patch.dict(
+            os.environ, {}, clear=False
+        ):
+            os.environ.pop("OMNI_ALLOW_SOFT_LAUNCH", None)
+            os.environ.pop("OMNI_SKIP_LAUNCH_CHECK", None)
+            sonamefix.verify_and_repair_package(
+                root="/", files=["usr/bin/x"], install_fn=lambda paths: 0
+            )
+            launch.assert_not_called()
+            scan.assert_called()
+            with mock.patch.dict(os.environ, {"OMNI_ALLOW_SOFT_LAUNCH": "1"}):
+                sonamefix.verify_and_repair_package(
+                    root="/", files=["usr/bin/x"], install_fn=lambda paths: 0
+                )
+                launch.assert_called_once()
+
+
+class NativeValidationTests(unittest.TestCase):
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
+    def test_build_rejects_unsafe_name_and_version(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            stage.mkdir()
+            with self.assertRaises(ValueError):
+                native.build_omni_package(
+                    str(stage), str(root / "out"), name="../../evil", version="1.0"
+                )
+            with self.assertRaises(ValueError):
+                native.build_omni_package(
+                    str(stage), str(root / "out"), name="ok", version="1.0/../x"
+                )
+            with self.assertRaises(ValueError):
+                native.build_omni_package(
+                    str(stage), str(root / "out"), name="ok", version="1.0", arch="x y"
+                )
+
+    def test_convert_to_omni_rejects_bad_arch_pkgname(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg = root / "evil-1.0-1-x86_64.pkg.tar.zst"
+            try:
+                with tarfile.open(pkg, "w:gz") as tf:
+                    data = b"pkgname=../../evil\npkgver=1.0\narch=x86_64\n"
+                    ti = tarfile.TarInfo(".PKGINFO")
+                    ti.size = len(data)
+                    ti.mode = 0o644
+                    tf.addfile(ti, io.BytesIO(data))
+            except (tarfile.TarError, OSError):
+                self.skipTest("cannot create test archive")
+            if not convert._which("bsdtar"):
+                self.skipTest("bsdtar required")
+            res = convert.convert_to_omni(str(pkg), out_dir=str(root / "out"))
+            self.assertFalse(res.ok)
+            self.assertFalse((root / "evil-1.0.omni.tar.zst").exists())
+
+    def test_remove_uses_system_db_for_live_root(self):
+        with mock.patch.object(native, "load_db", side_effect=AssertionError("called")):
+            # Missing record returns an empty list; check the mapped DB path
+            # via the lock helper instead by patching lock to capture it.
+            seen = []
+
+            class DummyLock:
+                def __init__(self, path):
+                    seen.append(path)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            with (
+                mock.patch.object(native, "_db_lock", DummyLock),
+                mock.patch.object(
+                    native, "load_db", return_value={"format_version": 1, "packages": {}}
+                ),
+            ):
+                self.assertEqual(native.remove_omni_package("ghost", root="/"), [])
+            self.assertEqual(seen, [native.system_db_path()])
+
+
+class RepoMetaBindingTests(unittest.TestCase):
+    def test_cache_meta_must_match_signed_index_lines(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td)
+            index = (
+                '{"file":"a-1.0.omni","sha256":"' + "a" * 64 + '","name":"a","version":"1.0"}\n'
+            )
+            (cache / ".index.txt").write_text(index, encoding="utf-8")
+            good = {
+                "a-1.0.omni": {
+                    "file": "a-1.0.omni",
+                    "pkgname": "a",
+                    "pkgver": "1.0",
+                    "sha256": "a" * 64,
+                }
+            }
+            forged = {
+                "a-1.0.omni": {
+                    "file": "a-1.0.omni",
+                    "pkgname": "evil",
+                    "pkgver": "9.9",
+                    "sha256": "a" * 64,
+                }
+            }
+            idx_sha = omnios._meta_index_sha256(cache)
+            self.assertTrue(
+                omnios._meta_bound_to_index(
+                    cache, {"packages": good, "index_sha256": idx_sha}
+                )
+            )
+            self.assertFalse(
+                omnios._meta_bound_to_index(
+                    cache, {"packages": forged, "index_sha256": idx_sha}
+                )
+            )
+
+
+class ScriptletPolicyTests(unittest.TestCase):
+    @unittest.skipUnless(omnios.shutil.which("zstd"), "zstd required")
+    def test_failed_pre_install_aborts_and_rolls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            root.mkdir()
+            stage = Path(td) / "stage"
+            (stage / "usr/bin").mkdir(parents=True)
+            (stage / "usr/bin/app").write_bytes(b"x")
+            pkg = omnios.build_omnios_package(
+                stage,
+                Path(td) / "out",
+                name="app",
+                version="1.0",
+                install_script="pre_install() { exit 3; }\n",
+            )
+            with mock.patch.object(omnios, "_run_scriptlet_text", return_value=3):
+                with self.assertRaises(RuntimeError):
+                    omnios.install_local_package(Path(pkg), root=root)
+            self.assertFalse((root / "usr/bin/app").exists())
+            self.assertNotIn("app", omnios.load_db(root))
+
+
+class UpgradeHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name) / "root"
+        self.root.mkdir()
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_execute_upgrade_checks_manifest_digest_when_given(self):
+        manifest = {
+            "generation": 1,
+            "omnios_commit": "commit-a",
+            "packages": [],
+        }
+        plan = upgrade.plan_upgrade(
+            self.root,
+            manifest,
+            manifest_sha256=hashlib.sha256(b"other").hexdigest(),
+            repo_url="https://example.invalid/release",
+        )
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.execute_upgrade(self.root, plan, manifest, manifest_bytes=b"tampered")
+        self.assertIn("digest does not match", str(ctx.exception))
+
+    def test_rollback_rejects_unsafe_backup_db_path(self):
+        backup = self.root / "var/lib/omni/upgrade-backups/gen-1-test"
+        backup.mkdir(parents=True)
+        (backup / "generation.json").write_text(
+            json.dumps({"generation": 0}), encoding="utf-8"
+        )
+        (backup / "installed.json").write_text(
+            json.dumps({"evil": {"version": "1.0", "files": ["../escape"]}}),
+            encoding="utf-8",
+        )
+        snapshot = Path(self._td.name) / "snapshot"
+        snapshot.mkdir()
+        (backup / "btrfs-snapshot").write_text(str(snapshot) + "\n", encoding="utf-8")
+        upgrade.save_generation(
+            self.root,
+            {
+                "generation": 1,
+                "omnios_commit": "deadbeef",
+                "backup": str(backup),
+            },
+        )
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.rollback_generation(self.root)
+        self.assertIn("unsafe path in backup DB", str(ctx.exception))
+
+
+class HostAndHelperTests(unittest.TestCase):
+    def test_explicit_non_omnios_info_is_respected(self):
+        info = SystemInfo(
+            os_id="arch",
+            distro_family="arch",
+            package_managers=["pacman"],
+            primary_manager="pacman",
+        )
+        self.assertFalse(cli._is_omnios_host(info))
+
+    def test_user_writable_helper_path_is_refused(self):
+        if os.geteuid() == 0:
+            self.skipTest("runs as root; ownership check cannot be exercised")
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td)
+            (parent / "omni").mkdir()
+            (parent / "omni/__init__.py").write_text("", encoding="utf-8")
+            with mock.patch.object(
+                cli, "_omni_package_parent", return_value=str(parent)
+            ):
+                self.assertIsNone(cli._root_helper_package_path())
+
+
+@unittest.skipUnless(convert._which("bsdtar"), "bsdtar required")
+class ArchiveSymlinkTests(unittest.TestCase):
+    def test_safe_extract_rejects_escaping_relative_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            tar = os.path.join(td, "evil-link.tar")
+            with tarfile.open(tar, "w") as tf:
+                link = tarfile.TarInfo("usr/lib/link")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "../../../../outside"
+                tf.addfile(link)
+            dest = os.path.join(td, "dest")
+            os.makedirs(dest)
+            code, _out, err = convert._safe_extract_archive(tar, dest)
+            self.assertNotEqual(code, 0)
+            self.assertIn(b"escapes the extraction directory", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,6 +10,7 @@ When a host has no native package manager, ``install_mode`` returns
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -20,12 +21,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
 
 FORMAT_NAME = "omni-package"
 FORMAT_VERSION = 1
 META_FILENAME = ".omni-meta.json"
 SYSTEM_DB_PATH = "/var/lib/omnipkg/installed-db.json"
+_PKGNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._+-]*$")
 
 
 def _which(name: str) -> bool:
@@ -180,6 +183,19 @@ def build_omni_package(
     """Create an Omni-native package from a staging tree and metadata."""
     if not name or not version:
         raise ValueError("Omni package needs a name and version")
+    name = str(name).strip()
+    version = str(version).strip()
+    arch = str(arch or "").strip()
+    if not _PKGNAME_RE.match(name) or ".." in name:
+        raise ValueError(f"Invalid Omni package name: {name!r}")
+    for label, value in (("version", version), ("architecture", arch)):
+        if not value or any(
+            ord(c) < 32 or ord(c) == 127 or c.isspace() or c in "/\\"
+            for c in value
+        ):
+            raise ValueError(f"Invalid Omni package {label}: {value!r}")
+    if ".." in version or ".." in arch:
+        raise ValueError("Invalid Omni package version or architecture")
     if not _which("bsdtar"):
         raise RuntimeError("bsdtar is required to build an Omni package")
     os.makedirs(out_dir, exist_ok=True)
@@ -217,7 +233,7 @@ def build_omni_package(
             meta_dir,
             META_FILENAME,
         ]
-        p = subprocess.run(cmd, capture_output=True, text=True)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if p.returncode != 0:
             pkgfile2 = os.path.join(out_dir, f"{name}-{safe_ver}-{safe_arch}.omni.tar")
             cmd2 = [
@@ -231,7 +247,7 @@ def build_omni_package(
                 meta_dir,
                 META_FILENAME,
             ]
-            p2 = subprocess.run(cmd2, capture_output=True, text=True)
+            p2 = subprocess.run(cmd2, capture_output=True, text=True, timeout=300)
             if p2.returncode != 0:
                 raise RuntimeError(
                     f"Failed to build Omni package: {(p.stderr or p2.stderr).strip()[-400:]}"
@@ -250,6 +266,7 @@ def read_omni_package(pkg_path: str) -> Dict[str, Any]:
         ["bsdtar", "-xOf", pkg_path, META_FILENAME],
         capture_output=True,
         text=True,
+        timeout=60,
     )
     if p.returncode != 0 or not p.stdout.strip():
         raise RuntimeError(f"Omni package missing {META_FILENAME}: {pkg_path}")
@@ -305,11 +322,44 @@ def load_db(path: Optional[str] = None) -> Dict[str, Any]:
 
 def save_db(db: Dict[str, Any], path: Optional[str] = None) -> None:
     p = path or db_path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(db, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, p)
+    parent = os.path.dirname(p) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp: Optional[str] = None
+    try:
+        fd, tmp = tempfile.mkstemp(
+            prefix=os.path.basename(p) + ".", suffix=".tmp", dir=parent
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(db, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, p)
+    except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
+@contextmanager
+def _db_lock(path: str) -> Iterator[None]:
+    """Serialize package DB changes for one database across processes."""
+    lock_file = path + ".lock"
+    try:
+        os.makedirs(os.path.dirname(lock_file) or ".", exist_ok=True)
+        fh = open(lock_file, "a+")
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
 
 
 def file_owner(path: str, db: Optional[Dict[str, Any]] = None) -> Optional[str]:
@@ -394,26 +444,28 @@ def _host_satisfies(dep: str, manager: Optional[str]) -> bool:
         if manager in ("pacman", "yay", "paru"):
             if not _which("pacman"):
                 return False
-            p = subprocess.run(["pacman", "-T", dep], capture_output=True, text=True)
+            p = subprocess.run(["pacman", "-T", dep], capture_output=True, text=True, timeout=20)
             return p.returncode == 0
         if manager in ("apt", "apt-get"):
             if not _which("dpkg-query"):
                 return False
             p = subprocess.run(
-                ["dpkg-query", "-W", "-f=${Status}", _dep_name(dep)], capture_output=True, text=True
+                ["dpkg-query", "-W", "-f=${Status}", _dep_name(dep)], capture_output=True, text=True,
+                timeout=20,
             )
             return p.returncode == 0 and "installed" in (p.stdout or "")
         if manager in ("dnf", "yum", "zypper"):
             if not _which("rpm"):
                 return False
             p = subprocess.run(
-                ["rpm", "-q", "--whatprovides", dep], capture_output=True, text=True
+                ["rpm", "-q", "--whatprovides", dep], capture_output=True, text=True,
+                timeout=20,
             )
             return p.returncode == 0
         if manager == "xbps-install":
             if not _which("xbps-query"):
                 return False
-            p = subprocess.run(["xbps-query", "-l"], capture_output=True, text=True)
+            p = subprocess.run(["xbps-query", "-l"], capture_output=True, text=True, timeout=20)
             if p.returncode != 0:
                 return False
             want = _dep_name(dep)
@@ -427,7 +479,7 @@ def _host_satisfies(dep: str, manager: Optional[str]) -> bool:
         if manager == "apk":
             if not _which("apk"):
                 return False
-            p = subprocess.run(["apk", "info", "-e", _dep_name(dep)], capture_output=True, text=True)
+            p = subprocess.run(["apk", "info", "-e", _dep_name(dep)], capture_output=True, text=True, timeout=20)
             return p.returncode == 0
     except Exception:
         return False
@@ -573,6 +625,7 @@ def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> 
                     ["rpm", "--root", root_real, "-qa", "--qf", "%{NAME}\\n"],
                     capture_output=True,
                     text=True,
+                    timeout=60,
                 )
                 if p.returncode != 0:
                     warn(f"rpm query under {root_real} failed; base-provides may be incomplete.")
@@ -592,6 +645,7 @@ def _installed_packages_under_root(root: str, manager: Optional[str] = None) -> 
                     ["xbps-query", "--rootdir", root_real, "-l"],
                     capture_output=True,
                     text=True,
+                    timeout=60,
                 )
                 if p.returncode != 0:
                     warn(f"xbps query under {root_real} failed; base-provides may be incomplete.")
@@ -630,7 +684,7 @@ def _host_installed_packages(
         if manager in ("pacman", "yay", "paru"):
             if not _which("pacman"):
                 return []
-            p = subprocess.run(["pacman", "-Qq"], capture_output=True, text=True)
+            p = subprocess.run(["pacman", "-Qq"], capture_output=True, text=True, timeout=30)
             names = (p.stdout or "").splitlines() if p.returncode == 0 else []
         elif manager in ("apt", "apt-get"):
             if not _which("dpkg-query"):
@@ -639,6 +693,7 @@ def _host_installed_packages(
                 ["dpkg-query", "-W", "-f=${db:Status-Status} ${Package}\\n"],
                 capture_output=True,
                 text=True,
+                timeout=30,
             )
             names = []
             if p.returncode == 0:
@@ -650,13 +705,14 @@ def _host_installed_packages(
             if not _which("rpm"):
                 return []
             p = subprocess.run(
-                ["rpm", "-qa", "--qf", "%{NAME}\\n"], capture_output=True, text=True
+                ["rpm", "-qa", "--qf", "%{NAME}\\n"], capture_output=True, text=True,
+                timeout=30,
             )
             names = (p.stdout or "").splitlines() if p.returncode == 0 else []
         elif manager == "xbps-install":
             if not _which("xbps-query"):
                 return []
-            p = subprocess.run(["xbps-query", "-l"], capture_output=True, text=True)
+            p = subprocess.run(["xbps-query", "-l"], capture_output=True, text=True, timeout=30)
             names = []
             if p.returncode == 0:
                 for line in (p.stdout or "").splitlines():
@@ -666,7 +722,7 @@ def _host_installed_packages(
         elif manager == "apk":
             if not _which("apk"):
                 return []
-            p = subprocess.run(["apk", "info"], capture_output=True, text=True)
+            p = subprocess.run(["apk", "info"], capture_output=True, text=True, timeout=30)
             names = []
             if p.returncode == 0:
                 for line in (p.stdout or "").splitlines():
@@ -773,11 +829,19 @@ def _run_scriptlet(
     if not body or not str(body).strip():
         return True
     script = "omni_scriptlet() {\n" + str(body).rstrip() + "\n}\nomni_scriptlet \"$@\"\n"
-    p = subprocess.run(
-        ["/bin/sh", "-c", script, f"omni-{name}", *(str(a) for a in (args or []))],
-        cwd=cwd or "/",
-        check=False,
-    )
+    try:
+        p = subprocess.run(
+            ["/bin/sh", "-c", script, f"omni-{name}", *(str(a) for a in (args or []))],
+            cwd=cwd or "/",
+            check=False,
+            timeout=600,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print(
+            f"[omni] Warning: Omni {name} scriptlet could not run: {e}.",
+            file=sys.stderr,
+        )
+        return False
     if p.returncode != 0:
         print(
             f"[omni] Warning: Omni {name} scriptlet exited with status {p.returncode}.",
@@ -990,6 +1054,26 @@ def install_omni_package(
     force: bool = False,
     execute_scriptlets: bool = False,
 ) -> List[str]:
+    """Install an Omni package under the database lock."""
+    db_file = _db_for_root(root, db)
+    with _db_lock(db_file):
+        return _install_omni_package_unlocked(
+            pkg_path,
+            root=root,
+            db=db,
+            force=force,
+            execute_scriptlets=execute_scriptlets,
+        )
+
+
+def _install_omni_package_unlocked(
+    pkg_path: str,
+    *,
+    root: str = "/",
+    db: Optional[str] = None,
+    force: bool = False,
+    execute_scriptlets: bool = False,
+) -> List[str]:
     """Extract an Omni package into ``root`` and record it in the database."""
     from .convert import _safe_extract_archive
 
@@ -1140,8 +1224,39 @@ def remove_omni_package(
     db: Optional[str] = None,
     execute_scriptlets: bool = False,
 ) -> List[str]:
+    """Remove an Omni package under the database lock."""
+    if db:
+        db_file = os.path.expanduser(db)
+    elif root is not None:
+        db_file = _db_for_root(root, None)
+    else:
+        db_file = db_path()
+    with _db_lock(db_file):
+        return _remove_omni_package_unlocked(
+            name,
+            root=root,
+            db=db,
+            execute_scriptlets=execute_scriptlets,
+            db_file=db_file,
+        )
+
+
+def _remove_omni_package_unlocked(
+    name: str,
+    *,
+    root: Optional[str] = None,
+    db: Optional[str] = None,
+    execute_scriptlets: bool = False,
+    db_file: Optional[str] = None,
+) -> List[str]:
     """Remove files owned by an Omni package and drop its database record."""
-    db_file = db or db_path()
+    if db_file is None:
+        if db:
+            db_file = os.path.expanduser(db)
+        elif root is not None:
+            db_file = _db_for_root(root, None)
+        else:
+            db_file = db_path()
     data = load_db(db_file)
     record = (data.get("packages") or {}).get(name)
     if record is None:

@@ -2579,7 +2579,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 "force": bool(getattr(args, "force", False)),
             })
         state = _upgrade.execute_upgrade(
-            root, plan, manifest, force=bool(getattr(args, "force", False))
+            root, plan, manifest, force=bool(getattr(args, "force", False)),
+            manifest_bytes=_raw,
         )
     except (ValueError, RuntimeError, OSError) as e:
         print(str(e))
@@ -2844,6 +2845,7 @@ def _is_source_repo_url(value: Optional[str]) -> bool:
 
 
 def _is_omnios_host(info=None) -> bool:
+    explicit = info is not None
     try:
         info = info or detect_system()
     except Exception:
@@ -2851,11 +2853,13 @@ def _is_omnios_host(info=None) -> bool:
     if info is not None and (
         getattr(info, "distro_family", "") == "omnios"
         or getattr(info, "primary_manager", "") == "omni"
+        or getattr(info, "os_id", "") == "omnios"
     ):
         return True
-    # Fall back to OmniOS install markers: a system installed from an OmniOS
-    # image has /etc/omni and the OmniOS package database even when its
-    # os-release does not set ID=omnios.
+    if explicit:
+        # Respect the caller's system info (tests and cross-host installs).
+        return False
+    # Fall back to OmniOS install markers only when no info was passed.
     try:
         from pathlib import Path as _P
 
@@ -2885,6 +2889,50 @@ def _omni_package_parent() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(_omni_pkg.__file__)))
 
 
+def _root_helper_package_path() -> Optional[str]:
+    """Return the package parent only when root can safely import from it.
+
+    The sudo helper runs Python as root and imports ``omni`` from this
+    directory. A user-writable checkout or user install must never be used
+    for that, because another process could change the code and gain root.
+    """
+    parent = os.path.realpath(_omni_package_parent())
+    cur = os.sep
+    for part in [p for p in parent.split(os.sep) if p]:
+        cur = os.path.join(cur, part)
+        try:
+            st = os.stat(cur)
+        except OSError:
+            return None
+        if st.st_uid != 0 or (st.st_mode & 0o022):
+            return None
+    pkg_dir = os.path.join(parent, "omni")
+    try:
+        entries = list(os.scandir(pkg_dir))
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            return None
+        if st.st_uid != 0 or (st.st_mode & 0o022):
+            return None
+    return parent
+
+
+def _require_root_helper_path() -> Optional[str]:
+    parent = _root_helper_package_path()
+    if parent is None:
+        print(
+            "omni: refusing to run the sudo helper: the omni package is not in a "
+            "root-owned, non-writable location. Install omni system-wide as root "
+            "and run that copy.",
+            file=sys.stderr,
+        )
+    return parent
+
+
 def _install_omni_native(
     pkg_path: str, *, root: str = "/", db: Optional[str] = None, force: bool = False
 ) -> int:
@@ -2912,6 +2960,9 @@ def _install_omni_native(
     if shutil.which("sudo") is None:
         print("Root privileges or sudo are needed to install an Omni package.")
         return 1
+    package_parent = _require_root_helper_path()
+    if package_parent is None:
+        return 1
     code = (
         "import sys\n"
         "sys.path.insert(0, sys.argv[4])\n"
@@ -2930,7 +2981,7 @@ def _install_omni_native(
             pkg_path,
             root,
             db or "",
-            _omni_package_parent(),
+            package_parent,
             "1" if force else "0",
         ]
     )
@@ -2978,6 +3029,9 @@ def _remove_omni_native_package(name: str) -> Optional[int]:
         if shutil.which("sudo") is None:
             print("Root privileges or sudo are needed to remove a system Omni package.")
             return 1
+        package_parent = _require_root_helper_path()
+        if package_parent is None:
+            return 1
         code = (
             "import sys\n"
             "sys.path.insert(0, sys.argv[4])\n"
@@ -2997,7 +3051,7 @@ def _remove_omni_native_package(name: str) -> Optional[int]:
                 name,
                 db_file,
                 "",
-                _omni_package_parent(),
+                package_parent,
             ]
         )
         if p.returncode == 4:
@@ -3221,7 +3275,8 @@ try:
             repo_url=payload["repo_url"], force=payload.get("force", False),
         )
         state = upgrade.execute_upgrade(
-            root, plan, manifest, force=payload.get("force", False)
+            root, plan, manifest, force=payload.get("force", False),
+            manifest_bytes=_raw,
         )
         print(f"Upgraded to OmniOS generation {state['generation']} ({state['omnios_commit']}).")
         if plan.reboot_reasons:
@@ -3254,6 +3309,9 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
     if shutil.which("sudo") is None:
         print("Root privileges or sudo are needed to change the OmniOS system.")
         return 1
+    package_parent = _require_root_helper_path()
+    if package_parent is None:
+        return 1
     # Forward strict verification flags across sudo (which strips env vars).
     # Never forward OMNI_ALLOW_UNSIGNED_REPOS or user-writable pkginfo cache paths.
     strict_env = {
@@ -3271,7 +3329,7 @@ def _run_omnios_privileged(action: str, payload: dict[str, Any]) -> int:
             _OMNIOS_PRIVILEGED_CODE,
             json.dumps(payload),
             action,
-            _omni_package_parent(),
+            package_parent,
         ]
     )
     return proc.returncode
