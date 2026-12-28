@@ -12,7 +12,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
 from .backend import is_installed, local_package_exists, local_package_info, search_native
@@ -2900,6 +2900,14 @@ def _install_omni_native(
             print(f"Omni-native install failed: {e}")
             return 1
         print(f"Installed {len(files)} file(s) with the Omni-native database.")
+        _verify_installed_libraries(
+            package_paths=[str(pkg_path)],
+            root=root,
+            package_format="omni-native",
+            install_fn=lambda paths: _install_omni_native(
+                paths[0], root=root, db=db, force=force
+            ),
+        )
         return 0
     if shutil.which("sudo") is None:
         print("Root privileges or sudo are needed to install an Omni package.")
@@ -2926,6 +2934,15 @@ def _install_omni_native(
             "1" if force else "0",
         ]
     )
+    if p.returncode == 0:
+        _verify_installed_libraries(
+            package_paths=[str(pkg_path)],
+            root=root,
+            package_format="omni-native",
+            install_fn=lambda paths: _install_omni_native(
+                paths[0], root=root, db=db, force=force
+            ),
+        )
     return p.returncode
 
 
@@ -3008,6 +3025,68 @@ def _confirm_omnios_install(
 def _omnios_needs_root(root: Optional[str]) -> bool:
     """True when an OmniOS package change must run as root on the live system."""
     return str(root or "/").strip() in ("", "/") and os.geteuid() != 0
+
+
+def _verify_installed_libraries(
+    package_paths: Sequence[str] = (),
+    *,
+    installed_names: Sequence[str] = (),
+    root: Optional[str] = "/",
+    package_format: str = "omnios",
+    install_fn: Optional[Any] = None,
+) -> None:
+    """Soft launch newly installed binaries and auto-fix missing libraries."""
+    if os.environ.get("OMNI_SKIP_LAUNCH_CHECK"):
+        return
+    from . import sonamefix
+
+    root_path = root or "/"
+
+    def default_install(paths: List[str]) -> int:
+        rc = 0
+        for path in paths:
+            rc = _omnios_install_local_command(path, root=root_path, force=False)
+            if rc != 0:
+                break
+        return rc
+
+    install = install_fn or default_install
+    try:
+        seen: set = set()
+        for pkg in package_paths:
+            text = str(pkg or "")
+            if not text or text in seen or not os.path.isfile(text):
+                continue
+            seen.add(text)
+            sonamefix.verify_and_repair_package(
+                text,
+                root=root_path,
+                install_fn=install,
+                package_format=package_format,
+            )
+        if installed_names:
+            from pathlib import Path as _P
+            from . import omnios
+
+            db = omnios.load_db(_P(root_path))
+            files: List[str] = []
+            for name in installed_names:
+                entry = db.get(name)
+                if isinstance(entry, dict):
+                    files.extend(entry.get("files") or [])
+            if files:
+                sonamefix.verify_and_repair_package(
+                    None,
+                    files=files,
+                    root=root_path,
+                    install_fn=install,
+                    package_format=package_format,
+                )
+    except Exception as e:
+        print(
+            f"[omni] Warning: post-install library check failed: {e}",
+            file=sys.stderr,
+        )
 
 
 _OMNIOS_PRIVILEGED_CODE = r'''
@@ -3154,20 +3233,24 @@ def _omnios_install_command(
             payload["expected_versions"] = dict(expected_versions)
         if expected_hashes:
             payload["expected_hashes"] = dict(expected_hashes)
-        return _run_omnios_privileged("packages", payload)
-    from pathlib import Path as _P
-    from . import omnios
+        rc = _run_omnios_privileged("packages", payload)
+    else:
+        from pathlib import Path as _P
+        from . import omnios
 
-    try:
-        return omnios.install_packages(
-            list(names), root=_P(root or "/"), dry_run=dry_run, force=force,
-            expected_versions=expected_versions,
-            expected_hashes=expected_hashes,
-            allow_replace=allow_replace, allow_base=allow_base,
-        )
-    except (ValueError, RuntimeError, OSError) as e:
-        print(str(e))
-        return 1
+        try:
+            rc = omnios.install_packages(
+                list(names), root=_P(root or "/"), dry_run=dry_run, force=force,
+                expected_versions=expected_versions,
+                expected_hashes=expected_hashes,
+                allow_replace=allow_replace, allow_base=allow_base,
+            )
+        except (ValueError, RuntimeError, OSError) as e:
+            print(str(e))
+            rc = 1
+    if rc == 0 and not dry_run:
+        _verify_installed_libraries(installed_names=list(names), root=root)
+    return rc
 
 
 def _omnios_install_local_command(
@@ -3176,22 +3259,26 @@ def _omnios_install_local_command(
 ) -> int:
     """Install one .omni file, using sudo when the live root needs it."""
     if not dry_run and _omnios_needs_root(root):
-        return _run_omnios_privileged(
+        rc = _run_omnios_privileged(
             "local",
             {"path": str(pkg_path), "root": root or "/", "dry_run": dry_run,
              "force": force, "allow_base": allow_base},
         )
-    from pathlib import Path as _P
-    from . import omnios
+    else:
+        from pathlib import Path as _P
+        from . import omnios
 
-    try:
-        return omnios.install_local_package(
-            _P(pkg_path), root=_P(root or "/"), dry_run=dry_run, force=force,
-            allow_base=allow_base,
-        )
-    except (ValueError, RuntimeError, OSError) as e:
-        print(str(e))
-        return 1
+        try:
+            rc = omnios.install_local_package(
+                _P(pkg_path), root=_P(root or "/"), dry_run=dry_run, force=force,
+                allow_base=allow_base,
+            )
+        except (ValueError, RuntimeError, OSError) as e:
+            print(str(e))
+            rc = 1
+    if rc == 0 and not dry_run:
+        _verify_installed_libraries(package_paths=[str(pkg_path)], root=root)
+    return rc
 
 
 def _omnios_install_local_files_command(
@@ -3202,7 +3289,7 @@ def _omnios_install_local_files_command(
     """Install several .omni files in order, using sudo when the live root needs it."""
     paths = [str(p) for p in pkg_paths]
     if not dry_run and _omnios_needs_root(root):
-        return _run_omnios_privileged(
+        rc = _run_omnios_privileged(
             "locals",
             {
                 "paths": paths, "root": root or "/", "dry_run": dry_run,
@@ -3210,18 +3297,22 @@ def _omnios_install_local_files_command(
                 "allow_base": allow_base,
             },
         )
-    from pathlib import Path as _P
-    from . import omnios
+    else:
+        from pathlib import Path as _P
+        from . import omnios
 
-    try:
-        return omnios.install_local_packages(
-            [_P(p) for p in paths], root=_P(root or "/"), dry_run=dry_run,
-            force=force, allow_missing_deps=allow_missing_deps,
-            allow_base=allow_base,
-        )
-    except (ValueError, RuntimeError, OSError) as e:
-        print(str(e))
-        return 1
+        try:
+            rc = omnios.install_local_packages(
+                [_P(p) for p in paths], root=_P(root or "/"), dry_run=dry_run,
+                force=force, allow_missing_deps=allow_missing_deps,
+                allow_base=allow_base,
+            )
+        except (ValueError, RuntimeError, OSError) as e:
+            print(str(e))
+            rc = 1
+    if rc == 0 and not dry_run:
+        _verify_installed_libraries(package_paths=paths, root=root)
+    return rc
 
 
 def _omnios_remove_command(

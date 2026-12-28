@@ -1,0 +1,579 @@
+"""Find and repair missing shared libraries after installing a package.
+
+A converted foreign package can install cleanly but fail to start when one
+of its ELF NEEDED sonames is not provided by the host (for example a newer
+``libxml2.so.16`` when OmniOS ships ``libxml2.so.2``). This module detects
+those sonames, captures the loader error with a short soft launch, fetches a
+provider package from another distro repo, and installs a small side-by-side
+compatibility package that contains only the missing shared library files.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from . import omnios
+
+_LOADER_ERROR_RE = re.compile(
+    r"error while loading shared libraries:\s*([^:\s]+):\s*"
+    r"cannot open shared object file",
+    re.IGNORECASE,
+)
+
+_LIB_DIRS = ("usr/lib", "usr/lib64", "lib", "lib64", "usr/local/lib")
+_BIN_PREFIXES = ("usr/bin/", "bin/", "usr/sbin/", "sbin/", "usr/local/bin/")
+
+_LDCONFIG_CACHE: Optional[set] = None
+
+
+def _find_ldconfig() -> Optional[str]:
+    found = shutil.which("ldconfig")
+    if found:
+        return found
+    for cand in ("/sbin/ldconfig", "/usr/sbin/ldconfig"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _ldconfig_sonames() -> set:
+    global _LDCONFIG_CACHE
+    if _LDCONFIG_CACHE is not None:
+        return _LDCONFIG_CACHE
+    names: set = set()
+    tool = _find_ldconfig()
+    if tool:
+        try:
+            out = subprocess.run(
+                [tool, "-p"], capture_output=True, text=True, timeout=30, check=False
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or "=>" not in line:
+                continue
+            token = line.split("=>", 1)[0].strip().split()[0]
+            if token:
+                names.add(token)
+    _LDCONFIG_CACHE = names
+    return names
+
+
+def soname_present(soname: str, root: object = "/") -> bool:
+    """True when the target root (or live loader cache) can resolve soname."""
+    if not soname:
+        return False
+    root_path = Path(str(root or "/"))
+    for rel in _LIB_DIRS:
+        cand = root_path / rel / soname
+        if cand.is_symlink() or cand.exists():
+            return True
+    if root_path.resolve() == Path("/").resolve():
+        return soname in _ldconfig_sonames()
+    return False
+
+
+def missing_from_loader_error(stderr: str) -> List[str]:
+    """Extract missing soname names from a dynamic-loader error message."""
+    found: List[str] = []
+    for match in _LOADER_ERROR_RE.finditer(stderr or ""):
+        name = match.group(1).strip()
+        if name and name not in found:
+            found.append(name)
+    return found
+
+
+def missing_sonames_for_files(files: Iterable[object], root: object = "/") -> List[str]:
+    """Return DT_NEEDED sonames of ELF files that the target root lacks."""
+    from .convert import _elf_needed_sonames
+
+    missing: List[str] = []
+    provided: set = set()
+    needed: List[str] = []
+    for path_obj in files:
+        path = str(path_obj)
+        try:
+            if not os.path.isfile(path):
+                continue
+        except OSError:
+            continue
+        shlibs = _elf_needed_sonames(path)
+        if not shlibs:
+            continue
+        from .convert import _elf_soname
+
+        own = _elf_soname(path)
+        if own:
+            provided.add(own)
+        for soname in shlibs:
+            if soname not in needed:
+                needed.append(soname)
+    for soname in needed:
+        if soname in provided or soname_present(soname, root):
+            continue
+        missing.append(soname)
+    return missing
+
+
+def package_members(pkg_path: object) -> List[Tuple[str, bool]]:
+    """Return (relative path, is_executable_path) for payload files in .omni."""
+    result: List[Tuple[str, bool]] = []
+    with omnios._tar_open(Path(str(pkg_path))) as tf:
+        for member in tf.getmembers():
+            if member.isdir() or member.name.lstrip("./") in (
+                ".PKGINFO", ".INSTALL"
+            ):
+                continue
+            rel = omnios._norm(member.name)
+            if not rel or rel in (".PKGINFO", ".INSTALL"):
+                continue
+            result.append((rel, rel.startswith(_BIN_PREFIXES)))
+    return result
+
+
+def launch_targets_from_files(
+    files: Iterable[object], root: object = "/", limit: int = 5
+) -> List[Path]:
+    """Return installed executable paths from relative path list (max limit)."""
+    root_path = Path(str(root or "/"))
+    targets: List[Path] = []
+    for path_obj in files:
+        rel = omnios._norm(str(path_obj))
+        if not rel or not rel.startswith(_BIN_PREFIXES):
+            continue
+        if rel.endswith("/"):
+            continue
+        dest = root_path / rel
+        if not dest.exists() or not os.access(dest, os.X_OK):
+            continue
+        try:
+            with open(dest, "rb") as fh:
+                magic = fh.read(4)
+        except OSError:
+            continue
+        if magic != b"\x7fELF":
+            continue
+        targets.append(dest)
+        if len(targets) >= limit:
+            break
+    return targets
+
+
+def package_launch_targets(pkg_path: object, root: object = "/", limit: int = 5) -> List[Path]:
+    """Return installed executable paths from a package payload (max limit)."""
+    rels = [rel for rel, is_bin in package_members(pkg_path) if is_bin]
+    return launch_targets_from_files(rels, root, limit=limit)
+
+
+def soft_launch_error(
+    binary: Path,
+    *,
+    arg: str = "--version",
+    timeout: float = 2.5,
+) -> Dict[str, object]:
+    """Start a binary briefly, capture loader errors, then stop it.
+
+    The binary is started with ``--version`` so that GUI apps do not stay
+    open. A missing shared library fails in the ELF loader before the app
+    runs. A timeout means the loader accepted the binary.
+    """
+    timed_out = False
+    stderr = ""
+    returncode: Optional[int] = None
+    try:
+        proc = subprocess.Popen(
+            [str(binary), arg],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return {
+            "returncode": None,
+            "stderr": str(exc),
+            "missing": [],
+            "timed_out": False,
+            "error": str(exc),
+        }
+    try:
+        _out, stderr = proc.communicate(timeout=timeout)
+        returncode = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            _out, stderr = proc.communicate(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                _out, stderr = proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                stderr = ""
+    return {
+        "returncode": returncode,
+        "stderr": stderr,
+        "missing": missing_from_loader_error(stderr),
+        "timed_out": timed_out,
+    }
+
+
+def _compat_name(soname: str) -> str:
+    libbase = soname.split(".so", 1)[0].strip().lower()
+    majors = re.findall(r"\.so\.(\d+)", soname)
+    suffix = f"-soname{majors[0]}" if majors else "-compat"
+    name = f"{libbase}{suffix}"
+    name = re.sub(r"[^A-Za-z0-9@._+-]+", "-", name).strip("-")
+    return name or "soname-compat"
+
+
+def _provider_candidates(soname: str) -> List[str]:
+    libbase = soname.split(".so", 1)[0].strip()
+    candidates: List[str] = []
+
+    def add(name: str) -> None:
+        text = (name or "").strip()
+        if text and text not in candidates:
+            candidates.append(text)
+
+    add(libbase)
+    try:
+        from . import convert
+
+        # Soname map helpers use lower-case libbase keys.
+        for mapping_name in ("SONAME_TO_VOID_DEP", "_RPM_SONAME_DEP"):
+            mapping = getattr(convert, mapping_name, None)
+            if isinstance(mapping, dict):
+                mapped = mapping.get(libbase.lower()) or mapping.get(libbase)
+                if isinstance(mapped, str):
+                    add(mapped)
+        for mapping_name in ("ARCH_TO_DEB_DEP", "ARCH_TO_RPM_DEP"):
+            mapping = getattr(convert, mapping_name, None)
+            if isinstance(mapping, dict):
+                mapped = mapping.get(libbase.lower()) or mapping.get(libbase)
+                if isinstance(mapped, str):
+                    add(mapped)
+    except Exception:
+        pass
+    return candidates
+
+
+def _fetch_provider(soname: str, dl_dir: str) -> Optional[str]:
+    """Fetch a foreign package whose name likely provides soname."""
+    from .convert import (
+        fetch_arch_package_by_name,
+        fetch_debian_package_by_name,
+        fetch_fedora_package_by_name,
+        fetch_xbps_package_by_name,
+    )
+
+    os.makedirs(dl_dir, exist_ok=True)
+    fetchers = (
+        fetch_arch_package_by_name,
+        fetch_debian_package_by_name,
+        fetch_fedora_package_by_name,
+        fetch_xbps_package_by_name,
+    )
+    for name in _provider_candidates(soname):
+        for fetcher in fetchers:
+            try:
+                fetched = fetcher(name, out_dir=dl_dir)
+            except Exception:
+                fetched = None
+            if fetched:
+                path = fetched[0] if isinstance(fetched, (tuple, list)) else fetched
+                if path:
+                    return str(path)
+    return None
+
+
+def _library_family_members(pkg_path: str, soname: str) -> Dict[str, Tuple[str, object]]:
+    """Map staged basename -> (kind, value) for members of soname's family."""
+    found: Dict[str, Tuple[str, object]] = {}
+    with omnios._tar_open(Path(pkg_path)) as tf:
+        for member in tf.getmembers():
+            if member.isdir():
+                continue
+            rel = omnios._norm(member.name)
+            if not rel.startswith(
+                ("usr/lib/", "usr/lib64/", "lib/", "lib64/", "usr/local/lib/")
+            ):
+                continue
+            base = rel.rsplit("/", 1)[-1]
+            if not base:
+                continue
+            if base != soname and not base.startswith(soname + "."):
+                continue
+            if base in found:
+                continue
+            if member.issym():
+                target = os.path.basename(member.linkname.rstrip("/"))
+                found[base] = ("symlink", target)
+            elif member.isfile():
+                fh = tf.extractfile(member)
+                if fh is None:
+                    continue
+                found[base] = ("file", fh.read())
+    return found
+
+
+def build_compat_package(
+    source_pkg: str,
+    soname: str,
+    out_dir: str,
+    *,
+    package_format: str = "omnios",
+) -> Optional[str]:
+    """Build a small .omni containing only soname's library files.
+
+    ``package_format`` is ``omnios`` (`.PKGINFO`) or ``omni-native``
+    (`.omni-meta.json`).
+    """
+    converted = None
+    try:
+        from .convert import convert_to_omni, convert_to_omnios
+
+        if package_format == "omni-native":
+            res = convert_to_omni(source_pkg, out_dir=out_dir)
+        else:
+            res = convert_to_omnios(source_pkg, out_dir=out_dir)
+        if not res.ok or not res.target_package:
+            return None
+        converted = str(res.target_package)
+        members = _library_family_members(converted, soname)
+        if not members:
+            return None
+        if package_format == "omni-native":
+            from . import native
+
+            meta = native.read_omni_package(converted) or {}
+            provider_name = str(meta.get("name") or "package")
+            version = str(meta.get("version") or "1.0")
+            arch = str(meta.get("arch") or "any")
+        else:
+            info = omnios.read_pkginfo(Path(converted)) or {}
+            provider_name = str(info.get("pkgname") or "package")
+            version = str(info.get("pkgver") or "1.0")
+            arch = str(info.get("arch") or "x86_64")
+        with tempfile.TemporaryDirectory(prefix="omni-soname-stage-") as td:
+            stage = Path(td) / "stage"
+            libdir = stage / "usr" / "lib"
+            libdir.mkdir(parents=True, exist_ok=True)
+            for base, (kind, value) in sorted(members.items()):
+                dest = libdir / base
+                if kind == "symlink":
+                    os.symlink(str(value), dest)
+                else:
+                    dest.write_bytes(bytes(value))
+                    try:
+                        os.chmod(dest, 0o755)
+                    except OSError:
+                        pass
+            # If the archive omitted the SONAME symlink, add it when a real
+            # member carries the requested DT_SONAME.
+            soname_path = libdir / soname
+            if not soname_path.exists() and not soname_path.is_symlink():
+                from .convert import _elf_soname
+
+                for base, (kind, _value) in sorted(members.items()):
+                    if kind != "file" or base == soname:
+                        continue
+                    cand = libdir / base
+                    if _elf_soname(str(cand)) == soname:
+                        os.symlink(base, soname_path)
+                        break
+            if not soname_path.exists() and not soname_path.is_symlink():
+                return None
+            compat_name = _compat_name(soname)
+            if package_format == "omni-native":
+                from . import native
+
+                return native.build_omni_package(
+                    str(stage),
+                    out_dir,
+                    name=compat_name,
+                    version=version,
+                    arch=arch,
+                    source={
+                        "kind": "soname-compat",
+                        "provider": provider_name,
+                        "soname": soname,
+                    },
+                )
+            return omnios.build_omnios_package(
+                stage,
+                Path(out_dir),
+                name=compat_name,
+                version=version,
+                arch=arch,
+                description=(
+                    f"Side-by-side shared library {soname} "
+                    f"(from {provider_name} {version})"
+                ),
+            )
+    except Exception:
+        return None
+
+
+def repair_missing_sonames(
+    sonames: Sequence[str],
+    *,
+    root: object = "/",
+    install_fn: Callable[[List[str]], int],
+    work_dir: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    package_format: str = "omnios",
+    log: Callable[[str], None] = print,
+) -> Tuple[List[str], List[str]]:
+    """Fetch, build and install compatibility packages for missing sonames.
+
+    Returns (fixed, unresolved). ``install_fn`` receives a list of .omni paths
+    and must return 0 on success.
+    """
+    fixed: List[str] = []
+    unresolved: List[str] = []
+    if work_dir is None:
+        work_dir = tempfile.mkdtemp(prefix="omni-soname-fix-")
+    if cache_dir is None:
+        cache_dir = os.path.expanduser("~/.cache/omnipkg/omnios-deps")
+    for soname in sonames:
+        if soname_present(soname, root):
+            fixed.append(soname)
+            continue
+        log(f"[omni] Trying to find a provider for missing {soname}...")
+        source = _fetch_provider(soname, cache_dir)
+        if not source:
+            log(f"[omni] Warning: no package provider found for {soname}.")
+            unresolved.append(soname)
+            continue
+        compat = build_compat_package(
+            source, soname, work_dir, package_format=package_format
+        )
+        if not compat:
+            log(f"[omni] Warning: provider package has no {soname} library.")
+            unresolved.append(soname)
+            continue
+        if install_fn([compat]) != 0:
+            log(f"[omni] Warning: could not install {soname} compatibility package.")
+            unresolved.append(soname)
+            continue
+        global _LDCONFIG_CACHE
+        _LDCONFIG_CACHE = None
+        if soname_present(soname, root):
+            fixed.append(soname)
+            log(
+                f"[omni] Installed missing library {soname} "
+                f"({os.path.basename(compat)})."
+            )
+        else:
+            log(f"[omni] Warning: installed provider, but {soname} is still missing.")
+            unresolved.append(soname)
+    return fixed, unresolved
+
+
+def verify_and_repair_package(
+    pkg_path: object = None,
+    *,
+    files: Optional[Iterable[object]] = None,
+    root: object = "/",
+    install_fn: Callable[[List[str]], int],
+    work_dir: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    package_format: str = "omnios",
+    log: Callable[[str], None] = print,
+    soft_launch: bool = True,
+    timeout: float = 2.5,
+) -> Dict[str, object]:
+    """Check a freshly installed package for missing sonames and repair them.
+
+    Give either ``pkg_path`` (a package archive) or ``files`` (installed
+    relative paths from the package database).
+    """
+    result: Dict[str, object] = {
+        "missing": [],
+        "fixed": [],
+        "unresolved": [],
+        "launches": [],
+    }
+    if files is not None:
+        targets = launch_targets_from_files(files, root)
+    elif pkg_path is not None:
+        targets = package_launch_targets(pkg_path, root)
+    else:
+        targets = []
+    if not targets:
+        return result
+    live_root = Path(str(root or "/")).resolve() == Path("/").resolve()
+    missing: List[str] = []
+    launch_results = []
+    if not live_root:
+        for target in targets:
+            for soname in missing_sonames_for_files([target], root):
+                if soname not in missing:
+                    missing.append(soname)
+    elif soft_launch and not os.environ.get("OMNI_SKIP_LAUNCH_CHECK"):
+        for target in targets:
+            pre_missing = missing_sonames_for_files([target], root)
+            launch = soft_launch_error(target, timeout=timeout)
+            launch_results.append(
+                {
+                    "binary": str(target),
+                    "returncode": launch.get("returncode"),
+                    "timed_out": launch.get("timed_out"),
+                    "missing": launch.get("missing") or pre_missing,
+                    "stderr": str(launch.get("stderr") or "").strip(),
+                }
+            )
+            for soname in list(pre_missing) + list(launch.get("missing") or []):
+                if soname not in missing:
+                    missing.append(soname)
+            if launch.get("missing"):
+                first_line = str(launch.get("stderr") or "").strip().splitlines()
+                detail = first_line[-1] if first_line else ""
+                log(f"[omni] Soft launch of {target} failed: {detail}")
+    else:
+        # No launch possible/desired (non-live root or disabled): use ELF scan.
+        for target in targets:
+            for soname in missing_sonames_for_files([target], root):
+                if soname not in missing:
+                    missing.append(soname)
+    result["launches"] = launch_results
+    result["missing"] = missing
+    if not missing:
+        return result
+    fixed, unresolved = repair_missing_sonames(
+        missing,
+        root=root,
+        install_fn=install_fn,
+        work_dir=work_dir,
+        cache_dir=cache_dir,
+        package_format=package_format,
+        log=log,
+    )
+    result["fixed"] = fixed
+    result["unresolved"] = unresolved
+    if unresolved:
+        log(
+            "[omni] Warning: missing libraries remain: "
+            + ", ".join(unresolved)
+        )
+    return result
