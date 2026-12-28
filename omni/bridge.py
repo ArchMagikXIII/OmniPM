@@ -36,6 +36,34 @@ def _which(name: str) -> bool:
     return shutil.which(name) is not None
 
 
+def _path_within_roots(path: str, roots: List[str]) -> bool:
+    """True when ``path`` is an absolute path that resolves inside a root."""
+    if not path or not os.path.isabs(path):
+        return False
+    try:
+        real_path = os.path.realpath(path)
+        for root in roots:
+            if not root:
+                continue
+            real_root = os.path.realpath(root)
+            try:
+                if os.path.commonpath([real_root, real_path]) == real_root:
+                    return True
+            except ValueError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def _quick_run(cmd: List[str], timeout: int = 30):
+    """Run a short query command; return None on timeout or launch error."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _detect_manager() -> Optional[str]:
     for m in ("pacman", "apt", "dnf", "xbps-install"):
         if _which(m):
@@ -640,13 +668,16 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
         }
         query_tools = {"deb": "dpkg-query", "rpm": "rpm", "xbps": "xbps-query"}
         if pkg_name and _which(query_tools[entry_target]):
-            q = subprocess.run(queries[entry_target], capture_output=True, text=True)
-            if q.returncode == 0:
+            q = _quick_run(queries[entry_target], timeout=30)
+            if q is not None and q.returncode == 0:
                 rm_cmd = removers[entry_target]
                 if shutil.which("sudo"):
                     rm_cmd = ["sudo"] + rm_cmd
                 print(f"[omni] Removing {entry_target} package: {pkg_name}")
-                p = subprocess.run(rm_cmd)
+                try:
+                    p = subprocess.run(rm_cmd, timeout=300)
+                except (OSError, subprocess.SubprocessError) as e:
+                    return False, f"{removers[entry_target][0]} failed for '{pkg_name}': {e}"
                 if p.returncode != 0:
                     return False, f"{removers[entry_target][0]} failed for '{pkg_name}' (exit {p.returncode})."
                 new_installs = [e for e in installs if e is not target]
@@ -668,10 +699,16 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
 
     pacman_name = str(target.get("pacman_name") or "")
     if target.get("type") == "converted" and pacman_name and _which("pacman"):
-        q = subprocess.run(["pacman", "-Q", pacman_name], capture_output=True, text=True)
-        if q.returncode == 0:
+        q = _quick_run(["pacman", "-Q", pacman_name], timeout=30)
+        if q is not None and q.returncode == 0:
             print(f"[omni] Removing pacman package: {pacman_name}")
-            p = subprocess.run(["sudo", "pacman", "-R", "--noconfirm", pacman_name])
+            try:
+                p = subprocess.run(
+                    ["sudo", "pacman", "-R", "--noconfirm", pacman_name],
+                    timeout=600,
+                )
+            except (OSError, subprocess.SubprocessError) as e:
+                return False, f"pacman -R failed for '{pacman_name}': {e}"
             if p.returncode != 0:
                 return False, f"pacman -R failed for '{pacman_name}' (exit {p.returncode})."
             new_installs = [e for e in installs if e is not target]
@@ -698,7 +735,17 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
     project = str(target.get("project") or "")
     prefix = str(target.get("install_prefix") or os.path.expanduser("~/.local"))
     build_dir = str(target.get("build_dir") or "")
+    # Never allow the filesystem root itself as a deletion root, even when a
+    # record claims install_prefix="/".
+    allowed_roots = [r for r in (prefix, "/usr/local") if r and r != "/"]
     removed = []
+
+    def _sudo_rm(path: str, recursive: bool = False) -> None:
+        cmd = ["sudo", "rm"] + (["-rf"] if recursive else ["-f"]) + [path]
+        try:
+            subprocess.run(cmd, check=False, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     # recorded installed files (preferred)
     recorded = target.get("installed_files")
@@ -707,6 +754,13 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
             if not isinstance(p, str) or not p.strip():
                 continue
             p = p.strip()
+            if not _path_within_roots(p, allowed_roots):
+                print(
+                    f"[omni] Warning: refusing to delete recorded path outside "
+                    f"the install prefix: {p}",
+                    file=sys.stderr,
+                )
+                continue
             if not os.path.exists(p) and not os.path.islink(p):
                 continue
             try:
@@ -716,7 +770,7 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
                     else:
                         os.remove(p)
                 else:
-                    subprocess.run(["sudo", "rm", "-rf", p], check=False)
+                    _sudo_rm(p, recursive=True)
                 removed.append(p)
             except Exception:
                 pass
@@ -727,12 +781,21 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
         try:
             for line in open(manifest, "r", encoding="utf-8", errors="ignore"):
                 p = line.strip()
-                if p and (os.path.exists(p) or os.path.islink(p)) and p not in removed:
+                if not p or p in removed:
+                    continue
+                if not _path_within_roots(p, allowed_roots):
+                    print(
+                        f"[omni] Warning: refusing to delete manifest path outside "
+                        f"the install prefix: {p}",
+                        file=sys.stderr,
+                    )
+                    continue
+                if os.path.exists(p) or os.path.islink(p):
                     try:
                         if os.access(p, os.W_OK):
                             os.remove(p)
                         else:
-                            subprocess.run(["sudo", "rm", "-f", p], check=False)
+                            _sudo_rm(p)
                         removed.append(p)
                     except Exception:
                         pass
@@ -740,17 +803,25 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
             pass
 
     # best-effort common binary removal fallback
-    for bindir in (os.path.join(prefix, "bin"), "/usr/local/bin"):
-        cand = os.path.join(bindir, project)
-        if (os.path.exists(cand) or os.path.islink(cand)) and cand not in removed:
-            try:
-                if os.access(cand, os.W_OK):
-                    os.remove(cand)
-                else:
-                    subprocess.run(["sudo", "rm", "-f", cand], check=False)
-                removed.append(cand)
-            except Exception:
-                pass
+    safe_project = (
+        bool(project)
+        and os.path.basename(project) == project
+        and project not in (".", "..")
+    )
+    if safe_project:
+        for bindir in (os.path.join(prefix, "bin"), "/usr/local/bin"):
+            cand = os.path.join(bindir, project)
+            if not _path_within_roots(cand, [bindir]):
+                continue
+            if (os.path.exists(cand) or os.path.islink(cand)) and cand not in removed:
+                try:
+                    if os.access(cand, os.W_OK):
+                        os.remove(cand)
+                    else:
+                        _sudo_rm(cand)
+                    removed.append(cand)
+                except Exception:
+                    pass
 
     # remove build dir
     if build_dir and os.path.exists(build_dir):

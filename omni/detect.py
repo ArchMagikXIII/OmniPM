@@ -127,7 +127,7 @@ def detect_system() -> SystemInfo:
                 )
             ):
                 family = "omnios"
-                if "omni" not in managers:
+                if "omni" not in managers and shutil.which("omni"):
                     managers.append("omni")
         except OSError:
             pass

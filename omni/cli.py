@@ -2805,7 +2805,9 @@ def _pacman_file_list(pkgname: str) -> List[str]:
     if not pkgname or shutil.which("pacman") is None:
         return []
     try:
-        p = subprocess.run(["pacman", "-Ql", pkgname], capture_output=True, text=True)
+        p = subprocess.run(
+            ["pacman", "-Ql", pkgname], capture_output=True, text=True, timeout=30
+        )
     except Exception:
         return []
     files: List[str] = []
@@ -4599,6 +4601,10 @@ def cmd_remove(args: argparse.Namespace) -> int:
                 )
         except Exception:
             pass
+
+    if getattr(args, "dry_run", False):
+        print(f"Dry run: would remove {target or 'recent'} (no changes made).")
+        return 0
 
     native_rc: Optional[int] = None
     if target and not recent:

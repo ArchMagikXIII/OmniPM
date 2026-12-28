@@ -25,6 +25,7 @@ from __future__ import annotations
 import atexit
 import email.utils
 import fcntl
+import time
 import functools
 import hashlib
 import json
@@ -1030,6 +1031,33 @@ def _save_verified_index(cache: Path, index_bytes: bytes, sig_name: str,
 _META_NAME = ".meta.json"
 
 
+def _lock_timeout_seconds() -> float:
+    raw = os.environ.get("OMNI_DB_LOCK_TIMEOUT", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if value >= 0:
+                return value
+        except ValueError:
+            pass
+    return 60.0
+
+
+def _save_unsigned_index(cache: Path, index_bytes: bytes) -> None:
+    """Save an unsigned index (explicitly allowed repo) for metadata binding."""
+    idx_file = cache / ".index.txt"
+    idx_tmp = cache / ".index.txt.part"
+    idx_tmp.write_bytes(index_bytes)
+    os.replace(idx_tmp, idx_file)
+    for old_sig in _SIG_NAMES:
+        p = cache / f".{old_sig}"
+        if p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
 def _meta_index_sha256(cache: Path) -> str:
     """SHA256 of the saved signed index in a repo cache ("" when absent)."""
     idx = Path(cache) / ".index.txt"
@@ -1376,8 +1404,12 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
         )
         if lazy:
             try:
-                _save_verified_index(cache, index_bytes, sig_name or "", sig_bytes or b"") \
-                    if sig_name and sig_bytes is not None else None
+                if sig_name and sig_bytes is not None:
+                    _save_verified_index(cache, index_bytes, sig_name, sig_bytes)
+                else:
+                    # Explicitly allowed unsigned repo: keep the index so the
+                    # cached metadata is bound to the exact index lines.
+                    _save_unsigned_index(cache, index_bytes)
             except OSError:
                 pass
             try:
@@ -1693,7 +1725,18 @@ def _db_lock(root: Path) -> Iterator[None]:
         yield
         return
     try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        deadline = time.monotonic() + _lock_timeout_seconds()
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "omni: timed out waiting for the package database lock "
+                        f"{lock_file}; is another omni process running?"
+                    )
+                time.sleep(0.05)
         yield
     finally:
         try:

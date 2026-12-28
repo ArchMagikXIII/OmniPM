@@ -11,6 +11,7 @@ When a host has no native package manager, ``install_mode`` returns
 from __future__ import annotations
 
 import fcntl
+import time
 import hashlib
 import json
 import os
@@ -341,6 +342,18 @@ def save_db(db: Dict[str, Any], path: Optional[str] = None) -> None:
         raise
 
 
+def _lock_timeout_seconds() -> float:
+    raw = os.environ.get("OMNI_DB_LOCK_TIMEOUT", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if value >= 0:
+                return value
+        except ValueError:
+            pass
+    return 60.0
+
+
 @contextmanager
 def _db_lock(path: str) -> Iterator[None]:
     """Serialize package DB changes for one database across processes."""
@@ -352,7 +365,18 @@ def _db_lock(path: str) -> Iterator[None]:
         yield
         return
     try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        deadline = time.monotonic() + _lock_timeout_seconds()
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "omni: timed out waiting for the package database lock "
+                        f"{lock_file}; is another omni process running?"
+                    )
+                time.sleep(0.05)
         yield
     finally:
         try:

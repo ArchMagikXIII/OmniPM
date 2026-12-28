@@ -1,3 +1,5 @@
+import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -9,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from omni import cli, convert, native, omnios, sonamefix, upgrade
+from omni import bridge, cli, convert, detect, native, omnios, sonamefix, upgrade
 from omni.detect import SystemInfo
 
 
@@ -256,9 +258,214 @@ class HostAndHelperTests(unittest.TestCase):
             ):
                 self.assertIsNone(cli._root_helper_package_path())
 
+    def test_unsigned_lazy_meta_binds_to_saved_index(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td)
+            index = (
+                '{"file":"a-1.0.omni","sha256":"'
+                + "a" * 64
+                + '","name":"a","version":"1.0"}\n'
+            )
+            index_bytes = index.encode("utf-8")
+            meta = omnios._parse_index_meta(index)
+            omnios._save_unsigned_index(cache, index_bytes)
+            omnios._save_repo_meta(cache, meta, "https://example.invalid")
+            loaded = omnios._load_repo_meta(cache)
+            self.assertTrue(omnios._meta_bound_to_index(cache, loaded))
+            root = cache / "root"
+            items = list(
+                omnios._iter_repo_packages(
+                    root, fetch_remote=False, dirs=[cache]
+                )
+            )
+            self.assertEqual([i["pkgname"] for i in items], ["a"])
+            self.assertTrue(items[0].get("lazy"))
 
-@unittest.skipUnless(convert._which("bsdtar"), "bsdtar required")
-class ArchiveSymlinkTests(unittest.TestCase):
+    def test_download_file_sanitizes_name(self):
+        class _Resp:
+            def __init__(self, data):
+                self._data = data
+                self._done = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, _n=-1):
+                if self._done:
+                    return b""
+                self._done = True
+                return self._data
+
+        payload = b"payload"
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(
+                convert.urllib.request, "urlopen", return_value=_Resp(payload)
+            ):
+                path = convert._download_file(
+                    "https://example.invalid/a b.deb", td, expected_sha256=digest
+                )
+            self.assertEqual(os.path.basename(path), "a_b.deb")
+            self.assertEqual(Path(path).read_bytes(), payload)
+
+    def test_marker_family_does_not_add_missing_omni_manager(self):
+        with (
+            mock.patch.object(detect, "_read_os_release", return_value={"ID": "unknown"}),
+            mock.patch.object(detect, "_detect_package_managers", return_value=[]),
+            mock.patch.object(
+                detect.os.path,
+                "exists",
+                side_effect=lambda p: p == "/etc/omni/repos.conf",
+            ),
+            mock.patch.object(detect.shutil, "which", return_value=None),
+        ):
+            info = detect.detect_system()
+        self.assertEqual(info.distro_family, "omnios")
+        self.assertNotIn("omni", info.package_managers)
+        self.assertIsNone(info.primary_manager)
+        with (
+            mock.patch.object(detect, "_read_os_release", return_value={"ID": "unknown"}),
+            mock.patch.object(detect, "_detect_package_managers", return_value=[]),
+            mock.patch.object(
+                detect.os.path,
+                "exists",
+                side_effect=lambda p: p == "/etc/omni/repos.conf",
+            ),
+            mock.patch.object(detect.shutil, "which", return_value="/usr/bin/omni"),
+        ):
+            info = detect.detect_system()
+        self.assertIn("omni", info.package_managers)
+        self.assertEqual(info.primary_manager, "omni")
+
+    def test_db_lock_times_out_with_clear_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock_dir = root / "var/lib/omni"
+            lock_dir.mkdir(parents=True)
+            lock_file = lock_dir / "installed.json.lock"
+            holder = open(lock_file, "a+")
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+            try:
+                with mock.patch.dict(
+                    os.environ, {"OMNI_DB_LOCK_TIMEOUT": "0.1"}
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        with omnios._db_lock(root):
+                            pass
+                self.assertIn("timed out waiting", str(ctx.exception))
+            finally:
+                fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+                holder.close()
+            native_db = str(root / "native.json")
+            holder = open(native_db + ".lock", "a+")
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+            try:
+                with mock.patch.dict(
+                    os.environ, {"OMNI_DB_LOCK_TIMEOUT": "0.1"}
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        with native._db_lock(native_db):
+                            pass
+                self.assertIn("timed out waiting", str(ctx.exception))
+            finally:
+                fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+                holder.close()
+
+    def test_remove_refuses_paths_outside_prefix(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            prefix = base / "prefix"
+            (prefix / "bin").mkdir(parents=True)
+            inside = prefix / "bin/demo"
+            inside.write_text("ok", encoding="utf-8")
+            outside = base / "outside.txt"
+            outside.write_text("keep", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HOME": str(base)}):
+                bridge._record_entry(
+                    {
+                        "type": "source",
+                        "project": "demo",
+                        "source_url": "https://example.invalid/demo",
+                        "install_prefix": str(prefix),
+                        "build_dir": "",
+                        "installed_files": [str(inside), str(outside)],
+                    }
+                )
+                ok, _msg = bridge.remove_install("demo")
+            self.assertTrue(ok)
+            self.assertFalse(inside.exists())
+            self.assertTrue(outside.exists())
+
+    def test_remove_refuses_unsafe_project_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            prefix = base / "prefix"
+            (prefix / "bin").mkdir(parents=True)
+            victim = base / "victim"
+            victim.write_text("keep", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HOME": str(base)}):
+                bridge._record_entry(
+                    {
+                        "type": "source",
+                        "project": "../victim",
+                        "source_url": "https://example.invalid/x",
+                        "install_prefix": str(prefix),
+                        "build_dir": "",
+                        "installed_files": [],
+                    }
+                )
+                ok, _msg = bridge.remove_install("../victim")
+            self.assertTrue(ok)
+            self.assertTrue(victim.exists())
+
+
+class DryRunAndSafetyTests(unittest.TestCase):
+    def test_native_remove_dry_run_keeps_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = str(root / "installed.json")
+            native.save_db(
+                {
+                    "format_version": 1,
+                    "packages": {"hello": {"version": "1.0", "files": []}},
+                },
+                db,
+            )
+            out = io.StringIO()
+            with (
+                mock.patch.object(cli, "_is_omnios_host", return_value=False),
+                mock.patch.object(native, "db_path", return_value=db),
+                mock.patch.object(
+                    native, "system_db_path", return_value=str(root / "sys.json")
+                ),
+                contextlib.redirect_stdout(out),
+            ):
+                rc = cli.main(["remove", "hello", "--dry-run"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Dry run", out.getvalue())
+            self.assertIn("hello", native.load_db(db)["packages"])
+
+    @unittest.skipUnless(convert._which("bsdtar"), "bsdtar required")
+    def test_safe_extract_allows_internal_hardlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            tar = os.path.join(td, "hardlink.tar")
+            with tarfile.open(tar, "w") as tf:
+                data = b"data"
+                info = tarfile.TarInfo("dir/a")
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+                link = tarfile.TarInfo("dir/b")
+                link.type = tarfile.LNKTYPE
+                link.linkname = "dir/a"
+                tf.addfile(link)
+            dest = os.path.join(td, "dest")
+            code, _out, err = convert._safe_extract_archive(tar, dest)
+            self.assertEqual(code, 0, err)
+
+    @unittest.skipUnless(convert._which("bsdtar"), "bsdtar required")
     def test_safe_extract_rejects_escaping_relative_symlink(self):
         with tempfile.TemporaryDirectory() as td:
             tar = os.path.join(td, "evil-link.tar")

@@ -277,6 +277,12 @@ Advanced profile-aware schema (optional):
 }
 ```
 
+## Safety notes
+
+- After an install, Omni scans ELF files for missing shared libraries and can repair them. Soft launching installed binaries (running them with `--version`) is off by default. Set `OMNI_ALLOW_SOFT_LAUNCH=1` to enable it, or `OMNI_SKIP_LAUNCH_CHECK=1` to skip the check.
+- Root actions run through `sudo` use the `omni` package path. Omni refuses this when the path is not owned by root or is writable by the group or others. For root installs on a real system, install `omni` system-wide (for example with `pipx install .` as root or a system package) instead of running it from a user-owned checkout.
+- Package database writes take a file lock. If another `omni` process holds the lock, Omni waits 60 seconds by default, then stops with an error. Set `OMNI_DB_LOCK_TIMEOUT` to change the wait in seconds.
+
 ## Project layout
 
 ```text

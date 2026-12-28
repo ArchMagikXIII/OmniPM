@@ -215,6 +215,27 @@ def _safe_extract_archive(
                     f"extraction directory (target {target!r})."
                 )
                 return 1, b"", msg.encode("utf-8")
+    # Hardlinks must point at another file inside the extraction directory.
+    # A file with extra links and no partner here links outside the archive.
+    inode_groups: Dict[tuple, List[str]] = {}
+    for cur, _dirs, files in os.walk(dest, followlinks=False):
+        for name in files:
+            p = os.path.join(cur, name)
+            try:
+                if os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if st.st_nlink > 1:
+                inode_groups.setdefault((st.st_dev, st.st_ino), []).append(p)
+    for group in inode_groups.values():
+        if len(group) < 2:
+            msg = (
+                f"Refusing to extract {label}: hardlink {group[0]!r} links "
+                "outside the extraction directory."
+            )
+            return 1, b"", msg.encode("utf-8")
     return 0, out, err
 
 
@@ -4109,7 +4130,8 @@ def _download_file(
     label: Optional[str] = None,
 ) -> str:
     url = _require_https_url(url)
-    name = os.path.basename(urllib.parse.urlparse(url).path) or "package.pkg"
+    raw_name = os.path.basename(urllib.parse.urlparse(url).path)
+    name = re.sub(r"[^A-Za-z0-9._+-]", "_", raw_name).lstrip(".") or "package"
     if not (
         name.endswith(".deb")
         or name.endswith(".rpm")
