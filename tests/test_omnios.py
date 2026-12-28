@@ -909,6 +909,7 @@ class TestOmniOSInstallFixes(unittest.TestCase):
             mock.patch.object(cli_module, "_self_update_available", return_value=False),
             mock.patch.object(cli_module, "_has_converted_installs", return_value=False),
             mock.patch.object(cli_module, "_native_installed_packages", return_value=[]),
+            mock.patch.object(cli_module, "_snapshot_before_update", return_value=None),
             mock.patch.object(
                 cli_module, "_omnios_install_command", return_value=0
             ) as install_cmd,

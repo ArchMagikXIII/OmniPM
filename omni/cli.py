@@ -2361,6 +2361,22 @@ def _build_update_plan(info: Any) -> Tuple[List[Any], List[str]]:
         return [], []
 
 
+def _snapshot_before_update() -> Optional[str]:
+    """Save a Btrfs snapshot of the live root before applying updates."""
+    try:
+        from pathlib import Path as _P
+        from . import upgrade as _upgrade
+
+        snap = _upgrade.create_update_snapshot(_P("/"))
+    except Exception as e:
+        print(
+            f"[omni] Warning: could not create Btrfs snapshot: {e}",
+            file=sys.stderr,
+        )
+        return None
+    return str(snap) if snap else None
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     """Whole-system update, topgrade-style: self, system, config, Flatpak,
     Snap, pipx, npm globals, tldr, Ollama models, converted packages, and
@@ -2425,6 +2441,10 @@ def cmd_update(args: argparse.Namespace) -> int:
         if not ok:
             print("Aborted.")
             return 0
+
+    snap_path = _snapshot_before_update()
+    if snap_path:
+        print(f"\n[Snapshot] Btrfs snapshot saved: {snap_path}")
 
     results: List[Tuple[str, bool]] = []
 

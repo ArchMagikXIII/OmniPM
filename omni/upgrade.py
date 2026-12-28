@@ -16,6 +16,7 @@ import posixpath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -762,6 +763,133 @@ def format_upgrade_plan(plan: UpgradePlan) -> List[str]:
     if not plan.upgrades and not plan.installs and not plan.removals and not plan.kernel_change:
         lines.append("System is already at this generation.")
     return lines
+
+
+UPDATE_SNAPSHOT_PREFIX = "omni-update-"
+UPDATE_SNAPSHOT_MAX = 10
+UPDATE_SNAPSHOT_DELETE_BATCH = 5
+
+
+def _run_btrfs(args: List[str], timeout: int = 120):
+    """Run a btrfs command, using sudo when not root. Returns None on failure."""
+    btrfs = shutil.which("btrfs")
+    if not btrfs:
+        return None
+    cmd = [btrfs, *args]
+    if os.geteuid() != 0:
+        sudo = shutil.which("sudo")
+        if not sudo:
+            print(
+                "[omni] Warning: sudo is required to manage Btrfs snapshots.",
+                file=sys.stderr,
+            )
+            return None
+        cmd = [sudo, *cmd]
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"[omni] Warning: btrfs command failed to run: {e}", file=sys.stderr)
+        return None
+
+
+def prune_update_snapshots(
+    root: Path = Path("/"),
+    *,
+    max_keep: int = UPDATE_SNAPSHOT_MAX,
+    delete_batch: int = UPDATE_SNAPSHOT_DELETE_BATCH,
+) -> List[Path]:
+    """Prune old ``omni-update-*`` snapshots in ``<root>/.snapshots``.
+
+    When the count reaches ``max_keep`` (10), the oldest ``delete_batch`` (5)
+    snapshots are removed. This keeps the 5 newest and holds at most 10.
+    Other directories in ``.snapshots`` are left untouched.
+    """
+    snap_dir = Path(root) / ".snapshots"
+    if not snap_dir.is_dir():
+        return []
+    snaps = sorted(
+        (
+            p for p in snap_dir.iterdir()
+            if p.name.startswith(UPDATE_SNAPSHOT_PREFIX)
+            and p.is_dir()
+            and not p.is_symlink()
+        ),
+        key=lambda p: p.name,
+    )
+    removed: List[Path] = []
+
+    def _delete_batch(batch: List[Path]) -> None:
+        for snap in batch:
+            proc = _run_btrfs(["subvolume", "delete", str(snap)])
+            if proc is not None and proc.returncode == 0:
+                removed.append(snap)
+                print(f"[omni] Removed old Btrfs snapshot: {snap}")
+            else:
+                detail = ""
+                if proc is not None:
+                    detail = (proc.stderr or proc.stdout or "").strip()
+                print(
+                    f"[omni] Warning: could not remove old Btrfs snapshot {snap}"
+                    + (f": {detail}" if detail else ""),
+                    file=sys.stderr,
+                )
+
+    if len(snaps) >= max_keep:
+        batch = snaps[:delete_batch]
+        _delete_batch(batch)
+        snaps = snaps[delete_batch:]
+    while len(snaps) > max_keep:
+        batch = snaps[:delete_batch]
+        _delete_batch(batch)
+        snaps = snaps[delete_batch:]
+    return removed
+
+
+def create_update_snapshot(
+    root: Path = Path("/"),
+    *,
+    max_keep: int = UPDATE_SNAPSHOT_MAX,
+    delete_batch: int = UPDATE_SNAPSHOT_DELETE_BATCH,
+) -> Optional[Path]:
+    """Create a read-only Btrfs snapshot of ``root`` before ``omni update``.
+
+    Snapshots live in ``<root>/.snapshots/omni-update-<timestamp>``. If
+    ``btrfs`` is not available or the snapshot fails, this returns None and
+    prints a warning; the update can still continue.
+    """
+    root = Path(root)
+    btrfs = shutil.which("btrfs")
+    if not btrfs:
+        return None
+    snap_dir = root / ".snapshots"
+    try:
+        snap_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"[omni] Warning: cannot create {snap_dir}: {e}", file=sys.stderr)
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    name = f"{UPDATE_SNAPSHOT_PREFIX}{stamp}"
+    target = snap_dir / name
+    suffix = 1
+    while target.exists() or target.is_symlink():
+        name = f"{UPDATE_SNAPSHOT_PREFIX}{stamp}-{suffix}"
+        target = snap_dir / name
+        suffix += 1
+    proc = _run_btrfs(["subvolume", "snapshot", "-r", str(root), str(target)])
+    if proc is None or proc.returncode != 0:
+        detail = ""
+        if proc is not None:
+            detail = (proc.stderr or proc.stdout or "").strip()
+        print(
+            "[omni] Warning: could not create Btrfs snapshot"
+            + (f": {detail}" if detail else ""),
+            file=sys.stderr,
+        )
+        return None
+    prune_update_snapshots(root, max_keep=max_keep, delete_batch=delete_batch)
+    return target
 
 
 def _backup_state(root: Path, current_gen: Optional[Dict[str, Any]]) -> Path:

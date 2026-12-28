@@ -545,6 +545,8 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         ), mock.patch(
             "omni.cli._native_installed_packages", return_value=[]
         ), mock.patch(
+            "omni.cli._snapshot_before_update", return_value=None
+        ), mock.patch(
             "omni.cli.subprocess.run", side_effect=fake_run
         ), contextlib.redirect_stdout(
             buf
@@ -573,6 +575,8 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         ), mock.patch(
             "omni.cli._native_installed_packages", return_value=[]
         ), mock.patch(
+            "omni.cli._snapshot_before_update", return_value=None
+        ), mock.patch(
             "omni.cli.subprocess.run", side_effect=fake_run
         ), contextlib.redirect_stdout(
             buf
@@ -589,10 +593,9 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             "omni.cli._update_steps", return_value=[]
         ), mock.patch("omni.cli._self_update_available", return_value=False), mock.patch(
             "omni.cli._has_converted_installs", return_value=False
-        ), mock.patch(
-            "omni.cli._native_installed_packages",
+        ),         mock.patch("omni.cli._native_installed_packages",
             return_value=[("hello", "1.0-1")],
-        ), contextlib.redirect_stdout(buf):
+        ), mock.patch("omni.cli._snapshot_before_update", return_value=None), contextlib.redirect_stdout(buf):
             rc = cmd_update(types.SimpleNamespace(yes=True))
         out = buf.getvalue()
         self.assertEqual(rc, 0)
@@ -609,9 +612,9 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         ), mock.patch(
             "omni.cli._native_installed_packages",
             return_value=[("hello", "1.0-1")],
-        ), mock.patch(
+        ),         mock.patch(
             "omni.cli.sys.stdin.isatty", return_value=False
-        ), contextlib.redirect_stdout(buf):
+        ), mock.patch("omni.cli._snapshot_before_update", return_value=None), contextlib.redirect_stdout(buf):
             rc = cmd_update(types.SimpleNamespace(yes=False))
         out = buf.getvalue()
         self.assertEqual(rc, 0)

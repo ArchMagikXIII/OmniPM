@@ -577,6 +577,70 @@ class DryRunAndSafetyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 native.read_omni_package(str(pkg))
 
+    def test_update_snapshot_creates_snapshot_and_prunes_oldest_five(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            snap_dir = root / ".snapshots"
+            snap_dir.mkdir()
+            for i in range(9):
+                (snap_dir / f"omni-update-20260101-00000{i}").mkdir()
+            unrelated = snap_dir / "gen-0-old"
+            unrelated.mkdir()
+
+            def fake_run(cmd, **_kwargs):
+                if cmd[:2] == ["/usr/bin/btrfs", "subvolume"] and "snapshot" in cmd:
+                    Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
+                elif cmd[:2] == ["/usr/bin/btrfs", "subvolume"] and "delete" in cmd:
+                    Path(cmd[-1]).rmdir()
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(upgrade.shutil, "which", return_value="/usr/bin/btrfs"),
+                mock.patch.object(upgrade.os, "geteuid", return_value=0),
+                mock.patch.object(upgrade.subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                created = upgrade.create_update_snapshot(root)
+            self.assertIsNotNone(created)
+            self.assertTrue(Path(created).is_dir())
+            remaining = sorted(
+                p.name for p in snap_dir.iterdir()
+                if p.name.startswith("omni-update-")
+            )
+            # 9 old + 1 new = 10, so the oldest 5 are removed and 5 remain.
+            self.assertEqual(len(remaining), 5)
+            for i in range(5):
+                self.assertNotIn(f"omni-update-20260101-00000{i}", remaining)
+            self.assertTrue(unrelated.exists())
+
+    def test_cmd_update_saves_snapshot_before_steps(self):
+        order = []
+
+        def fake_run(cmd, **_kwargs):
+            order.append("step")
+            return types.SimpleNamespace(returncode=0)
+
+        with (
+            mock.patch.object(cli, "detect_system", return_value=object()),
+            mock.patch.object(
+                cli, "_update_steps", return_value=[("System update", [["fake-sys"]])]
+            ),
+            mock.patch.object(cli, "_self_update_available", return_value=False),
+            mock.patch.object(cli, "_has_converted_installs", return_value=False),
+            mock.patch.object(cli, "_native_installed_packages", return_value=[]),
+            mock.patch.object(
+                cli,
+                "_snapshot_before_update",
+                side_effect=lambda: (order.append("snapshot"), "/snap")[1],
+            ),
+            mock.patch.object(cli.subprocess, "run", side_effect=fake_run),
+            contextlib.redirect_stdout(io.StringIO()) as buf,
+        ):
+            rc = cli.cmd_update(types.SimpleNamespace(yes=True))
+        self.assertEqual(rc, 0)
+        self.assertEqual(order, ["snapshot", "step"])
+        self.assertIn("Btrfs snapshot saved: /snap", buf.getvalue())
+
     def test_http_download_limit_leaves_no_partial_file(self):
         with tempfile.TemporaryDirectory() as td:
             dest = Path(td) / "cache.gz"
@@ -734,6 +798,7 @@ class DryRunAndSafetyTests(unittest.TestCase):
             mock.patch.object(cli, "_self_update_available", return_value=False),
             mock.patch.object(cli, "_has_converted_installs", return_value=False),
             mock.patch.object(cli, "_native_installed_packages", return_value=[]),
+            mock.patch.object(cli, "_snapshot_before_update", return_value=None),
             mock.patch.object(cli.subprocess, "run", side_effect=fake_run),
             contextlib.redirect_stdout(io.StringIO()),
         ):
