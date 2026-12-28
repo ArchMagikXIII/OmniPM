@@ -75,15 +75,45 @@ class UpgradeRollingTests(unittest.TestCase):
 
 class SelfUpdateGuardTests(unittest.TestCase):
     def test_self_update_disabled_on_omnios_system_install(self):
+        # Pip/pipx self-update must never run on a live OmniOS system;
+        # the system path is the `omnipm` package from the signed repos.
         info = SystemInfo(distro_family="omnios", release_model="rolling")
         with mock.patch.object(cli, "detect_system", return_value=info), \
              mock.patch.object(cli, "_source_checkout", return_value=None), \
              mock.patch.object(cli, "_pipx_manages_omnipkg", return_value=True), \
              mock.patch.object(cli, "_pip_distribution_exists", return_value=True):
-            self.assertFalse(cli._self_update_available())
             self.assertTrue(cli._is_omnios_system_install())
-            rc = cli.cmd_self_update(argparse.Namespace())
+            self.assertTrue(cli._self_update_available())
+            with mock.patch.object(cli, "_cmd_self_update_omnios", return_value=0) as om:
+                rc = cli.cmd_self_update(argparse.Namespace())
+            self.assertEqual(rc, 0); om.assert_called_once()
+
+    def test_omnios_self_update_installs_omnipm_when_newer(self):
+        entry = {"pkgname": "omnipm", "pkgver": "99.0.0", "sha256": "a" * 64,
+                 "file": "/repo/omnipm-99.0.0.omni"}
+        with mock.patch.object(cli, "_system_omni_version", return_value="0.55.60"), \
+             mock.patch.object(cli, "_omnios_omnipm_candidate", return_value=entry), \
+             mock.patch.object(cli, "_snapshot_before_update", return_value=None), \
+             mock.patch.object(cli, "_omnios_install_command", return_value=0) as inst:
+            rc = cli._cmd_self_update_omnios(argparse.Namespace(yes=True))
         self.assertEqual(rc, 0)
+        self.assertEqual(inst.call_args[0][0], ["omnipm"])
+        self.assertEqual(inst.call_args[1]["expected_versions"], {"omnipm": "99.0.0"})
+        self.assertEqual(inst.call_args[1]["expected_hashes"], {"omnipm": "a" * 64})
+
+    def test_omnios_self_update_up_to_date(self):
+        entry = {"pkgname": "omnipm", "pkgver": "0.55.60", "sha256": "", "file": ""}
+        with mock.patch.object(cli, "_system_omni_version", return_value="0.55.60"), \
+             mock.patch.object(cli, "_omnios_omnipm_candidate", return_value=entry), \
+             mock.patch.object(cli, "_omnios_install_command") as inst:
+            rc = cli._cmd_self_update_omnios(argparse.Namespace(yes=True))
+        self.assertEqual(rc, 0); inst.assert_not_called()
+
+    def test_omnios_self_update_missing_package_is_clear_error(self):
+        with mock.patch.object(cli, "_system_omni_version", return_value="0.55.60"), \
+             mock.patch.object(cli, "_omnios_omnipm_candidate", return_value=None):
+            rc = cli._cmd_self_update_omnios(argparse.Namespace(yes=True))
+        self.assertEqual(rc, 1)
 
 if __name__ == "__main__":
     unittest.main()

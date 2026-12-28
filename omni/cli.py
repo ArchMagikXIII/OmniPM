@@ -2216,10 +2216,54 @@ def _is_omnios_system_install() -> bool:
     return _source_checkout() is None
 
 
+_OMNIPM_PACKAGE = "omnipm"
+
+
+def _system_omni_version() -> str:
+    """Version of this live system omni (DB record, else __version__)."""
+    try:
+        from pathlib import Path as _P
+        from . import omnios as _omnios
+
+        entry = _omnios.load_db(_P("/")).get(_OMNIPM_PACKAGE)
+        if isinstance(entry, dict) and entry.get("version"):
+            return str(entry["version"])
+    except Exception:
+        pass
+    return str(__version__)
+
+
+def _omnios_omnipm_candidate():
+    """Newest omnipm package entry from the signed OmniOS repos, or None.
+
+    Returns the repo index entry (pkgver/sha256/file). Remote indexes are
+    re-fetched (rolling), so a just-published omnipm is seen immediately.
+    This is what makes `omni self-update` work from the installed system
+    copy on OmniOS, not only from a local OmniPM checkout.
+    """
+    try:
+        from pathlib import Path as _P
+        from . import omnios as _omnios
+
+        index = _omnios._repo_package_index(_P("/"), refresh_remote=True)
+        entry = index.get(_OMNIPM_PACKAGE)
+        if entry and entry.get("pkgname") == _OMNIPM_PACKAGE and entry.get("pkgver"):
+            return dict(entry)
+    except Exception as e:
+        print(f"[omni] could not read OmniOS repos for omnipm: {e}", file=sys.stderr)
+    return None
+
+
 def _self_update_available() -> bool:
-    """True when cmd_self_update has something to update (checkout/pipx/pip)."""
+    """True when cmd_self_update has something to update.
+
+    On a live OmniOS system install this means the signed rolling repos
+    carry a newer `omnipm` package (checked lazily by cmd_self_update);
+    the local DB record may be missing on freshly seeded systems, so
+    availability there is decided by the repo lookup itself.
+    """
     if _is_omnios_system_install():
-        return False
+        return True
     return bool(
         _source_checkout() or _pipx_manages_omnipkg() or _pip_distribution_exists()
     )
@@ -2918,6 +2962,60 @@ def cmd_repo(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_self_update_omnios(args: argparse.Namespace) -> int:
+    """Self-update on a live OmniOS system: install `omnipm` from repos.
+
+    OmniOS is rolling-release and omni is the system `omnipm` package, so
+    self-update installs that package from the signed rolling repos via
+    the same privileged path as `omni update` -- never pip/pipx over the
+    system copy. Works from the installed system copy alone; a local
+    OmniPM checkout is not required (and checkout git-pull stays the path
+    when run from a checkout).
+    """
+    current = _system_omni_version()
+    entry = _omnios_omnipm_candidate()
+    if entry is None:
+        print(
+            "[omni] No `omnipm` package found in the configured OmniOS "
+            "repos (/etc/omni/repos.conf). Publish/build the omnipm "
+            "package (OmniOS packages/recipes/omnipm.recipe), then re-run "
+            "`omni self-update`."
+        )
+        return 1
+    candidate = str(entry.get("pkgver") or "")
+    if not candidate or not _is_newer_version(candidate, current):
+        print(f"Omni is up to date ({current}).")
+        return 0
+    print(f"[omni] Updating omni {current} -> {candidate} from the signed OmniOS repos...")
+    if not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            print("Run `omni self-update -y` to proceed non-interactively.")
+            return 1
+        if not _confirm(f"Install omnipm {candidate} now? [y/N] "):
+            print("Aborted.")
+            return 0
+    snap_path = _snapshot_before_update()
+    if snap_path:
+        print(f"[omni] Btrfs snapshot saved: {snap_path}")
+    expected_versions = {_OMNIPM_PACKAGE: candidate}
+    sha = str(entry.get("sha256") or "")
+    if not sha and entry.get("file"):
+        try:
+            from pathlib import Path as _P
+            from . import omnios as _omnios
+
+            sha = _omnios._sha256_file(_P(str(entry["file"]))) or ""
+        except Exception:
+            sha = ""
+    extra = {_OMNIPM_PACKAGE: sha} if sha else {}
+    return _omnios_install_command(
+        [_OMNIPM_PACKAGE], root="/", dry_run=False, force=False,
+        expected_versions=expected_versions,
+        expected_hashes=extra or None,
+        allow_replace=True, allow_base=True,
+    )
+
+
 def cmd_self_update(args: argparse.Namespace) -> int:
     """Update Omni itself.
 
@@ -2926,10 +3024,7 @@ def cmd_self_update(args: argparse.Namespace) -> int:
     pip) are updated from the newest GitHub release wheel.
     """
     if _is_omnios_system_install():
-        print("[omni] On OmniOS, omni is a system package and updates with "
-              "`omni update` from the signed rolling repos. "
-              "Self-update via pip/pipx is disabled on OmniOS.")
-        return 0
+        return _cmd_self_update_omnios(args)
     repo = _source_checkout()
     if repo is not None:
         print("[omni] Updating source repo (git pull)...")
@@ -5287,7 +5382,8 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("-y", "--yes", action="store_true", help="Run without prompt")
     st.set_defaults(func=cmd_setup)
 
-    su = sub.add_parser("self-update", help="Update Omni itself (git pull in a checkout, else GitHub release, else main)")
+    su = sub.add_parser("self-update", help="Update Omni itself (git pull in a checkout; on OmniOS, the omnipm package from the signed repos)")
+    su.add_argument("-y", "--yes", action="store_true", help="Do not prompt before updating")
     su.set_defaults(func=cmd_self_update)
 
     cv = sub.add_parser("convert", help="Convert a foreign package (.deb or .rpm -> Arch) into a host-native package")

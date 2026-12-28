@@ -323,6 +323,31 @@ def collect_installed(
                 )
         except Exception:
             pass
+        # omni itself is the system `omnipm` package. It may predate being
+        # tracked in the omni DB (seeded base installs), so synthesize it
+        # from the running copy's version whenever the DB lacks it -- this
+        # is what lets `omni update`/`omni upgrade`/`omni self-update` see
+        # a newer omnipm in the signed repos from the system copy alone.
+        if "omnipm" not in {p.name for p in packages}:
+            try:
+                from pathlib import Path as _P2
+                from . import __version__ as _running_ver
+                from . import omnios as _omnios2
+
+                _idx = _omnios2._repo_package_index(_P2("/"), refresh_remote=True)
+                if "omnipm" in _idx:
+                    packages.append(
+                        InstalledPackage(
+                            name="omnipm",
+                            version=_running_ver,
+                            source_kind="omni",
+                            repo="omni",
+                            manager="omni",
+                            provenance=True,
+                        )
+                    )
+            except Exception:
+                pass
         return packages
 
     return packages
