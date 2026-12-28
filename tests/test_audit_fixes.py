@@ -577,6 +577,14 @@ class DryRunAndSafetyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 native.read_omni_package(str(pkg))
 
+    def test_missing_optional_scriptlet_function_is_a_noop(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = omnios._run_scriptlet_text(
+                "post_install() { :; }\n", "pre_install", "1.0", Path("/")
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err.getvalue(), "")
+
     def test_debian_virtual_dbus_dependency_uses_installed_dbus(self):
         self.assertEqual(
             omnios._dep_base("default-dbus-session-bus (>= 1.0)"), "dbus"

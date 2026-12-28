@@ -2079,7 +2079,13 @@ def _safe_scriptlet_path(root: Path, name: str) -> Optional[Path]:
 def _run_scriptlet_text(script: str, func: str, version: str, root: Path) -> int:
     if not script:
         return 0
-    script = script + f"\n{func} {shlex.quote(str(version))}\n"
+    # A package may define only some scriptlet functions (for example,
+    # post_install but no pre_install). Missing functions are a no-op.
+    script = script + (
+        f"\nif type {func} >/dev/null 2>&1; then\n"
+        f"    {func} {shlex.quote(str(version))}\n"
+        "fi\n"
+    )
     use_chroot = root != Path("/")
     if use_chroot:
         if shutil.which("chroot") is None:
