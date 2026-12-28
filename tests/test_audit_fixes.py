@@ -577,6 +577,60 @@ class DryRunAndSafetyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 native.read_omni_package(str(pkg))
 
+    def test_debian_virtual_dbus_dependency_uses_installed_dbus(self):
+        self.assertEqual(
+            omnios._dep_base("default-dbus-session-bus (>= 1.0)"), "dbus"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            staging = Path(td) / "stage"
+            (staging / "usr/bin").mkdir(parents=True)
+            (staging / "usr/bin/steam-test").write_text("x", encoding="utf-8")
+            pkg = Path(
+                omnios.build_omnios_package(
+                    staging,
+                    Path(td) / "out",
+                    name="steam-test",
+                    version="1.0",
+                    depends=["default-dbus-session-bus"],
+                )
+            )
+            omnios.save_db(root, {"dbus": {"version": "1.16.2", "files": []}})
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = omnios.install_local_package(pkg, root=root)
+            self.assertEqual(rc, 0)
+            self.assertIn("steam-test", omnios.load_db(root))
+            self.assertTrue((root / "usr/bin/steam-test").exists())
+
+    def test_local_omnios_install_prepares_missing_dependencies(self):
+        calls = []
+
+        def fake_files(paths, **kwargs):
+            calls.append((paths, kwargs))
+            return 0
+
+        with (
+            mock.patch.object(cli, "_omnios_install_target_allowed", return_value=True),
+            mock.patch.object(cli, "_confirm_omnios_install", return_value=None),
+            mock.patch.object(
+                cli,
+                "_prepare_omnios_converted_deps",
+                return_value=(["/tmp/zenity.omni"], ["unresolved-dep"]),
+            ),
+            mock.patch.object(cli, "_omnios_install_local_files_command", side_effect=fake_files),
+            mock.patch.object(cli, "_omnios_install_local_command") as single,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = cli._install_omnios_package_file(
+                "/tmp/steam-launcher.omni", root="/", yes=True
+            )
+        self.assertEqual(rc, 0)
+        single.assert_not_called()
+        self.assertEqual(
+            calls[0][0], ["/tmp/zenity.omni", "/tmp/steam-launcher.omni"]
+        )
+        self.assertTrue(calls[0][1]["allow_missing_deps"])
+
     def test_update_snapshot_creates_snapshot_and_prunes_oldest_five(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

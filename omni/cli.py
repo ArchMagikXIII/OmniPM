@@ -3565,6 +3565,40 @@ def _install_omnios_package_file(
         except Exception as e:
             print(f"Download failed: {e}")
             return 1
+    if not dry_run:
+        from pathlib import Path as _P
+
+        dep_cache = os.path.expanduser("~/.cache/omnipkg/omnios-deps")
+        try:
+            os.makedirs(dep_cache, exist_ok=True)
+        except OSError as e:
+            print(f"[omni] Warning: cannot prepare dependency cache: {e}", file=sys.stderr)
+        dep_pkgs: List[str] = []
+        missing_deps: List[str] = []
+        try:
+            dep_pkgs, missing_deps = _prepare_omnios_converted_deps(
+                str(pkg_path), out_dir=dep_cache, root=_P(root or "/")
+            )
+        except Exception as e:
+            print(
+                f"[omni] Warning: could not convert missing dependencies: {e}",
+                file=sys.stderr,
+            )
+        for dep in missing_deps:
+            print(
+                f"[omni] Warning: dependency not available in OmniOS repos or "
+                f"other distro repos: {dep}",
+                file=sys.stderr,
+            )
+        if dep_pkgs or missing_deps:
+            return _omnios_install_local_files_command(
+                dep_pkgs + [str(pkg_path)],
+                root=root or "/",
+                dry_run=False,
+                force=force,
+                allow_missing_deps=bool(missing_deps),
+                allow_base=allow_base,
+            )
     return _omnios_install_local_command(
         str(pkg_path), root=root or "/", dry_run=dry_run, force=force,
         allow_base=allow_base,

@@ -1626,11 +1626,22 @@ def search_omnios(query: str, root: Path = Path("/"), limit: int = 30) -> List[D
     return results
 
 
+_VIRTUAL_DEP_ALIASES = {
+    # Debian virtual D-Bus package names resolved to our dbus package.
+    "default-dbus-session-bus": "dbus",
+    "default-dbus-system-bus": "dbus",
+    "dbus-user-session": "dbus",
+    "dbus-session-bus": "dbus",
+    "dbus-system-bus": "dbus",
+}
+
+
 def _dep_base(name: object) -> str:
     """Return a dependency/provides name without a version constraint."""
     text = str(name or "").strip()
     m = re.match(r"^([^<>=!~\s]+)", text)
-    return m.group(1) if m else text
+    base = m.group(1) if m else text
+    return _VIRTUAL_DEP_ALIASES.get(base.lower(), base)
 
 
 def available_package_names(root: Path = Path("/"), fetch_remote: bool = True) -> set:
