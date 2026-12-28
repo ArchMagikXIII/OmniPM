@@ -325,7 +325,7 @@ class HostAndHelperTests(unittest.TestCase):
             info = detect.detect_system()
         self.assertEqual(info.distro_family, "omnios")
         self.assertNotIn("omni", info.package_managers)
-        self.assertIsNone(info.primary_manager)
+        self.assertEqual(info.primary_manager, "omni")
         with (
             mock.patch.object(detect, "_read_os_release", return_value={"ID": "unknown"}),
             mock.patch.object(detect, "_detect_package_managers", return_value=[]),
@@ -447,6 +447,160 @@ class DryRunAndSafetyTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("Dry run", out.getvalue())
             self.assertIn("hello", native.load_db(db)["packages"])
+
+    def test_native_remove_dry_run_missing_package_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = str(root / "installed.json")
+            out = io.StringIO()
+            with (
+                mock.patch.object(cli, "_is_omnios_host", return_value=False),
+                mock.patch.object(native, "db_path", return_value=db),
+                mock.patch.object(
+                    native, "system_db_path", return_value=str(root / "sys.json")
+                ),
+                mock.patch("omni.bridge.list_installs", return_value=[]),
+                contextlib.redirect_stdout(out),
+            ):
+                rc = cli.main(["remove", "ghost", "--dry-run"])
+            self.assertEqual(rc, 1)
+            self.assertIn("No tracked install found", out.getvalue())
+
+    def test_omni_hardlink_cannot_escape_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "root"
+            (root / "usr/share").mkdir(parents=True)
+            host = base / "hostfile"
+            host.write_text("HOST_SECRET", encoding="utf-8")
+            pkg = base / "poc.omni"
+            with tarfile.open(pkg, "w") as tf:
+                info = b"pkgname=poc\npkgver=1.0\narch=x86_64\n"
+                ti = tarfile.TarInfo(".PKGINFO")
+                ti.size = len(info)
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(info))
+                d = tarfile.TarInfo("usr/share")
+                d.type = tarfile.DIRTYPE
+                d.mode = 0o755
+                tf.addfile(d)
+                link = tarfile.TarInfo("usr/share/x")
+                link.type = tarfile.LNKTYPE
+                link.linkname = "../hostfile"
+                tf.addfile(link)
+            with self.assertRaises(ValueError):
+                omnios.install_local_package(pkg, root=root)
+            dest = root / "usr/share/x"
+            self.assertFalse(dest.exists())
+            self.assertFalse(os.path.islink(dest))
+
+    def test_meta_binding_cache_invalidates_on_index_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td)
+            index = (
+                '{"file":"a-1.0.omni","sha256":"'
+                + "a" * 64
+                + '","name":"a","version":"1.0"}\n'
+            )
+            meta = omnios._parse_index_meta(index)
+            omnios._save_unsigned_index(cache, index.encode("utf-8"))
+            omnios._save_repo_meta(cache, meta, "https://example.invalid")
+            loaded = omnios._load_repo_meta(cache)
+            self.assertTrue(omnios._meta_bound_to_index(cache, loaded))
+            # Change the saved index; the old metadata must no longer bind.
+            changed = index.replace('"name":"a"', '"name":"b"')
+            omnios._save_unsigned_index(cache, changed.encode("utf-8"))
+            self.assertFalse(omnios._meta_bound_to_index(cache, loaded))
+
+    def test_release_wheel_download_has_size_cap(self):
+        class _Resp:
+            def __init__(self):
+                self._done = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, _n=-1):
+                if self._done:
+                    return b""
+                self._done = True
+                return b"0123456789"
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": td}),
+                mock.patch.object(cli, "_MAX_RELEASE_WHEEL_BYTES", 4),
+                mock.patch.object(
+                    cli.urllib.request, "urlopen", return_value=_Resp()
+                ),
+            ):
+                path = cli._download_github_wheel(
+                    "https://github.com/ArchMagikXIII/OmniPM/releases/download/v1/x.whl",
+                    "a" * 64,
+                )
+            self.assertIsNone(path)
+            self.assertEqual(os.listdir(td), [])
+
+    def test_upgrade_rejects_invalid_kernel_package(self):
+        manifest = {
+            "generation": 1,
+            "omnios_commit": "commit-a",
+            "packages": [],
+            "kernel": {"version": "6.12.9", "package": "../linux", "sha256": "a" * 64},
+        }
+        with self.assertRaises(ValueError):
+            upgrade.validate_manifest(manifest, current_generation=0)
+
+    @unittest.skipUnless(native._which("bsdtar"), "bsdtar required")
+    def test_native_read_rejects_bad_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td) / "bad.omni.tar"
+            meta = {
+                "format": "omni-native",
+                "format_version": 1,
+                "name": "../evil",
+                "version": "1.0",
+                "arch": "x86_64",
+                "files": [],
+            }
+            with tarfile.open(pkg, "w") as tf:
+                data = json.dumps(meta).encode("utf-8")
+                ti = tarfile.TarInfo("omni-package.json")
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            with self.assertRaises(RuntimeError):
+                native.read_omni_package(str(pkg))
+
+    def test_sudo_remove_refused_without_yes(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            prefix = base / "prefix"
+            (prefix / "bin").mkdir(parents=True)
+            inside = prefix / "bin/demo"
+            inside.write_text("x", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HOME": str(base)}):
+                bridge._record_entry(
+                    {
+                        "type": "source",
+                        "project": "demo",
+                        "source_url": "https://example.invalid/demo",
+                        "install_prefix": str(prefix),
+                        "build_dir": "",
+                        "installed_files": [str(inside)],
+                    }
+                )
+                with (
+                    mock.patch.object(bridge.os, "access", return_value=False),
+                    mock.patch.object(bridge.sys.stdin, "isatty", return_value=False),
+                    mock.patch.object(bridge.subprocess, "run") as run_mock,
+                ):
+                    ok, _msg = bridge.remove_install("demo")
+            self.assertTrue(ok)
+            run_mock.assert_not_called()
+            self.assertTrue(inside.exists())
 
     @unittest.skipUnless(convert._which("bsdtar"), "bsdtar required")
     def test_safe_extract_allows_internal_hardlink(self):

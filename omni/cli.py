@@ -1900,6 +1900,7 @@ def _is_newer_version(latest: str, current: str) -> bool:
 
 
 _SELF_UPDATE_REPO = "ArchMagikXIII/OmniPM"
+_MAX_RELEASE_WHEEL_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def _remote_main_version() -> Optional[str]:
@@ -2039,7 +2040,17 @@ def _download_github_wheel(url: str, expected_sha256: Optional[str] = None) -> O
         req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
         fd, path = tempfile.mkstemp(suffix=".whl", prefix="omnipkg-")
         with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=120) as resp:
-            shutil.copyfileobj(resp, out)
+            total = 0
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_RELEASE_WHEEL_BYTES:
+                    raise RuntimeError(
+                        f"Release wheel download exceeds {_MAX_RELEASE_WHEEL_BYTES} bytes"
+                    )
+                out.write(chunk)
         h = hashlib.sha256()
         with open(path, "rb") as f:
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
@@ -4603,7 +4614,38 @@ def cmd_remove(args: argparse.Namespace) -> int:
             pass
 
     if getattr(args, "dry_run", False):
-        print(f"Dry run: would remove {target or 'recent'} (no changes made).")
+        wanted = target or "recent"
+        key = wanted.strip().lower()
+        found = False
+        from . import native as native_module
+
+        for db_file in dict.fromkeys(
+            [native_module.db_path(), native_module.system_db_path()]
+        ):
+            try:
+                data = native_module.load_db(db_file)
+                if wanted in (data.get("packages") or {}):
+                    found = True
+                    break
+            except Exception:
+                continue
+        if not found and recent:
+            found = bool(list_installs())
+        elif not found:
+            for e in list_installs():
+                if key in (
+                    str(e.get("project", "")).lower(),
+                    str(e.get("pacman_name", "")).lower(),
+                    str(e.get("source_url", "")).lower(),
+                    str(e.get("package_file", "")).lower(),
+                    str(e.get("package_name", "")).lower(),
+                ):
+                    found = True
+                    break
+        if not found:
+            print(f"No tracked install found for '{wanted}'.")
+            return 1
+        print(f"Dry run: would remove {wanted} (no changes made).")
         return 0
 
     native_rc: Optional[int] = None
@@ -4611,7 +4653,8 @@ def cmd_remove(args: argparse.Namespace) -> int:
         native_rc = _remove_omni_native_package(target)
 
     try:
-        ok, msg = remove_install(target or "", recent=recent)
+        remove_kwargs = {"yes": True} if getattr(args, "yes", False) else {}
+        ok, msg = remove_install(target or "", recent=recent, **remove_kwargs)
     except RuntimeError as e:
         if native_rc == 0:
             print(f"[omni] Warning: {e}", file=sys.stderr)
@@ -4924,6 +4967,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--force", action="store_true", help="Override OmniOS reverse-dependency removal checks")
     r.add_argument("--root", help="OmniOS root prefix holding var/lib/omni/installed.json")
     r.add_argument("--dry-run", action="store_true", help="Show what would be removed without changing anything")
+    r.add_argument("-y", "--yes", action="store_true", help="Allow sudo deletion of root-owned tracked files without a prompt")
     r.set_defaults(func=cmd_remove)
 
     st = sub.add_parser("setup", help="Install common build tools for source builds (cmake/meson/make/cargo/go/python)")

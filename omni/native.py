@@ -277,10 +277,29 @@ def read_omni_package(pkg_path: str) -> Dict[str, Any]:
         raise RuntimeError(f"Invalid Omni package metadata: {e}") from e
     if not isinstance(meta, dict) or meta.get("format") != FORMAT_NAME:
         raise RuntimeError("Not an Omni-native package (format mismatch)")
-    if int(meta.get("format_version") or 0) != FORMAT_VERSION:
+    try:
+        format_version = int(meta.get("format_version") or 0)
+    except (TypeError, ValueError):
+        format_version = 0
+    if format_version != FORMAT_VERSION:
         raise RuntimeError(f"Unsupported Omni package format version: {meta.get('format_version')}")
-    if not str(meta.get("name") or "").strip() or not str(meta.get("version") or "").strip():
-        raise RuntimeError("Omni package metadata missing name or version")
+    name = str(meta.get("name") or "").strip()
+    version = str(meta.get("version") or "").strip()
+    arch = str(meta.get("arch") or "").strip()
+    if not name or not _PKGNAME_RE.match(name):
+        raise RuntimeError(f"Invalid Omni package name: {meta.get('name')!r}")
+    if not version:
+        raise RuntimeError("Omni package metadata missing version")
+    if (
+        any(ord(c) < 32 or ord(c) == 127 or c.isspace() or c in "/\\" for c in version)
+        or ".." in version
+    ):
+        raise RuntimeError(f"Invalid Omni package version: {version!r}")
+    if arch and (
+        any(ord(c) < 32 or ord(c) == 127 or c.isspace() or c in "/\\" for c in arch)
+        or ".." in arch
+    ):
+        raise RuntimeError(f"Invalid Omni package architecture: {arch!r}")
     for entry in meta.get("files") or []:
         rel = str((entry or {}).get("path") or "")
         if not _is_safe_rel_path(rel.lstrip("/")):

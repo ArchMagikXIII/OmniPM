@@ -258,7 +258,11 @@ def validate_manifest(
         ksha = str(kernel.get("sha256") or "").strip().lower()
         if not kver or not kpkg:
             raise ValueError("omni: manifest 'kernel' requires 'version' and 'package'")
-        if ksha and not omnios._SHA256_RE.match(ksha):
+        if not omnios._PKGNAME_RE.match(kpkg):
+            raise ValueError(f"omni: manifest kernel has invalid package name: {kpkg!r}")
+        if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in kver):
+            raise ValueError(f"omni: manifest kernel has invalid version: {kver!r}")
+        if not ksha or not omnios._SHA256_RE.match(ksha):
             raise ValueError(f"omni: manifest kernel has invalid SHA256: {ksha!r}")
         clean_kernel = {"version": kver, "package": kpkg, "sha256": ksha}
     min_ver = data.get("min_omnipm_version")

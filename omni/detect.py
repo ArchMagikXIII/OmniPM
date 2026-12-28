@@ -132,6 +132,10 @@ def detect_system() -> SystemInfo:
         except OSError:
             pass
     primary = _primary_manager(family, managers)
+    if family == "omnios" and primary is None:
+        # The OmniOS backend is built in; it does not need an `omni` binary
+        # on PATH to manage packages.
+        primary = "omni"
 
     # On Arch family, prefer pacman as primary but note AUR helpers.
     # If user is on Arch and has yay/paru, we keep pacman primary for official repos

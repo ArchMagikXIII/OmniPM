@@ -38,6 +38,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import tarfile
 import tempfile
 import time
@@ -308,6 +309,10 @@ def _read_pkginfo_with_zstd(pkg_path: Path, tool: str) -> Optional[Dict[str, obj
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return None
+    timer = threading.Timer(
+        60.0, lambda: proc.kill() if proc.poll() is None else None
+    )
+    timer.start()
     try:
         if proc.stdout is None:
             return None
@@ -321,6 +326,7 @@ def _read_pkginfo_with_zstd(pkg_path: Path, tool: str) -> Optional[Dict[str, obj
     except (tarfile.TarError, OSError, EOFError, RuntimeError):
         return None
     finally:
+        timer.cancel()
         try:
             if proc.stdout is not None:
                 proc.stdout.close()
@@ -423,7 +429,7 @@ def _tar_open(pkg_path: Path) -> Iterator[tarfile.TarFile]:
         try:
             with open(tmp_path, "wb") as out:
                 subprocess.run(
-                    cmd, stdout=out, stderr=subprocess.PIPE, check=True
+                    cmd, stdout=out, stderr=subprocess.PIPE, check=True, timeout=300
                 )
         except (OSError, subprocess.SubprocessError) as e:
             raise RuntimeError(
@@ -1015,6 +1021,7 @@ def _save_verified_index(cache: Path, index_bytes: bytes, sig_name: str,
     idx_tmp = cache / ".index.txt.part"
     idx_tmp.write_bytes(index_bytes)
     os.replace(idx_tmp, idx_file)
+    _INDEX_META_CACHE.clear()
     for old_sig in _SIG_NAMES:
         p = cache / f".{old_sig}"
         if old_sig != sig_name and p.exists():
@@ -1049,6 +1056,7 @@ def _save_unsigned_index(cache: Path, index_bytes: bytes) -> None:
     idx_tmp = cache / ".index.txt.part"
     idx_tmp.write_bytes(index_bytes)
     os.replace(idx_tmp, idx_file)
+    _INDEX_META_CACHE.clear()
     for old_sig in _SIG_NAMES:
         p = cache / f".{old_sig}"
         if p.exists():
@@ -1058,15 +1066,38 @@ def _save_unsigned_index(cache: Path, index_bytes: bytes) -> None:
                 pass
 
 
+_INDEX_META_CACHE: Dict[tuple, Tuple[str, Dict[str, Dict[str, object]]]] = {}
+
+
+def _cached_index_meta(cache: Path) -> Tuple[str, Dict[str, Dict[str, object]]]:
+    """Return (sha256, parsed metadata) of the saved index, cached by stat."""
+    idx = Path(cache) / ".index.txt"
+    try:
+        st = idx.lstat()
+    except OSError:
+        return "", {}
+    if not stat.S_ISREG(st.st_mode):
+        return "", {}
+    key = (str(idx), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    cached = _INDEX_META_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        index_text = idx.read_text(encoding="utf-8", errors="replace")
+        sha = _sha256_file(idx)
+    except OSError:
+        return "", {}
+    parsed = _parse_index_meta(index_text)
+    if len(_INDEX_META_CACHE) >= 64:
+        _INDEX_META_CACHE.clear()
+    value = (sha, parsed)
+    _INDEX_META_CACHE[key] = value
+    return value
+
+
 def _meta_index_sha256(cache: Path) -> str:
     """SHA256 of the saved signed index in a repo cache ("" when absent)."""
-    idx = Path(cache) / ".index.txt"
-    if not idx.is_file() or idx.is_symlink():
-        return ""
-    try:
-        return _sha256_file(idx)
-    except OSError:
-        return ""
+    return _cached_index_meta(cache)[0]
 
 
 def _meta_bound_to_index(cache: Path, meta: Optional[Dict[str, object]]) -> bool:
@@ -1080,16 +1111,9 @@ def _meta_bound_to_index(cache: Path, meta: Optional[Dict[str, object]]) -> bool
     if not meta:
         return False
     bound = str(meta.get("index_sha256") or "")
-    if not bound or bound != _meta_index_sha256(cache):
+    idx_sha, parsed = _cached_index_meta(cache)
+    if not bound or not idx_sha or bound != idx_sha:
         return False
-    idx = Path(cache) / ".index.txt"
-    if not idx.is_file() or idx.is_symlink():
-        return False
-    try:
-        index_text = idx.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    parsed = _parse_index_meta(index_text)
     stored = meta.get("packages")
     if not isinstance(stored, dict) or set(stored) != set(parsed):
         return False
@@ -2103,8 +2127,11 @@ def _safe_members(tf: tarfile.TarFile, root: Path) -> List[tarfile.TarInfo]:
     root_resolved = root.resolve()
     raw_members = tf.getmembers()
     symlink_paths: set = set()
+    member_names: set = set()
     for m in raw_members:
         name = posixpath.normpath(_norm(m.name))
+        if name:
+            member_names.add(name)
         if name and m.issym():
             symlink_paths.add(name)
     for m in raw_members:
@@ -2131,13 +2158,32 @@ def _safe_members(tf: tarfile.TarFile, root: Path) -> List[tarfile.TarInfo]:
         dest = root_resolved / norm_name
         if root_resolved not in dest.resolve().parents and dest.resolve() != root_resolved:
             raise ValueError(f"omni: refusing unsafe path in package: {m.name}")
-        if m.islnk() or m.issym():
+        if m.issym():
             target = m.linkname
             if os.path.isabs(target):
                 # absolute symlink target is fine inside the rootfs view
                 pass
             elif root_resolved not in (dest.parent / target).resolve().parents:
                 raise ValueError(f"omni: refusing escaping symlink in package: {m.name}")
+        elif m.islnk():
+            raw_target = _norm(m.linkname)
+            target = posixpath.normpath(raw_target)
+            if (
+                not target
+                or target in (".", "..")
+                or target.startswith(("../", "/"))
+                or os.path.isabs(raw_target)
+                or ".." in target.split("/")
+                or target not in member_names
+            ):
+                raise ValueError(
+                    f"omni: refusing unsafe hardlink in package: {m.name} -> {m.linkname}"
+                )
+            target_dest = root_resolved / target
+            if root_resolved not in target_dest.resolve().parents:
+                raise ValueError(
+                    f"omni: refusing escaping hardlink in package: {m.name} -> {m.linkname}"
+                )
         out.append(m)
     return out
 
@@ -2643,24 +2689,24 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         # Hardlink: copy the target member's content (meson
                         # installs duplicate files as hardlinks whose linkname
                         # tarfile cannot always resolve, e.g. via symlinked dirs).
-                        tname = posixpath.normpath(_norm(m.linkname)).lstrip("/")
+                        tname = posixpath.normpath(_norm(m.linkname))
                         target = by_name.get(tname)
                         tsrc = tf.extractfile(target) if target is not None else None
-                        if tsrc is not None:
-                            h = hashlib.sha256()
-                            with open(dest, "wb") as out:
-                                while True:
-                                    chunk = tsrc.read(1024 * 1024)
-                                    if not chunk:
-                                        break
-                                    h.update(chunk)
-                                    out.write(chunk)
-                            new_file_hashes[rel] = h.hexdigest()
-                            _apply_installed_mode(dest, rel, target.mode or m.mode)
-                        elif (root / tname).exists():
-                            os.link(root / tname, dest)
-                        else:
-                            os.symlink(m.linkname, dest)
+                        if tsrc is None:
+                            raise ValueError(
+                                f"omni: refusing unresolved hardlink in package: "
+                                f"{m.name} -> {m.linkname}"
+                            )
+                        h = hashlib.sha256()
+                        with open(dest, "wb") as out:
+                            while True:
+                                chunk = tsrc.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                h.update(chunk)
+                                out.write(chunk)
+                        new_file_hashes[rel] = h.hexdigest()
+                        _apply_installed_mode(dest, rel, target.mode or m.mode)
                         installed_files.append(rel)
                         continue
                     src = tf.extractfile(m)

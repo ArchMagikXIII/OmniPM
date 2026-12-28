@@ -64,6 +64,31 @@ def _quick_run(cmd: List[str], timeout: int = 30):
         return None
 
 
+def _confirm_sudo_paths(
+    paths: List[tuple], *, assume_yes: bool = False
+) -> bool:
+    """Allow sudo deletion only with --yes or an explicit interactive answer."""
+    if not paths:
+        return False
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        print(
+            "[omni] Warning: refusing sudo deletion in a non-interactive shell; "
+            "re-run with --yes to delete root-owned paths.",
+            file=sys.stderr,
+        )
+        return False
+    print("omni remove will delete these paths with sudo:")
+    for path, _recursive in paths:
+        print(f"  - {path}")
+    try:
+        answer = input("Delete them? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in ("y", "yes")
+
+
 def _detect_manager() -> Optional[str]:
     for m in ("pacman", "apt", "dnf", "xbps-install"):
         if _which(m):
@@ -619,7 +644,9 @@ def list_installs() -> list[dict[str, Any]]:
     return installs if isinstance(installs, list) else []
 
 
-def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
+def remove_install(
+    name_or_url: str = "", recent: bool = False, yes: bool = False
+) -> tuple[bool, str]:
     data = _load_manifest()
     installs = list(data.get("installs", []))
     if not installs:
@@ -739,6 +766,7 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
     # record claims install_prefix="/".
     allowed_roots = [r for r in (prefix, "/usr/local") if r and r != "/"]
     removed = []
+    sudo_pending: List[tuple] = []
 
     def _sudo_rm(path: str, recursive: bool = False) -> None:
         cmd = ["sudo", "rm"] + (["-rf"] if recursive else ["-f"]) + [path]
@@ -769,9 +797,9 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
                         shutil.rmtree(p, ignore_errors=True)
                     else:
                         os.remove(p)
+                    removed.append(p)
                 else:
-                    _sudo_rm(p, recursive=True)
-                removed.append(p)
+                    sudo_pending.append((p, True))
             except Exception:
                 pass
 
@@ -794,9 +822,9 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
                     try:
                         if os.access(p, os.W_OK):
                             os.remove(p)
+                            removed.append(p)
                         else:
-                            _sudo_rm(p)
-                        removed.append(p)
+                            sudo_pending.append((p, False))
                     except Exception:
                         pass
         except Exception:
@@ -817,11 +845,19 @@ def remove_install(name_or_url: str, recent: bool = False) -> tuple[bool, str]:
                 try:
                     if os.access(cand, os.W_OK):
                         os.remove(cand)
+                        removed.append(cand)
                     else:
-                        _sudo_rm(cand)
-                    removed.append(cand)
+                        sudo_pending.append((cand, False))
                 except Exception:
                     pass
+
+    if sudo_pending:
+        if _confirm_sudo_paths(sudo_pending, assume_yes=yes):
+            for path, recursive in sudo_pending:
+                if os.path.exists(path) or os.path.islink(path):
+                    _sudo_rm(path, recursive=recursive)
+                    if path not in removed:
+                        removed.append(path)
 
     # remove build dir
     if build_dir and os.path.exists(build_dir):
