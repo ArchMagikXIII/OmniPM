@@ -1633,6 +1633,12 @@ _VIRTUAL_DEP_ALIASES = {
     "dbus-user-session": "dbus",
     "dbus-session-bus": "dbus",
     "dbus-system-bus": "dbus",
+    # Arch split package names provided by libglvnd.
+    "libegl": "libglvnd",
+    "libgl": "libglvnd",
+    "libgles": "libglvnd",
+    "libglesv2": "libglvnd",
+    "libglx": "libglvnd",
 }
 
 

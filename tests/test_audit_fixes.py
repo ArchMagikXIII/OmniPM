@@ -581,6 +581,8 @@ class DryRunAndSafetyTests(unittest.TestCase):
         self.assertEqual(
             omnios._dep_base("default-dbus-session-bus (>= 1.0)"), "dbus"
         )
+        self.assertEqual(omnios._dep_base("libegl"), "libglvnd")
+        self.assertEqual(omnios._dep_base("libgl"), "libglvnd")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "root"
             staging = Path(td) / "stage"
