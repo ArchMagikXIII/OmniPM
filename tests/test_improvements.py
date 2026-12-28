@@ -1031,6 +1031,90 @@ class ToolchainVersionTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("1.95.1", msg)
 
+    def test_detect_manager_uses_omnios_native_manager_not_apt(self):
+        with (
+            mock.patch.object(bridge_module, "_is_omnios_host", return_value=True),
+            mock.patch.object(bridge_module, "_which", side_effect=lambda n: n in ("apt", "omni")),
+        ):
+            self.assertEqual(bridge_module._detect_manager(), "omni")
+        with (
+            mock.patch.object(bridge_module, "_is_omnios_host", return_value=False),
+            mock.patch.object(bridge_module, "_which", side_effect=lambda n: n == "apt"),
+        ):
+            self.assertEqual(bridge_module._detect_manager(), "apt")
+
+    def test_ensure_tool_installs_rustup_with_official_installer_without_manager(self):
+        calls = []
+        state = {"installed": False}
+
+        def fake_which(name):
+            if name == "cargo":
+                return True
+            if name == "rustup":
+                return state["installed"]
+            if name == "curl":
+                return True
+            return False
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ["cargo", "--version"]:
+                version = "1.101.0" if state["installed"] else "1.85.0"
+                return 0, f"cargo {version} (abc)", ""
+            if cmd[:2] == ["sh", "-c"]:
+                state["installed"] = True
+                return 0, "", ""
+            return 0, "", ""
+
+        cargo_bin = os.path.join(os.path.expanduser("~"), ".cargo", "bin")
+        with (
+            mock.patch.object(bridge_module, "_which", side_effect=fake_which),
+            mock.patch.object(bridge_module, "_run", side_effect=fake_run),
+            mock.patch.object(bridge_module, "_detect_manager", return_value=None),
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ok, msg = bridge_module._ensure_tool("cargo")
+            self.assertIn(cargo_bin, os.environ["PATH"].split(os.pathsep))
+        self.assertTrue(ok)
+        self.assertIn("1.101", msg)
+        self.assertTrue(
+            any(
+                c[:2] == ["sh", "-c"] and "sh.rustup.rs" in c[2]
+                for c in calls
+            )
+        )
+
+    def test_build_commands_use_install_script_for_virtual_cargo_workspace(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "Cargo.toml").write_text(
+                "[workspace]\nmembers = [\"member\"]\n", encoding="utf-8"
+            )
+            (base / "Makefile").write_text("all:\n\ttrue\n", encoding="utf-8")
+            script = base / "install.sh"
+            script.write_text("#!/bin/bash\n", encoding="utf-8")
+            with mock.patch.object(bridge_module, "_which", return_value=True):
+                cmds = bridge_module._detect_build_commands(
+                    str(base), str(base / "prefix"), False
+                )
+        self.assertEqual(cmds, [["bash", str(script)]])
+
+    def test_build_commands_keep_cargo_install_for_cargo_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "Cargo.toml").write_text(
+                "[package]\nname = \"demo\"\n", encoding="utf-8"
+            )
+            with mock.patch.object(bridge_module, "_which", return_value=True):
+                cmds = bridge_module._detect_build_commands(
+                    str(base), str(base / "prefix"), False
+                )
+        self.assertEqual(
+            cmds,
+            [["cargo", "install", "--path", ".", "--root", str(base / "prefix")]],
+        )
+
     def test_ensure_tool_installs_old_go_via_manager_and_rechecks(self):
         calls = []
         versions = [(1, 20, 0), (1, 22, 5)]

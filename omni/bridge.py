@@ -105,7 +105,32 @@ def _confirm_sudo_paths(
     return answer in ("y", "yes")
 
 
+def _is_omnios_host() -> bool:
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep and key.strip() == "ID":
+                    if value.strip().strip('"').strip("'").lower() == "omnios":
+                        return True
+    except OSError:
+        pass
+    try:
+        return any(
+            os.path.exists(p)
+            for p in (
+                "/etc/omni/repos.conf",
+                "/etc/omni/generation.json",
+                "/var/lib/omni/installed.json",
+            )
+        )
+    except OSError:
+        return False
+
+
 def _detect_manager() -> Optional[str]:
+    if _is_omnios_host():
+        return "omni" if _which("omni") else None
     for m in ("pacman", "apt", "dnf", "xbps-install"):
         if _which(m):
             return m
@@ -151,6 +176,9 @@ def _tool_version(tool: str) -> Optional[tuple[int, int, int]]:
 
 
 def _mgr_install_cmd(mgr: str, pkg: str) -> Optional[List[str]]:
+    if mgr == "omni":
+        cmd = ["omni", "install", "-y", pkg]
+        return cmd if os.geteuid() == 0 else ["sudo", *cmd]
     if mgr == "pacman":
         return ["sudo", "pacman", "-S", "--needed", "--noconfirm", pkg]
     if mgr == "apt":
@@ -162,16 +190,62 @@ def _mgr_install_cmd(mgr: str, pkg: str) -> Optional[List[str]]:
     return None
 
 
-def _install_rustup_stable(mgr: str) -> tuple[bool, str]:
-    if not _which("rustup"):
+def _cargo_bin_dir() -> str:
+    return os.path.join(os.path.expanduser("~"), ".cargo", "bin")
+
+
+def _prepend_cargo_bin() -> None:
+    bin_dir = _cargo_bin_dir()
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    if bin_dir not in parts:
+        os.environ["PATH"] = os.pathsep.join([bin_dir, *parts])
+
+
+def _find_rustup() -> Optional[str]:
+    if _which("rustup"):
+        return "rustup"
+    _prepend_cargo_bin()
+    if _which("rustup"):
+        return "rustup"
+    candidate = os.path.join(_cargo_bin_dir(), "rustup")
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def _install_rustup_official() -> bool:
+    if _which("curl"):
+        download = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs"
+    elif _which("wget"):
+        download = "wget -qO- https://sh.rustup.rs"
+    else:
+        print("[omni] Cannot install rustup: curl and wget are missing")
+        return False
+    print("[omni] Installing rustup with the official installer...")
+    cmd = [
+        "sh",
+        "-c",
+        f"{download} | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path",
+    ]
+    code, _, _ = _run(cmd, timeout=1200, stream=True)
+    return code == 0
+
+
+def _install_rustup_stable(mgr: Optional[str]) -> tuple[bool, str]:
+    rustup = _find_rustup()
+    if not rustup and mgr and mgr != "omni":
         cmd = _mgr_install_cmd(mgr, "rustup")
         if cmd:
             print("[omni] Installing rustup...")
             _run(cmd, timeout=900, stream=True)
-    if _which("rustup"):
+        rustup = _find_rustup()
+    if not rustup and _install_rustup_official():
+        rustup = _find_rustup()
+    if rustup:
+        _prepend_cargo_bin()
         print("[omni] Setting Rust toolchain: rustup default stable")
-        _run(["rustup", "toolchain", "install", "stable", "--profile", "minimal"], timeout=1200, stream=True)
-        code, _, _ = _run(["rustup", "default", "stable"], timeout=300, stream=True)
+        _run([rustup, "toolchain", "install", "stable", "--profile", "minimal"], timeout=1200, stream=True)
+        code, _, _ = _run([rustup, "default", "stable"], timeout=300, stream=True)
         if code == 0:
             return True, "rustup stable toolchain ready"
     return False, "could not install rustup stable toolchain"
@@ -192,11 +266,8 @@ def _ensure_tool(tool: str) -> tuple[bool, str]:
             f"need >={_format_tool_version((min_ver[0], min_ver[1], 0))}"
         )
         print(f"[omni] {old_msg}; trying to update...")
-        mgr = _detect_manager()
-        if not mgr:
-            return False, f"{old_msg} and no supported package manager found"
         if tool in ("rustc", "cargo"):
-            ok, msg = _install_rustup_stable(mgr)
+            ok, msg = _install_rustup_stable(_detect_manager())
             if ok:
                 new_ver = _tool_version(tool)
                 if new_ver and new_ver >= (min_ver[0], min_ver[1], 0):
@@ -207,6 +278,9 @@ def _ensure_tool(tool: str) -> tuple[bool, str]:
                     "Put ~/.cargo/bin before /usr/bin in PATH."
                 )
             return False, f"{old_msg}; {msg}"
+        mgr = _detect_manager()
+        if not mgr:
+            return False, f"{old_msg} and no supported package manager found"
         # Other tools: try the host package manager, then re-check the version.
         pkg = {
             "go": {"apt": "golang-go", "dnf": "golang", "pacman": "go", "xbps-install": "go"}.get(mgr, "go"),
@@ -223,9 +297,6 @@ def _ensure_tool(tool: str) -> tuple[bool, str]:
         return False, f"{old_msg}; could not upgrade it via {mgr}"
 
     mgr = _detect_manager()
-    if not mgr:
-        return False, f"{tool} missing and no supported package manager found"
-
     # Prefer rustup for Rust toolchain when cargo is missing
     if tool == "cargo":
         ok, msg = _install_rustup_stable(mgr)
@@ -239,7 +310,11 @@ def _ensure_tool(tool: str) -> tuple[bool, str]:
                     f"need >={_format_tool_version((min_ver[0], min_ver[1], 0))}"
                 )
             return True, msg
-        pkg = {"apt": "cargo", "dnf": "cargo", "xbps-install": "cargo", "pacman": "rust"}.get(mgr, "cargo")
+        if not mgr:
+            return False, f"{tool} missing; {msg}"
+        pkg = {"apt": "cargo", "dnf": "cargo", "xbps-install": "cargo", "pacman": "rust", "omni": "cargo"}.get(mgr, "cargo")
+    elif not mgr:
+        return False, f"{tool} missing and no supported package manager found"
     else:
         pkg = {
             "cmake": "cmake",
@@ -333,6 +408,49 @@ def _guess_source_urls(project: str) -> List[str]:
     return out
 
 
+def _cargo_manifest_is_virtual_workspace(src_dir: str) -> bool:
+    path = os.path.join(src_dir, "Cargo.toml")
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+    has_workspace = False
+    has_package = False
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+        if not (line.startswith("[") and line.endswith("]")):
+            continue
+        section = line[1:-1].strip()
+        if section == "workspace":
+            has_workspace = True
+        elif section == "package":
+            has_package = True
+    return has_workspace and not has_package
+
+
+def _makefile_has_install_target(src_dir: str) -> bool:
+    path = ""
+    for name in ("GNUmakefile", "makefile", "Makefile"):
+        candidate = os.path.join(src_dir, name)
+        if os.path.exists(candidate):
+            path = candidate
+            break
+    if not path:
+        return False
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                line = raw.split("#", 1)[0]
+                if line.startswith((" ", "\t")):
+                    continue
+                if re.match(r"^install\s*::?(?!=)", line):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _detect_build_commands(src_dir: str, prefix: str, system_install: bool) -> List[List[str]]:
     # Best-effort command plans. Prefer user prefix unless system_install requested.
     bin_dir = os.path.join(prefix, "bin")
@@ -361,7 +479,11 @@ def _detect_build_commands(src_dir: str, prefix: str, system_install: bool) -> L
         cmds.append(install_cmd)
         return cmds
 
-    if os.path.exists(os.path.join(src_dir, "Cargo.toml")) and _which("cargo"):
+    if (
+        os.path.exists(os.path.join(src_dir, "Cargo.toml"))
+        and _which("cargo")
+        and not _cargo_manifest_is_virtual_workspace(src_dir)
+    ):
         if system_install:
             # install to /usr/local/bin via cargo build + install binary
             return [
@@ -395,7 +517,11 @@ def _detect_build_commands(src_dir: str, prefix: str, system_install: bool) -> L
         cmds.append(install_cmd)
         return cmds
 
-    if os.path.exists(os.path.join(src_dir, "Makefile")) and _which("make"):
+    if (
+        os.path.exists(os.path.join(src_dir, "Makefile"))
+        and _which("make")
+        and _makefile_has_install_target(src_dir)
+    ):
         cmds = [["make", "-j"]]
         install_cmd = ["make", f"PREFIX={prefix}", "install"]
         if system_install and _which("sudo"):
