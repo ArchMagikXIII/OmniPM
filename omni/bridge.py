@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, List, Optional
@@ -54,6 +58,18 @@ def _path_within_roots(path: str, roots: List[str]) -> bool:
     except OSError:
         return False
     return False
+
+
+def _path_strictly_within(path: str, root: str) -> bool:
+    """True when ``path`` resolves inside ``root`` and is not ``root`` itself."""
+    try:
+        real_path = os.path.realpath(path)
+        real_root = os.path.realpath(root)
+        if real_path == real_root:
+            return False
+        return os.path.commonpath([real_root, real_path]) == real_root
+    except (OSError, ValueError):
+        return False
 
 
 def _quick_run(cmd: List[str], timeout: int = 30):
@@ -440,13 +456,63 @@ def _load_manifest() -> dict[str, Any]:
     return data
 
 
+@contextmanager
+def _manifest_lock():
+    """Serialize install-manifest changes across processes."""
+    p = _manifest_path()
+    lock_file = p + ".lock"
+    try:
+        os.makedirs(os.path.dirname(lock_file), exist_ok=True)
+        fh = open(lock_file, "a+")
+    except OSError:
+        yield
+        return
+    try:
+        raw = os.environ.get("OMNI_DB_LOCK_TIMEOUT", "").strip()
+        try:
+            timeout = float(raw) if raw else 60.0
+        except ValueError:
+            timeout = 60.0
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "omni: timed out waiting for the install manifest lock "
+                        f"{lock_file}; is another omni process running?"
+                    )
+                time.sleep(0.05)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
+
+
 def _save_manifest(data: dict[str, Any]) -> None:
     p = _manifest_path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, p)
+    parent = os.path.dirname(p) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp: Optional[str] = None
+    try:
+        fd, tmp = tempfile.mkstemp(
+            prefix=os.path.basename(p) + ".", suffix=".tmp", dir=parent
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, p)
+    except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
 
 
 def record_package_origin(
@@ -464,26 +530,27 @@ def record_package_origin(
     """
     if not name:
         return
-    data = _load_manifest()
-    origins = data.get("package_origins")
-    if not isinstance(origins, dict):
-        origins = {}
-    origins[str(name)] = {
-        "source_kind": str(source_kind or ""),
-        "repo": repo,
-        "manager": manager,
-        "version": version,
-        "source_url": source_url,
-        "installed_at": datetime.now(timezone.utc).isoformat(),
-    }
-    if len(origins) > 1000:
-        ordered = sorted(
-            origins.items(),
-            key=lambda kv: str((kv[1] or {}).get("installed_at") or ""),
-        )[-1000:]
-        origins = dict(ordered)
-    data["package_origins"] = origins
-    _save_manifest(data)
+    with _manifest_lock():
+        data = _load_manifest()
+        origins = data.get("package_origins")
+        if not isinstance(origins, dict):
+            origins = {}
+        origins[str(name)] = {
+            "source_kind": str(source_kind or ""),
+            "repo": repo,
+            "manager": manager,
+            "version": version,
+            "source_url": source_url,
+            "installed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if len(origins) > 1000:
+            ordered = sorted(
+                origins.items(),
+                key=lambda kv: str((kv[1] or {}).get("installed_at") or ""),
+            )[-1000:]
+            origins = dict(ordered)
+        data["package_origins"] = origins
+        _save_manifest(data)
 
 
 def get_package_origins() -> dict[str, dict[str, Any]]:
@@ -498,16 +565,17 @@ def get_package_origins() -> dict[str, dict[str, Any]]:
 def remove_package_origin(name: str) -> None:
     if not name:
         return
-    try:
-        data = _load_manifest()
-    except RuntimeError:
-        return
-    origins = data.get("package_origins")
-    if not isinstance(origins, dict) or name not in origins:
-        return
-    del origins[name]
-    data["package_origins"] = origins
-    _save_manifest(data)
+    with _manifest_lock():
+        try:
+            data = _load_manifest()
+        except RuntimeError:
+            return
+        origins = data.get("package_origins")
+        if not isinstance(origins, dict) or name not in origins:
+            return
+        del origins[name]
+        data["package_origins"] = origins
+        _save_manifest(data)
 
 
 def _collect_installed_files(result: BuildResult) -> list[str]:
@@ -547,29 +615,30 @@ def _collect_installed_files(result: BuildResult) -> list[str]:
 
 
 def _record_entry(entry: dict[str, Any]) -> None:
-    data = _load_manifest()
+    with _manifest_lock():
+        data = _load_manifest()
 
-    def _same(a: dict[str, Any]) -> bool:
-        if a.get("type") == "converted" and entry.get("type") == "converted":
-            target = entry.get("target") or "arch"
-            if (a.get("target") or "arch") != target:
-                return False
-            if target != "arch":
-                return bool(entry.get("package_name")) and a.get("package_name") == entry.get("package_name")
-            # A converted package may be re-converted from a newer upstream
-            # source; it still represents the same installed pacman package.
-            return bool(entry.get("pacman_name")) and a.get("pacman_name") == entry.get("pacman_name")
-        return (
-            a.get("type") == entry.get("type")
-            and a.get("project") == entry.get("project")
-            and a.get("source_url") == entry.get("source_url")
-            and a.get("pacman_name") == entry.get("pacman_name")
-        )
+        def _same(a: dict[str, Any]) -> bool:
+            if a.get("type") == "converted" and entry.get("type") == "converted":
+                target = entry.get("target") or "arch"
+                if (a.get("target") or "arch") != target:
+                    return False
+                if target != "arch":
+                    return bool(entry.get("package_name")) and a.get("package_name") == entry.get("package_name")
+                # A converted package may be re-converted from a newer upstream
+                # source; it still represents the same installed pacman package.
+                return bool(entry.get("pacman_name")) and a.get("pacman_name") == entry.get("pacman_name")
+            return (
+                a.get("type") == entry.get("type")
+                and a.get("project") == entry.get("project")
+                and a.get("source_url") == entry.get("source_url")
+                and a.get("pacman_name") == entry.get("pacman_name")
+            )
 
-    installs = [e for e in data.get("installs", []) if not _same(e)]
-    installs.append(entry)
-    data["installs"] = installs[-100:]
-    _save_manifest(data)
+        installs = [e for e in data.get("installs", []) if not _same(e)]
+        installs.append(entry)
+        data["installs"] = installs[-100:]
+        _save_manifest(data)
 
 
 def record_install(result: BuildResult, system_install: bool = False) -> None:
@@ -644,6 +713,30 @@ def list_installs() -> list[dict[str, Any]]:
     return installs if isinstance(installs, list) else []
 
 
+def _entry_matches(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    fields = (
+        "type", "target", "project", "pacman_name", "package_name",
+        "source_url", "package_file", "installed_at",
+    )
+    return all(a.get(f) == b.get(f) for f in fields)
+
+
+def _remove_manifest_entry(
+    target: dict[str, Any], origin_name: Optional[str] = None
+) -> None:
+    with _manifest_lock():
+        data = _load_manifest()
+        installs = data.get("installs", [])
+        data["installs"] = [
+            e for e in installs
+            if not (isinstance(e, dict) and _entry_matches(e, target))
+        ]
+        origins = data.get("package_origins")
+        if origin_name and isinstance(origins, dict):
+            origins.pop(origin_name, None)
+        _save_manifest(data)
+
+
 def remove_install(
     name_or_url: str = "", recent: bool = False, yes: bool = False
 ) -> tuple[bool, str]:
@@ -707,18 +800,14 @@ def remove_install(
                     return False, f"{removers[entry_target][0]} failed for '{pkg_name}': {e}"
                 if p.returncode != 0:
                     return False, f"{removers[entry_target][0]} failed for '{pkg_name}' (exit {p.returncode})."
-                new_installs = [e for e in installs if e is not target]
-                data["installs"] = new_installs
-                _save_manifest(data)
+                _remove_manifest_entry(target)
                 kept = target.get("package_file")
                 msg = f"Removed {entry_target} package '{pkg_name}'."
                 if kept:
                     msg += f" Converted package file kept at: {kept}"
                 return True, msg
         # Not registered with the native manager (or the manager is missing).
-        new_installs = [e for e in installs if e is not target]
-        data["installs"] = new_installs
-        _save_manifest(data)
+        _remove_manifest_entry(target)
         return True, (
             f"'{pkg_name}' is not registered in the {entry_target} package database; "
             "cleared Omni tracking without deleting any files."
@@ -738,9 +827,7 @@ def remove_install(
                 return False, f"pacman -R failed for '{pacman_name}': {e}"
             if p.returncode != 0:
                 return False, f"pacman -R failed for '{pacman_name}' (exit {p.returncode})."
-            new_installs = [e for e in installs if e is not target]
-            data["installs"] = new_installs
-            _save_manifest(data)
+            _remove_manifest_entry(target)
             kept = target.get("package_file")
             msg = f"Removed pacman package '{pacman_name}'."
             if kept:
@@ -751,9 +838,7 @@ def remove_install(
         # Not registered with pacman (already removed manually, or pacman is
         # unavailable). Never manually delete recorded system paths: they may
         # now belong to a different package. Just clear Omni's tracking entry.
-        new_installs = [e for e in installs if e is not target]
-        data["installs"] = new_installs
-        _save_manifest(data)
+        _remove_manifest_entry(target)
         return True, (
             f"'{pacman_name or target.get('project')}' is not registered in the pacman "
             "database; cleared Omni tracking without deleting any files."
@@ -859,17 +944,21 @@ def remove_install(
                     if path not in removed:
                         removed.append(path)
 
-    # remove build dir
+    # remove build dir only when it is a real directory inside the build cache
+    build_cache = os.path.expanduser("~/.cache/omnipkg/builds")
     if build_dir and os.path.exists(build_dir):
-        shutil.rmtree(build_dir, ignore_errors=True)
-        removed.append(build_dir)
+        if os.path.islink(build_dir) or not _path_strictly_within(build_dir, build_cache):
+            print(
+                "[omni] Warning: refusing to delete build directory outside "
+                f"the build cache: {build_dir}",
+                file=sys.stderr,
+            )
+        else:
+            shutil.rmtree(build_dir, ignore_errors=True)
+            removed.append(build_dir)
 
     # update manifest
-    new_installs = [e for e in installs if e is not target]
-    data["installs"] = new_installs
-    _save_manifest(data)
-    if project:
-        remove_package_origin(project)
+    _remove_manifest_entry(target, project or None)
 
     msg = f"Removed tracked install '{project}'."
     if removed:

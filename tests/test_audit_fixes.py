@@ -5,9 +5,11 @@ import io
 import json
 import os
 import stat
+import subprocess
 import tarfile
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -573,6 +575,85 @@ class DryRunAndSafetyTests(unittest.TestCase):
                 tf.addfile(ti, io.BytesIO(data))
             with self.assertRaises(RuntimeError):
                 native.read_omni_package(str(pkg))
+
+    def test_remove_refuses_build_dir_outside_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            victim_dir = base / "project"
+            victim_dir.mkdir()
+            victim = victim_dir / "work.txt"
+            victim.write_text("keep", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HOME": str(base)}):
+                bridge._record_entry(
+                    {
+                        "type": "source",
+                        "project": "demo",
+                        "source_url": "https://example.invalid/demo",
+                        "install_prefix": str(base / "prefix"),
+                        "build_dir": str(victim_dir),
+                        "installed_files": [],
+                    }
+                )
+                ok, _msg = bridge.remove_install("demo")
+            self.assertTrue(ok)
+            self.assertTrue(victim.exists())
+
+    def test_manifest_lock_preserves_concurrent_origins(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"HOME": td}):
+                names = [f"pkg{i}" for i in range(4)]
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    list(
+                        pool.map(
+                            lambda n: bridge.record_package_origin(
+                                n, "arch", repo="extra"
+                            ),
+                            names,
+                        )
+                    )
+                origins = bridge.get_package_origins()
+            for name in names:
+                self.assertIn(name, origins)
+            self.assertEqual([p for p in os.listdir(td) if ".tmp" in p], [])
+
+    def test_update_steps_yes_avoids_interactive_steps(self):
+        info = SystemInfo(
+            distro_family="unknown", package_managers=[], primary_manager=None
+        )
+        with (
+            mock.patch.object(
+                cli.shutil,
+                "which",
+                side_effect=lambda t: t
+                if t in ("pacdiff", "flatpak", "fwupdmgr")
+                else None,
+            ),
+            mock.patch.object(cli, "_flatpak_has_remotes", return_value=True),
+        ):
+            steps = cli._update_steps(info, yes=True)
+        labels = [name for name, _cmds in steps]
+        all_cmds = [cmd for _name, cmds in steps for cmd in cmds]
+        self.assertNotIn("Configuration update", labels)
+        self.assertNotIn(["pacdiff"], all_cmds)
+        self.assertIn(["flatpak", "update", "--noninteractive", "--user"], all_cmds)
+        self.assertIn(["flatpak", "update", "--noninteractive", "--system"], all_cmds)
+        self.assertIn(["fwupdmgr", "update", "-y"], all_cmds)
+
+    def test_self_update_reports_timeout(self):
+        err = io.StringIO()
+        with (
+            mock.patch.object(cli, "_source_checkout", return_value="/fake/repo"),
+            mock.patch.object(cli, "_pipx_manages_omnipkg", return_value=False),
+            mock.patch.object(
+                cli.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired("git", 300),
+            ),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = cli.cmd_self_update(__import__("argparse").Namespace())
+        self.assertEqual(rc, 1)
+        self.assertIn("self-update command failed", err.getvalue())
 
     def test_sudo_remove_refused_without_yes(self):
         with tempfile.TemporaryDirectory() as td:

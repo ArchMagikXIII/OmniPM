@@ -1790,13 +1790,19 @@ def _update_steps(info, yes: bool = False) -> List[tuple[str, List[List[str]]]]:
             ("System update", [["sudo", "zypper", *zi, "refresh"], ["sudo", "zypper", *zi, "update"]])
         )
 
-    if shutil.which("pacdiff"):
+    if shutil.which("pacdiff") and not yes:
+        # pacdiff is always interactive; skip it in -y/automated updates.
         steps.append(("Configuration update", [["pacdiff"]]))
+    flatpak_yes = ["--noninteractive"] if yes else []
     if shutil.which("flatpak"):
         if _flatpak_has_remotes("--user"):
-            steps.append(("Flatpak User Packages", [["flatpak", "update", "--user"]]))
+            steps.append(
+                ("Flatpak User Packages", [["flatpak", "update", *flatpak_yes, "--user"]])
+            )
         if _flatpak_has_remotes("--system"):
-            steps.append(("Flatpak System Packages", [["flatpak", "update", "--system"]]))
+            steps.append(
+                ("Flatpak System Packages", [["flatpak", "update", *flatpak_yes, "--system"]])
+            )
     if shutil.which("snap"):
         steps.append(("Snap", [["sudo", "snap", "refresh"]]))
     if shutil.which("pipx"):
@@ -1806,8 +1812,9 @@ def _update_steps(info, yes: bool = False) -> List[tuple[str, List[List[str]]]]:
     if shutil.which("tldr"):
         steps.append(("tldr", [["tldr", "--update"]]))
     if shutil.which("fwupdmgr"):
+        fwupd_update = ["fwupdmgr", "update"] + (["-y"] if yes else [])
         steps.append(
-            ("fwupd", [["fwupdmgr", "refresh", "--force"], ["fwupdmgr", "update"]])
+            ("fwupd", [["fwupdmgr", "refresh", "--force"], fwupd_update])
         )
     if shutil.which("micro"):
         steps.append(("micro", [["micro", "-plugin", "update"]]))
@@ -1958,6 +1965,18 @@ def _omnipm_pin_satisfied(pin: str, min_version: str = "") -> bool:
     return False
 
 
+def _self_update_run(cmd: List[str], *, timeout: int = 600):
+    """Run a self-update command with a timeout; return None on failure."""
+    try:
+        return subprocess.run(cmd, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(
+            f"[omni] self-update command failed: {shlex.join(cmd)}: {e}",
+            file=sys.stderr,
+        )
+        return None
+
+
 def _install_from_github_main(version: str) -> int:
     """Install the current GitHub main branch with pipx or pip."""
     pipx_managed = _pipx_manages_omnipkg()
@@ -1968,13 +1987,13 @@ def _install_from_github_main(version: str) -> int:
             f"https://codeload.github.com/{_SELF_UPDATE_REPO}/tar.gz/refs/heads/main"
         )
     if pipx_managed:
-        p = subprocess.run(["pipx", "install", target, "--force"], text=True)
+        p = _self_update_run(["pipx", "install", target, "--force"])
     else:
-        p = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", target], text=True
+        p = _self_update_run(
+            [sys.executable, "-m", "pip", "install", "--upgrade", target]
         )
-    if p.returncode != 0:
-        return p.returncode
+    if p is None or p.returncode != 0:
+        return p.returncode if p is not None else 1
     print(f"Omni updated to {version} (GitHub main).")
     return 0
 
@@ -2667,9 +2686,9 @@ def cmd_self_update(args: argparse.Namespace) -> int:
     repo = _source_checkout()
     if repo is not None:
         print("[omni] Updating source repo (git pull)...")
-        p = subprocess.run(["git", "-C", repo, "pull", "--ff-only"], text=True)
-        if p.returncode != 0:
-            return p.returncode
+        p = _self_update_run(["git", "-C", repo, "pull", "--ff-only"], timeout=300)
+        if p is None or p.returncode != 0:
+            return p.returncode if p is not None else 1
         if _pipx_manages_omnipkg():
             editable_repo = _pipx_editable_repo()
             if editable_repo and os.path.realpath(editable_repo) == os.path.realpath(repo):
@@ -2678,13 +2697,13 @@ def cmd_self_update(args: argparse.Namespace) -> int:
                 print("[omni] pipx editable install already tracks this checkout.")
             else:
                 print("[omni] Installing editable checkout into pipx...")
-                p = subprocess.run(["pipx", "install", "-e", repo, "--force"], text=True)
-                if p.returncode != 0:
+                p = _self_update_run(["pipx", "install", "-e", repo, "--force"])
+                if p is None or p.returncode != 0:
                     print("[omni] pipx refresh failed; recreating pipx venv...")
-                    subprocess.run(["pipx", "uninstall", "omnipkg"], text=True)
-                    p = subprocess.run(["pipx", "install", "-e", repo], text=True)
-                if p.returncode != 0:
-                    return p.returncode
+                    _self_update_run(["pipx", "uninstall", "omnipkg"], timeout=120)
+                    p = _self_update_run(["pipx", "install", "-e", repo])
+                if p is None or p.returncode != 0:
+                    return p.returncode if p is not None else 1
         print("Omni updated.")
         return 0
 
@@ -2724,19 +2743,18 @@ def cmd_self_update(args: argparse.Namespace) -> int:
         return 1
     try:
         if pipx_managed:
-            p = subprocess.run(["pipx", "install", wheel_path, "--force"], text=True)
+            p = _self_update_run(["pipx", "install", wheel_path, "--force"])
         else:
-            p = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--upgrade", wheel_path],
-                text=True,
+            p = _self_update_run(
+                [sys.executable, "-m", "pip", "install", "--upgrade", wheel_path]
             )
     finally:
         try:
             os.remove(wheel_path)
         except OSError:
             pass
-    if p.returncode != 0:
-        return p.returncode
+    if p is None or p.returncode != 0:
+        return p.returncode if p is not None else 1
     print("Omni updated.")
     return 0
 

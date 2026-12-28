@@ -20,10 +20,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 from pathlib import Path
 
 
@@ -83,6 +85,8 @@ def _zstd_pkginfo(pkg: Path) -> dict:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return {}
+    timer = threading.Timer(60.0, lambda: proc.kill() if proc.poll() is None else None)
+    timer.start()
     try:
         if proc.stdout is None:
             return {}
@@ -91,6 +95,7 @@ def _zstd_pkginfo(pkg: Path) -> dict:
     except (tarfile.TarError, OSError, EOFError):
         return {}
     finally:
+        timer.cancel()
         if proc.poll() is None:
             proc.terminate()
         try:
@@ -98,7 +103,11 @@ def _zstd_pkginfo(pkg: Path) -> dict:
                 proc.stdout.close()
         except OSError:
             pass
-        proc.wait()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 def build_index(repo: Path, with_meta: bool = True) -> int:
@@ -147,13 +156,19 @@ def sign_index(repo: Path, key: Path) -> int:
         return 1
     index = repo / "index.txt"
     sig = repo / "index.txt.sig"
+    sig_tmp = repo / ".index.txt.sig.tmp"
     proc = subprocess.run(
-        ["openssl", "dgst", "-sha256", "-sign", str(key), "-out", str(sig), str(index)],
-        capture_output=True, text=True, check=False,
+        ["openssl", "dgst", "-sha256", "-sign", str(key), "-out", str(sig_tmp), str(index)],
+        capture_output=True, text=True, check=False, timeout=120,
     )
     if proc.returncode != 0:
+        try:
+            sig_tmp.unlink()
+        except OSError:
+            pass
         print(f"error: openssl signing failed: {proc.stderr.strip()}", file=sys.stderr)
         return 1
+    os.replace(sig_tmp, sig)
     print(f"wrote {sig}")
     return 0
 
@@ -189,11 +204,22 @@ def main() -> int:
     if not args.key.is_file():
         print(f"error: private key not found: {args.key}", file=sys.stderr)
         return 1
+    index = repo / "index.txt"
+    old_index = index.read_bytes() if index.is_file() else None
     rc = build_index(repo, with_meta=not args.no_meta)
     if rc:
         return rc
     rc = sign_index(repo, args.key)
     if rc:
+        # Keep the repo consistent: restore the previous index if signing fails.
+        try:
+            if old_index is None:
+                index.unlink()
+            else:
+                index.write_bytes(old_index)
+            print("restored previous index.txt after signing failure", file=sys.stderr)
+        except OSError as e:
+            print(f"warning: could not restore previous index.txt: {e}", file=sys.stderr)
         return rc
     if args.pubkey:
         return verify_index(repo, args.pubkey)
