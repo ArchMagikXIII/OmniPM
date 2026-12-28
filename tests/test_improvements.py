@@ -275,7 +275,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             return types.SimpleNamespace(returncode=0)
 
         buf = io.StringIO()
-        with mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
+        with mock.patch("omni.cli._is_omnios_system_install", return_value=False), mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
             "omni.cli._pipx_manages_omnipkg", return_value=True
         ), mock.patch(
             "omni.cli._latest_github_release",
@@ -295,7 +295,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
 
     def test_self_update_up_to_date(self):
         buf = io.StringIO()
-        with mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
+        with mock.patch("omni.cli._is_omnios_system_install", return_value=False), mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
             "omni.cli._pipx_manages_omnipkg", return_value=True
         ), mock.patch(
             "omni.cli._latest_github_release",
@@ -313,6 +313,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         self.assertIn("up to date", buf.getvalue())
 
     def test_self_update_falls_back_to_github_main(self):
+        # (guard mocked off below via _is_omnios_system_install)
         calls = []
 
         def fake_run(cmd, **_kwargs):
@@ -320,7 +321,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             return types.SimpleNamespace(returncode=0)
 
         buf = io.StringIO()
-        with mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
+        with mock.patch("omni.cli._is_omnios_system_install", return_value=False), mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
             "omni.cli._pipx_manages_omnipkg", return_value=True
         ), mock.patch(
             "omni.cli._latest_github_release",
@@ -354,7 +355,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
 
     def test_self_update_not_detected(self):
         buf = io.StringIO()
-        with mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
+        with mock.patch("omni.cli._is_omnios_system_install", return_value=False), mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
             "omni.cli._pipx_manages_omnipkg", return_value=False
         ), mock.patch("omni.cli._pip_distribution_exists", return_value=False), contextlib.redirect_stdout(
             buf

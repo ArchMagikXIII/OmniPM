@@ -18,6 +18,7 @@ class SystemInfo:
     package_managers: List[str] = field(default_factory=list)
     primary_manager: Optional[str] = None
     distro_family: str = "unknown"  # debian, arch, fedora, void, suse, unknown
+    release_model: str = ""  # omnios => rolling (continuous newest-in-repo)
 
 
 def _read_os_release() -> dict:
@@ -143,6 +144,10 @@ def detect_system() -> SystemInfo:
     if family == "arch" and "pacman" in managers:
         primary = "pacman"
 
+    # OmniOS is rolling-release: no fixed generations/releases. `omni
+    # update`/`omni upgrade` always move every package to the newest
+    # version in the signed repos.
+    release_model = "rolling" if family == "omnios" else ""
     return SystemInfo(
         os_id=os_id,
         os_id_like=id_like,
@@ -152,6 +157,7 @@ def detect_system() -> SystemInfo:
         package_managers=managers,
         primary_manager=primary,
         distro_family=family,
+        release_model=release_model,
     )
 
 

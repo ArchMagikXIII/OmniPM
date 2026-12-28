@@ -448,7 +448,13 @@ def _tar_open(pkg_path: Path) -> Iterator[tarfile.TarFile]:
 # repos / search
 # --------------------------------------------------------------------------
 
-_REMOTE_CACHE_TTL = 6 * 3600
+# OmniOS is a rolling-release distro: there are no frozen release
+# generations. `omni update` compares installed packages against the
+# newest version in the signed repos on every run, so remote indexes are
+# re-fetched (ETag/Last-Modified revalidated where supported) rather than
+# trusting a multi-hour cache. The TTL only bounds how fresh a *verified*
+# cache may be for read-only queries (search/info) that do not refresh.
+_REMOTE_CACHE_TTL = 0
 _LAST_REPO_ERRORS: Dict[str, str] = {}
 
 

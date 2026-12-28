@@ -222,6 +222,7 @@ def cmd_detect(args: argparse.Namespace) -> int:
         "version": info.version,
         "arch": info.arch,
         "distro_family": info.distro_family,
+        "release_model": getattr(info, "release_model", "") or ("rolling" if getattr(info, "distro_family", "") == "omnios" else ""),
         "primary_manager": info.primary_manager,
         "package_managers": info.package_managers,
     }
@@ -236,6 +237,8 @@ def cmd_detect(args: argparse.Namespace) -> int:
     _print_kv("Version", info.version or "(unknown)")
     _print_kv("Arch", info.arch)
     _print_kv("Distro family", info.distro_family)
+    if getattr(info, "release_model", "") == "rolling" or info.distro_family == "omnios":
+        _print_kv("Release model", "rolling (continuous newest-in-repo updates)")
     _print_kv("Primary package manager", info.primary_manager or "(none found)")
     _print_kv("Available managers", ", ".join(info.package_managers) or "(none found)")
     print()
@@ -2195,8 +2198,28 @@ def _download_github_wheel(url: str, expected_sha256: Optional[str] = None) -> O
         return None
 
 
+def _is_omnios_system_install() -> bool:
+    """True on a live OmniOS system where omni is the system .omni package.
+
+    OmniOS is rolling-release: omni itself is upgraded like every other
+    package from the signed repos by `omni update`. Pip/pipx self-update
+    must never overwrite the system copy on OmniOS.
+    """
+    try:
+        info = detect_system()
+    except Exception:
+        return False
+    if getattr(info, "distro_family", "") != "omnios":
+        return False
+    # A source checkout run explicitly still manages itself via git pull;
+    # the pip path is the dangerous one (foreign wheel over system omni).
+    return _source_checkout() is None
+
+
 def _self_update_available() -> bool:
     """True when cmd_self_update has something to update (checkout/pipx/pip)."""
+    if _is_omnios_system_install():
+        return False
     return bool(
         _source_checkout() or _pipx_manages_omnipkg() or _pip_distribution_exists()
     )
@@ -2535,7 +2558,7 @@ def cmd_update(args: argparse.Namespace) -> int:
         print("\n[Omni-native packages]")
         for pkg_name, version in native_packages:
             print(f"  {pkg_name} {version}".rstrip())
-        print("Omni-native packages are listed here; omni update cannot upgrade them yet.")
+        print("Omni-native packages are listed here; they are upgraded by `omni update` like other packages (rolling).")
     if not args.yes:
         if not sys.stdin.isatty():
             # still run in non-interactive contexts only when explicitly confirmed by flag
@@ -2599,6 +2622,14 @@ def cmd_update(args: argparse.Namespace) -> int:
             **extra_kwargs,
         )
         results.append(("OmniOS packages", rc == 0))
+        if rc == 0:
+            try:
+                from pathlib import Path as _RP
+                from . import rolling as _rolling
+                _rolling.record_rolling_update(
+                    _RP("/"), packages=len(omnios_upgrades))
+            except Exception:
+                pass
 
     if has_converted:
         print("\n[Converted packages]")
@@ -2627,7 +2658,15 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
-    """OmniOS generation-based system upgrade from a signed release manifest."""
+    """Rolling system upgrade for OmniOS.
+
+    OmniOS is rolling-release: there is no next fixed generation. This
+    command updates every installed package to the newest version in the
+    signed repos (the same plan `omni update` applies), takes a Btrfs
+    snapshot first, and records the run in /etc/omni/rolling.json. The
+    legacy signed-manifest generation flow remains available with
+    --manifest for offline/installer use.
+    """
     from pathlib import Path as _P
     from . import upgrade as _upgrade
 
@@ -2636,18 +2675,16 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     info = detect_system()
     if not _is_omnios_host(info) and not root_arg:
         print(
-            "`omni upgrade` is for OmniOS generation upgrades from a signed release manifest.\n"
+            "`omni upgrade` performs the OmniOS rolling system upgrade.\n"
             "On this host, use `omni update` instead."
         )
         return 1
 
     needs_root = _omnios_needs_root(root)
+    # Legacy escape hatches (key trust / rollback / adopt / signed manifest)
+    # stay available through the privileged helper exactly as before.
     try:
         key_file = getattr(args, "key", None)
-        # --key requires an explicit public-key FILE (see argparse). There is
-        # deliberately no bare `--key` keygen path: generating a fresh
-        # keypair and trusting it on the spot would make signature
-        # verification meaningless.
         if key_file:
             if needs_root:
                 rc = _run_omnios_privileged("upgrade_key", {
@@ -2673,6 +2710,81 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 f"(kernel: {state.get('kernel') or 'unknown'})."
             )
             return 0
+    except (ValueError, RuntimeError, OSError) as e:
+        print(str(e))
+        return 1
+
+    manifest_mode = bool(getattr(args, "manifest", False))
+    if manifest_mode:
+        return _cmd_upgrade_manifest(args, root, needs_root)
+
+    # --- Rolling upgrade (default) ---
+    # Build the same newest-in-repo plan `omni update` uses.
+    try:
+        from .updates import plan_updates
+        decisions = plan_updates(info)
+    except Exception as e:
+        print(f"omni: could not build rolling upgrade plan: {e}")
+        return 1
+    upgrades = [
+        d for d in decisions
+        if getattr(d, "source_kind", "") == "omni" and getattr(d, "action", "") == "upgrade"
+    ]
+    blocked = [d for d in decisions if getattr(d, "action", "") == "blocked"]
+    print("OmniOS rolling upgrade")
+    print("  Release model: rolling (newest version in repos, no fixed generations)")
+    if upgrades:
+        print(f"  {len(upgrades)} package(s) to upgrade:")
+        for d in upgrades:
+            print(f"    {d.name}: {d.installed_version} -> {d.candidate_version}")
+    else:
+        print("  System is up to date (no newer package versions in repos).")
+    for d in blocked:
+        print(f"  blocked: {d.name}: {getattr(d, 'reason', '')}")
+    if getattr(args, "plan", False):
+        return 0
+    if not upgrades:
+        return 0
+    if not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            print("Run `omni upgrade -y` to proceed non-interactively.")
+            return 1
+        if not _confirm("Apply this rolling upgrade now? [y/N] "):
+            print("Aborted.")
+            return 0
+    snap_path = _snapshot_before_update()
+    if snap_path:
+        print(f"\n[Snapshot] Btrfs snapshot saved: {snap_path}")
+    names = [d.name for d in upgrades]
+    expected_versions = {d.name: str(d.candidate_version) for d in upgrades if d.candidate_version}
+    expected_hashes = {
+        d.name: str(d.candidate.sha256) for d in upgrades
+        if getattr(d, "candidate", None) is not None
+        and getattr(d.candidate, "sha256", None)
+    }
+    extra = {"expected_hashes": expected_hashes} if expected_hashes else {}
+    rc = _omnios_install_command(
+        names, root=str(root), dry_run=False, force=False,
+        expected_versions=expected_versions or None,
+        allow_replace=True, allow_base=True, **extra,
+    )
+    if rc == 0:
+        try:
+            from . import rolling as _rolling
+            _rolling.record_rolling_update(root, packages=len(names))
+            print(f"Rolling upgrade complete: {len(names)} package(s) updated.")
+        except Exception:
+            print(f"Rolling upgrade complete: {len(names)} package(s) updated.")
+        reboot_names = [n for n in names if n in ("glibc", "systemd", "linux", "linux-omnios", "linux-cachyos")]
+        if reboot_names:
+            print("Reboot recommended: " + ", ".join(reboot_names))
+    return rc
+
+
+def _cmd_upgrade_manifest(args, root, needs_root) -> int:
+    """Legacy signed-manifest generation upgrade (explicit --manifest only)."""
+    from . import upgrade as _upgrade
+    try:
         current = _upgrade.load_generation(root)
         if current is None:
             print(
@@ -2680,8 +2792,6 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 "record the current system as generation 0."
             )
             if not getattr(args, "plan", False):
-                # A real apply without adoption would skip the downgrade and
-                # generation-chain checks entirely; refuse it.
                 return 1
         repo_url = getattr(args, "repo", None) or _upgrade.default_remote_repo(root)
         if not repo_url:
@@ -2703,7 +2813,6 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     except (ValueError, RuntimeError, OSError) as e:
         print(str(e))
         return 1
-
     for line in _upgrade.format_upgrade_plan(plan):
         print(line)
     pin = getattr(plan, "omnipm_pin", "") or ""
@@ -2728,9 +2837,6 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             print("Aborted.")
             return 0
     if pin and not pin_satisfied:
-        # Never pip-install a replacement omni from git as the invoking user
-        # and never run the transaction with the wrong omni process anyway:
-        # refuse, and let the signed repo update deliver the pinned omni.
         print(
             f"omni: refusing generation upgrade: this OmniPM {__version__} does "
             f"not satisfy the manifest pin ({pin[:12]}). Update OmniPM first "
@@ -2756,7 +2862,6 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     if plan.reboot_reasons:
         print("Reboot recommended: " + ", ".join(plan.reboot_reasons))
     return 0
-
 
 def cmd_repo(args: argparse.Namespace) -> int:
     """Manage OmniOS package repositories in <root>/etc/omni/repos.conf."""
@@ -2820,6 +2925,11 @@ def cmd_self_update(args: argparse.Namespace) -> int:
     refresh when pipx manages the install). Other installs (pipx wheel or
     pip) are updated from the newest GitHub release wheel.
     """
+    if _is_omnios_system_install():
+        print("[omni] On OmniOS, omni is a system package and updates with "
+              "`omni update` from the signed rolling repos. "
+              "Self-update via pip/pipx is disabled on OmniOS.")
+        return 0
     repo = _source_checkout()
     if repo is not None:
         print("[omni] Updating source repo (git pull)...")
@@ -5139,18 +5249,19 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--plan", action="store_true", help="Show the update plan (source, newest version, conflict checks) without updating")
     u.set_defaults(func=cmd_update)
 
-    ug = sub.add_parser("upgrade", help="Upgrade an OmniOS system between signed release generations")
-    ug.add_argument("--plan", action="store_true", help="Show the generation upgrade plan without modifying the system")
+    ug = sub.add_parser("upgrade", help="Rolling system upgrade: update OmniOS to the newest package versions in the signed repos (alias of `omni update` on OmniOS; --manifest keeps signed-manifest mode)")
+    ug.add_argument("--plan", action="store_true", help="Show the rolling upgrade plan without modifying the system")
     ug.add_argument("-y", "--yes", action="store_true", help="Do not prompt before upgrading")
     ug.add_argument("--root", help="Target OmniOS root prefix")
     ug.add_argument("--repo", help="HTTPS repo URL hosting signed manifest.json")
-    ug.add_argument("--adopt", action="store_true", help="Record the current install as generation 0")
+    ug.add_argument("--adopt", action="store_true", help="(legacy) Record the current install as generation 0 for signed-manifest mode; not needed for rolling")
     ug.add_argument(
         "--key", metavar="FILE",
         help="Trust this release PUBLIC key file (a keypair is never generated or auto-trusted)",
     )
     ug.add_argument("--rollback", action="store_true", help="Restore DB and generation marker from the previous backup")
-    ug.add_argument("--force", action="store_true", help="Allow generation downgrade")
+    ug.add_argument("--force", action="store_true", help="Allow downgrade (signed-manifest mode)")
+    ug.add_argument("--manifest", action="store_true", help="Legacy signed-manifest generation mode (offline/installer); default is rolling")
     ug.set_defaults(func=cmd_upgrade)
 
     rp = sub.add_parser("repo", help="Manage OmniOS package repositories (/etc/omni/repos.conf)")
