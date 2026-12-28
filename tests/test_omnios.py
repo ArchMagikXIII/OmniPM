@@ -509,6 +509,45 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         self.assertIn("python-click", db)
         self.assertIn("python-userpath", db)
 
+    def test_converted_base_package_allowed_with_allow_base(self):
+        if not shutil.which("bsdtar") or not shutil.which("zstd"):
+            self.skipTest("bsdtar and zstd required")
+        from omni import cli as cli_module
+
+        stage = self.tmp / "stage-glibc-arch"
+        (stage / "usr/lib64").mkdir(parents=True)
+        (stage / "usr/lib64/libc.so.6").write_bytes(b"new-libc")
+        (stage / ".PKGINFO").write_text(
+            "pkgname = glibc\npkgver = 2.44-1\npkgdesc = glibc\narch = x86_64\n",
+            encoding="utf-8",
+        )
+        arch_pkg = self.tmp / "glibc-2.44-1-x86_64.pkg.tar.zst"
+        subprocess.run(
+            ["bsdtar", "-caf", str(arch_pkg), "--format=ustar", "-C", str(stage), "."],
+            check=True,
+        )
+        libc = self.root / "usr/lib64/libc.so.6"
+        libc.parent.mkdir(parents=True, exist_ok=True)
+        libc.write_bytes(b"old-base")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = cli_module._convert_to_omnios_and_maybe_install(
+                str(arch_pkg), out_dir=str(self.tmp / "out-glibc"),
+                install=True, yes=True, root=str(self.root),
+            )
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertIn("base system", buf.getvalue())
+        self.assertEqual(libc.read_bytes(), b"old-base")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = cli_module._convert_to_omnios_and_maybe_install(
+                str(arch_pkg), out_dir=str(self.tmp / "out-glibc"),
+                install=True, yes=True, root=str(self.root), allow_base=True,
+            )
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(libc.read_bytes(), b"new-libc")
+        self.assertIn("glibc", omnios.load_db(self.root))
+
     def test_read_pkginfo_streams_zstd_and_caches(self):
         if not shutil.which("zstd"):
             self.skipTest("zstd required")

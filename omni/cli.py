@@ -823,6 +823,10 @@ def _record_installed_origins(
 
 def cmd_install(args: argparse.Namespace) -> int:
     source_url = getattr(args, "source_url", None)
+    if not source_url and _is_source_repo_url(args.package):
+        # `omni install <repo URL>` builds from source, like `omni install -U <url>`.
+        source_url = args.package
+        args.package = None
     direct_source_mode = bool(source_url and not args.package)
     if not args.package and source_url:
         args.package = _infer_project_from_url(source_url)
@@ -899,7 +903,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             if _bad_omni:
                 print(
                     f"omni: warning: {_bad_omni} package file(s) in the OmniOS repos "
-                    "could not be read; zstd is required to read compressed .omni packages",
+                    "could not be read (check read permissions and that zstd is installed)",
                     file=sys.stderr,
                 )
         except Exception:
@@ -917,6 +921,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             target="omnios",
             force=bool(getattr(args, "force", False)),
             root=install_root,
+            allow_base=bool(getattr(args, "allow_base", False)),
         )
         for fetcher in (_fetch_and_convert_deb, _fetch_and_convert_rpm, _fetch_and_convert_xbps):
             rc = fetcher(args.package, **conv_kwargs)
@@ -956,6 +961,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             record_source=arch_url,
             force=bool(getattr(args, "force", False)),
             root=install_root,
+            allow_base=bool(getattr(args, "allow_base", False)),
         )
 
     # Foreign package input (.deb/.rpm/.xbps): convert to the host format
@@ -976,6 +982,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 json_out=bool(getattr(args, "json", False)),
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
         return _convert_and_maybe_install(
             foreign_input,
@@ -999,6 +1006,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 json_out=bool(getattr(args, "json", False)),
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
         print("Arch package file: use `omni convert <file.pkg.tar.zst>` to convert it to a .deb,")
         print("or install it natively with `pacman -U <file>`.")
@@ -1017,6 +1025,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 target="omnios" if _omnios_host else "arch",
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
             or 0
         )
@@ -1034,6 +1043,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 target="omnios" if _omnios_host else "arch",
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
             or 0
         )
@@ -1051,6 +1061,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 target="omnios" if _omnios_host else "arch",
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
             or 0
         )
@@ -1093,6 +1104,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             record_source=arch_url,
             force=bool(getattr(args, "force", False)),
             root=install_root,
+            allow_base=bool(getattr(args, "allow_base", False)),
         )
 
     if getattr(args, "aur", False):
@@ -2811,6 +2823,26 @@ def _is_omnios_package_input(value: Optional[str]) -> bool:
     return clean.endswith(".omni")
 
 
+def _is_source_repo_url(value: Optional[str]) -> bool:
+    """True for a git/source repo URL, such as a GitHub repo link."""
+    text = (value or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if not low.startswith(("https://", "http://", "ssh://", "git@")):
+        return False
+    clean = low.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if clean.endswith((".deb", ".rpm", ".xbps", ".pkg.tar.zst", ".pkg.tar", ".omni")):
+        return False
+    if clean.endswith(".git"):
+        return True
+    parsed = urllib.parse.urlparse(clean)
+    parts = [p for p in parsed.path.split("/") if p]
+    if parsed.netloc in ("github.com", "www.github.com"):
+        return len(parts) == 2
+    return False
+
+
 def _is_omnios_host(info=None) -> bool:
     try:
         info = info or detect_system()
@@ -3265,7 +3297,7 @@ def _install_omnios_package_file(
     )
 
 
-def _cached_omnios_dependency(name: str, out_dir: str) -> Optional[str]:
+def _cached_omnios_dependency(name: str, out_dir: str, root: object = "/") -> Optional[str]:
     """Return an already converted dependency .omni from the cache dir."""
     from pathlib import Path as _P
     from . import omnios
@@ -3273,11 +3305,14 @@ def _cached_omnios_dependency(name: str, out_dir: str) -> Optional[str]:
     cache = _P(out_dir)
     if not cache.is_dir():
         return None
+    have = omnios._target_arch(_P(str(root or "/")))
     best: Optional[str] = None
     best_ver = ""
     for pkg in sorted(cache.glob("*.omni")):
         info = omnios.read_pkginfo(pkg)
         if not info or omnios._dep_base(info.get("pkgname")) != name:
+            continue
+        if have and not omnios._arch_matches(info.get("arch"), have):
             continue
         ver = str(info.get("pkgver") or "")
         if best is None or omnios._ver_key(ver) > omnios._ver_key(best_ver):
@@ -3352,7 +3387,7 @@ def _prepare_omnios_converted_deps(
             # Part of the OmniOS base system; never convert it from another
             # distro (Arch "filesystem" would replace /usr/lib64 with a link).
             continue
-        cached_pkg = _cached_omnios_dependency(dep, out_dir)
+        cached_pkg = _cached_omnios_dependency(dep, out_dir, root)
         if cached_pkg:
             converted = cached_pkg
         else:
@@ -3390,6 +3425,7 @@ def _convert_to_omnios_and_maybe_install(
     json_out: bool = False,
     force: bool = False,
     root: Optional[str] = "/",
+    allow_base: bool = False,
 ) -> int:
     """Convert a foreign package to OmniOS `.omni` format and optionally install it."""
     from .convert import convert_to_omnios
@@ -3461,7 +3497,7 @@ def _convert_to_omnios_and_maybe_install(
         )
     rc = _omnios_install_local_files_command(
         dep_pkgs + [str(out.target_package)], root=root or "/", force=force,
-        allow_missing_deps=bool(missing_deps),
+        allow_missing_deps=bool(missing_deps), allow_base=allow_base,
     )
     if rc == 0:
         payload["installed"] = True
@@ -3661,6 +3697,7 @@ def _fetch_and_convert_deb(
     target: str = "arch",
     force: bool = False,
     root: str = "/",
+    allow_base: bool = False,
 ) -> Optional[int]:
     """Fetch a Debian package by name, convert it, and optionally install it.
 
@@ -3704,6 +3741,7 @@ def _fetch_and_convert_deb(
             json_out=json_out,
             force=force,
             root=root,
+            allow_base=allow_base,
         )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
@@ -3741,6 +3779,7 @@ def _fetch_and_convert_rpm(
     target: str = "arch",
     force: bool = False,
     root: str = "/",
+    allow_base: bool = False,
 ) -> Optional[int]:
     """Fetch a Fedora RPM by name, convert it, and optionally install it.
 
@@ -3784,6 +3823,7 @@ def _fetch_and_convert_rpm(
             json_out=json_out,
             force=force,
             root=root,
+            allow_base=allow_base,
         )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
@@ -3822,6 +3862,7 @@ def _fetch_and_convert_xbps(
     target: str = "arch",
     force: bool = False,
     root: str = "/",
+    allow_base: bool = False,
 ) -> Optional[int]:
     """Fetch a Void package by name, convert it to Arch, and optionally install it."""
     from .convert import fetch_xbps_package_by_name
@@ -3862,6 +3903,7 @@ def _fetch_and_convert_xbps(
             json_out=json_out,
             force=force,
             root=root,
+            allow_base=allow_base,
         )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
@@ -3918,6 +3960,7 @@ def _convert_arch_input(
     record_source: Optional[str] = None,
     force: bool = False,
     root: str = "/",
+    allow_base: bool = False,
 ) -> int:
     """Convert an Arch package file to .deb/.rpm/.xbps/omni/omnios format."""
     from .convert import (
@@ -3936,6 +3979,7 @@ def _convert_arch_input(
             json_out=json_out,
             force=force,
             root=root,
+            allow_base=allow_base,
         )
     if target == "omni":
         return _convert_to_omni_and_maybe_install(
@@ -4171,6 +4215,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 yes=bool(getattr(args, "yes", False)),
                 force=bool(getattr(args, "force", False)),
                 root=install_root,
+                allow_base=bool(getattr(args, "allow_base", False)),
             )
         if target == "omni":
             return _convert_to_omni_and_maybe_install(
@@ -4768,6 +4813,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 130
     except BrokenPipeError:
         return 0
+    except urllib.error.HTTPError as e:
+        print(f"Error: download failed: HTTP {e.code} ({e.reason})", file=sys.stderr)
+        return 1
+    except urllib.error.URLError as e:
+        reason = getattr(e, "reason", e)
+        print(
+            f"Error: network request failed: {reason}. "
+            "Check your internet connection and DNS, then try again.",
+            file=sys.stderr,
+        )
+        return 1
+    except TimeoutError as e:
+        print(f"Error: network request timed out: {e}", file=sys.stderr)
+        return 1
     except (RuntimeError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
