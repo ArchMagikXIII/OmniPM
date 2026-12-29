@@ -5321,7 +5321,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--json", action="store_true", help="Output JSON (does not execute install)")
     i.add_argument("--dry-run", action="store_true", help="Show what would be installed without executing")
     i.add_argument("-y", "--yes", action="store_true", help="Do not prompt before installing")
-    i.add_argument("--force", action="store_true", help="Reinstall on OmniOS, or install Omni-native packages even when dependencies are missing (does not bypass conflicts)")
+    i.add_argument("--force", action="store_true", help="Reinstall on OmniOS (replacing unowned/owned files and breaking dep cycles), or install Omni-native packages even when dependencies are missing")
     i.add_argument("--allow-base", action="store_true", help="Allow an explicit install to replace or update an OmniOS base package (glibc, glibc-common, filesystem)")
     i.set_defaults(func=cmd_install)
 
@@ -5397,7 +5397,7 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--install", action="store_true", help="Install converted package (Arch/pacman, OmniOS .omni, or Omni-native when the host has no native manager)")
     cv.add_argument("--root", help="Install into this root prefix (OmniOS backend, e.g. Calamares target)")
     cv.add_argument("-y", "--yes", action="store_true", help="Do not prompt before install")
-    cv.add_argument("--force", action="store_true", help="Install Omni-native/OmniOS packages even when dependencies are missing or the same version is present (does not bypass conflicts)")
+    cv.add_argument("--force", action="store_true", help="Install Omni-native/OmniOS packages even when dependencies are missing or the same version is present (on OmniOS also replaces unowned files and breaks dep cycles)")
     cv.set_defaults(func=cmd_convert)
 
     ver = sub.add_parser("version", help="Show Omni version")

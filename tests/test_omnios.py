@@ -1321,6 +1321,23 @@ class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
         )
         self.assertEqual(existing.read_bytes(), b"new")
 
+    def test_force_replaces_unowned_existing_file(self):
+        # Regression: fresh-install base images ship untracked leftovers
+        # (e.g. usr/lib64/libwayland-client.so.0 from an older dogfood
+        # build). omni install --force must be able to take them over;
+        # without force the clobber is still refused (see
+        # test_unowned_file_clobber_refused_before_pre_install).
+        existing = self.root / "usr/bin/basefile"
+        existing.parent.mkdir(parents=True, exist_ok=True)
+        existing.write_bytes(b"base")
+        self._make_raw_pkg("takerforce", "1.0", files={"usr/bin/basefile": b"new"})
+        with self.assertRaises(ValueError):
+            omnios.install_packages(["takerforce"], root=self.root)
+        self.assertEqual(
+            omnios.install_packages(["takerforce"], root=self.root, force=True), 0
+        )
+        self.assertEqual(existing.read_bytes(), b"new")
+
     def test_rollback_restores_file_and_removes_created_dirs(self):
         existing = self.root / "usr/bin/shared"
         existing.parent.mkdir(parents=True, exist_ok=True)
