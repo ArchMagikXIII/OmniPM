@@ -5994,6 +5994,10 @@ def _map_arch_dependency_field(
             base, ver = m.group(1).strip(), (m.group(3) or "").strip()
         else:
             base, ver = dep, ""
+        if base.startswith("lib32-"):
+            if base not in out:
+                out.append(base)
+            continue
         libbase = _arch_soname_libbase(base)
         if libbase is not None:
             issue = _arch_soname_pin_warning(base, ver)
@@ -7234,9 +7238,27 @@ ARCH_TO_OMNIOS_DEP = {
 
 
 def _map_arch_deps_to_omnios(
-    deps: List[str], mappings, notes: Optional[List[str]] = None
+    deps: List[str],
+    mappings,
+    notes: Optional[List[str]] = None,
+    *,
+    source_pkgname: str = "",
+    lib32_names=None,
 ) -> List[str]:
-    """Map Arch depend entries to plain OmniOS package names."""
+    """Map Arch depend entries to plain OmniOS package names.
+
+    When the source package is a lib32-* package, a bare dependency such
+    as ``libgpg-error`` in Arch's .PKGINFO means the 32-bit counterpart
+    (``lib32-libgpg-error``) on OmniOS: the 32-bit binaries in a lib32
+    package link against /usr/lib32, never the 64-bit libraries. Bare
+    deps that are the source package itself with the ``lib32-`` prefix
+    stripped (``glibc`` in ``lib32-glibc``) are self-deps and dropped.
+    ``lib32_names`` is the set of known lib32-* package names; bare deps
+    are only prefixed when their lib32 twin is known, so genuine 64-bit
+    deps (``xorgproto``, ``xkeyboard-config``) are kept as-is.
+    """
+    is_lib32 = (source_pkgname or "").startswith("lib32-")
+    known_lib32 = set(lib32_names or ())
     out: List[str] = []
     for dep in deps or []:
         text = str(dep).strip()
@@ -7246,6 +7268,22 @@ def _map_arch_deps_to_omnios(
         base = m.group(1).strip() if m else text
         if m and notes is not None:
             notes.append(f"Dropped version constraint from dependency: {dep} -> {base}")
+        if base.startswith("lib32-"):
+            if base not in out:
+                out.append(base)
+            continue
+        if is_lib32:
+            stripped = source_pkgname[len("lib32-") :]
+            if base == stripped or base == source_pkgname:
+                continue
+            _cands = ["lib32-" + base]
+            if base.startswith("lib"):
+                _cands.append("lib32-" + base[3:])
+            _hit = next((c for c in _cands if c in known_lib32), None)
+            if _hit:
+                if _hit not in out:
+                    out.append(_hit)
+                continue
         libbase = _arch_soname_libbase(base)
         if libbase is not None:
             arch_pkg = _RPM_SONAME_DEP.get(libbase)
@@ -7256,8 +7294,19 @@ def _map_arch_deps_to_omnios(
                     )
                 continue
             base = arch_pkg
+            _cands = ["lib32-" + base]
+            if base.startswith("lib"):
+                _cands.append("lib32-" + base[3:])
+            _hit = _cands[0] if _cands[0] in known_lib32 else (_cands[1] if len(_cands) > 1 and _cands[1] in known_lib32 else None)
+            if is_lib32 and _hit:
+                _m32 = _hit
+                if _m32 not in out:
+                    out.append(_m32)
+                continue
         if base in ARCH_TO_OMNIOS_DEP:
             mapped = ARCH_TO_OMNIOS_DEP[base]
+            if is_lib32 and base == stripped:
+                continue
         else:
             mapped = base
             if mappings:
@@ -7271,6 +7320,20 @@ def _map_arch_deps_to_omnios(
                         mapped = candidates[0]
                 except Exception:
                     pass
+        _mb = (mapped or base)
+        _mhit = None
+        if is_lib32:
+            for _c in ("lib32-" + _mb, "lib32-" + _mb[3:] if _mb.startswith("lib") else None):
+                if _c and _c in known_lib32:
+                    _mhit = _c
+                    break
+        if _mhit:
+            _m32 = _mhit
+            if _m32 not in out:
+                out.append(_m32)
+            continue
+        if is_lib32 and (mapped or base) == stripped:
+            continue
         mapped = (mapped or base).strip()
         if mapped and mapped not in out:
             out.append(mapped)
@@ -7436,9 +7499,25 @@ def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResu
                 os.remove(meta_path)
         notes.extend(_usrmerge(extract))
         _ensure_exec_permissions(extract)
+        _lib32_names = set()
+        for _cand_dir in (out_dir, os.path.dirname(os.path.abspath(arch_pkg))):
+            try:
+                for _fn in os.listdir(_cand_dir):
+                    _m = re.match(r"(lib32-[a-z0-9_.+-]+?)-[0-9]", _fn)
+                    if _m:
+                        _lib32_names.add(_m.group(1))
+            except OSError:
+                pass
+        if pkgname.startswith("lib32-"):
+            _lib32_names.add(pkgname)
         deps = _map_arch_deps_to_omnios(
-            [str(d) for d in (pkginfo.get("depend") or [])], mappings, notes
+            [str(d) for d in (pkginfo.get("depend") or [])],
+            mappings,
+            notes,
+            source_pkgname=pkgname,
+            lib32_names=_lib32_names,
         )
+        deps = [d for d in deps if d != pkgname]
         provides = _map_arch_provides_to_omnios(
             [str(p) for p in (pkginfo.get("provides") or [])]
         )
