@@ -1976,7 +1976,8 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
             allow_missing: bool = False,
             expected_versions: Optional[Dict[str, str]] = None,
             expected_hashes: Optional[Dict[str, str]] = None,
-            deps_are_top: bool = True, allow_base: bool = False) -> List[Dict[str, object]]:
+            deps_are_top: bool = True, allow_base: bool = False,
+            break_cycles: bool = False) -> List[Dict[str, object]]:
     """Topologically ordered install plan (deps first). Raises KeyError/ValueError."""
     db = load_db(root)
     by_name: Dict[str, Dict[str, object]] = _repo_package_index(root)
@@ -2032,6 +2033,14 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
             raise KeyError(f"omni: package not found in any OmniOS repo: {name} "
                            f"(needed by {' -> '.join(chain) or 'command line'})")
         if name in chain:
+            if break_cycles:
+                print(
+                    f"omni: warning: dependency cycle broken at {name} "
+                    f"({' -> '.join(chain + [name])})",
+                    file=sys.stderr,
+                )
+                seen.add(name)
+                return
             raise KeyError(f"omni: dependency cycle: {' -> '.join(chain + [name])}")
         for dep in info.get("depends") or []:
             visit(str(dep), chain + [name])
@@ -2921,15 +2930,32 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
             allow_base=allow_base,
         )
     except KeyError as e:
-        print(str(e))
-        unreadable = unreadable_repo_packages(root)
-        if unreadable:
-            print(
-                f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
-                "could not be read (check read permissions and that zstd is installed)",
-                file=sys.stderr,
-            )
-        return 1
+        # With --force, tolerate real-world dependency cycles (krb5 <->
+        # keyutils, glycin <-> librsvg via gdk-pixbuf2): retry resolving
+        # with cycles broken, since the packages only need each other's
+        # files present at runtime, not at install time.
+        if force and "dependency cycle" in str(e):
+            try:
+                plan = resolve(
+                    names, root, force=force,
+                    expected_versions=expected_versions,
+                    expected_hashes=expected_hashes,
+                    allow_base=allow_base,
+                    break_cycles=True,
+                )
+            except KeyError:
+                print(str(e))
+                return 1
+        else:
+            print(str(e))
+            unreadable = unreadable_repo_packages(root)
+            if unreadable:
+                print(
+                    f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
+                    "could not be read (check read permissions and that zstd is installed)",
+                    file=sys.stderr,
+                )
+            return 1
     if not plan:
         print("omni: nothing to do (all requested packages already installed)")
         return 0
