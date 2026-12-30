@@ -75,7 +75,10 @@ def _fetch_aur_git_url(name: str) -> Optional[str]:
             chosen = entry
             break
     if chosen is None:
-        chosen = results[0]
+        # Never guess: results[0] may be a different project entirely.
+        # The user asked for `name`; only an exact Name/PackageBase hit
+        # is safe to clone and review.
+        return None
     base = str(chosen.get("PackageBase") or chosen.get("Name") or name).strip()
     if not base or "/" in base or base in (".", ".."):
         return None
@@ -3878,7 +3881,7 @@ def _install_omnios_package_file(
 
         try:
             dl_dir = tempfile.mkdtemp(prefix="omni-omnios-dl-")
-            pkg_path = _download_file(src, dl_dir)
+            pkg_path = _download_file(src, dl_dir)  # TLS-verified; no index SHA256 exists for arbitrary URLs (warns inside)
         except Exception as e:
             print(f"Download failed: {e}")
             return 1
@@ -4565,6 +4568,11 @@ def _converted_install_command(target: str, package_path: str) -> Tuple[str, Lis
         for tool in ("dnf", "yum"):
             if shutil.which(tool):
                 return tool, [tool, "install", "-y", package_path]
+        print(
+            "[omni] Warning: dnf/yum not found; falling back to "
+            "`rpm -i --nosignature` (package signature will NOT be checked).",
+            file=sys.stderr,
+        )
         return "rpm", ["rpm", "-i", "--nosignature", package_path]
     if target == "xbps":
         return "xbps-install", ["xbps-install", "-y", package_path]

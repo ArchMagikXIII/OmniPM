@@ -718,6 +718,14 @@ class AURHelpersTests(unittest.TestCase):
         ):
             self.assertIsNone(_fetch_aur_git_url("nope"))
 
+    def test_fetch_aur_git_url_none_on_no_exact_match(self):
+        # Audit: never fall back to results[0] (may be a different project).
+        payload = b'{"results": [{"Name": "someone-else", "PackageBase": "someone-else"}]}'
+        with mock.patch(
+            "omni.cli.urllib.request.urlopen", return_value=self._Resp(payload)
+        ):
+            self.assertIsNone(_fetch_aur_git_url("totally-different"))
+
     def test_fetch_aur_pkgbuild(self):
         captured = {}
 
