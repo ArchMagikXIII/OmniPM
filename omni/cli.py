@@ -2143,10 +2143,54 @@ def _omnipm_pin_satisfied(pin: str, min_version: str = "") -> bool:
     return False
 
 
-def _self_update_run(cmd: List[str], *, timeout: int = 600):
+def _git_pull_env(repo: str) -> Dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault('GIT_TERMINAL_PROMPT', '0')
+    if os.geteuid() != 0:
+        return env
+    homes: List[str] = []
+    for cand in (os.environ.get('SUDO_HOME'), os.environ.get('HOME')):
+        if cand and cand not in homes:
+            homes.append(cand)
+    pkexec_uid = os.environ.get('PKEXEC_UID')
+    if pkexec_uid:
+        try:
+            import pwd as _pwd
+            home = _pwd.getpwuid(int(pkexec_uid)).pw_dir
+            if home not in homes:
+                homes.append(home)
+        except Exception:
+            pass
+    try:
+        import pwd as _pwd
+        home = _pwd.getpwuid(os.stat(repo).st_uid).pw_dir
+        if home not in homes:
+            homes.append(home)
+    except Exception:
+        pass
+    for home in homes:
+        ssh_dir = os.path.join(home, '.ssh')
+        if home == '/root' or not os.path.isdir(ssh_dir):
+            continue
+        opts = 'StrictHostKeyChecking=accept-new'
+        key = os.path.join(ssh_dir, 'id_ed25519')
+        if not os.path.isfile(key):
+            key = os.path.join(ssh_dir, 'id_rsa')
+        if os.path.isfile(key):
+            opts += ' -i ' + key + ' -o IdentitiesOnly=yes'
+        known = os.path.join(ssh_dir, 'known_hosts')
+        if os.path.isfile(known):
+            opts += ' -o GlobalKnownHostsFile=' + known
+            opts += ' -o UserKnownHostsFile=' + known
+        env['GIT_SSH_COMMAND'] = 'ssh ' + opts
+        break
+    return env
+
+
+def _self_update_run(cmd: List[str], *, timeout: int = 600, env=None):
     """Run a self-update command with a timeout; return None on failure."""
     try:
-        return subprocess.run(cmd, text=True, timeout=timeout)
+        return subprocess.run(cmd, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         print(
             f"[omni] self-update command failed: {shlex.join(cmd)}: {e}",
@@ -3201,7 +3245,7 @@ def cmd_self_update(args: argparse.Namespace) -> int:
     repo = _source_checkout()
     if repo is not None:
         print("[omni] Updating source repo (git pull)...")
-        p = _self_update_run(["git", "-C", repo, "pull", "--ff-only"], timeout=300)
+        p = _self_update_run(["git", "-C", repo, "pull", "--ff-only"], timeout=300, env=_git_pull_env(repo))
         if p is None or p.returncode != 0:
             return p.returncode if p is not None else 1
         if _pipx_manages_omnipkg():

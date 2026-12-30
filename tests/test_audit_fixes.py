@@ -1039,5 +1039,33 @@ class DryRunAndSafetyTests(unittest.TestCase):
             self.assertIn(b"escapes the extraction directory", err)
 
 
+
+class GitPullEnvTests(unittest.TestCase):
+    def test_root_run_uses_invoking_user_ssh_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            ssh_dir = home / '.ssh'
+            ssh_dir.mkdir()
+            (ssh_dir / 'id_ed25519').write_text('key')
+            (ssh_dir / 'known_hosts').write_text('github.com ssh-ed25519 AAAA')
+            repo = home / 'repo'
+            repo.mkdir()
+            with mock.patch.object(cli.os, 'geteuid', return_value=0), mock.patch.dict(
+                cli.os.environ, {'HOME': str(home)}, clear=False
+            ):
+                env = cli._git_pull_env(str(repo))
+            cmd = env.get('GIT_SSH_COMMAND', '')
+            self.assertIn('id_ed25519', cmd)
+            self.assertIn('known_hosts', cmd)
+            self.assertEqual(env.get('GIT_TERMINAL_PROMPT'), '0')
+
+    def test_nonroot_run_does_not_override_ssh(self):
+        with mock.patch.object(cli.os, 'geteuid', return_value=1000), mock.patch.dict(
+            cli.os.environ, {}, clear=True
+        ):
+            env = cli._git_pull_env('/nonexistent/repo')
+        self.assertNotIn('GIT_SSH_COMMAND', env)
+
+
 if __name__ == "__main__":
     unittest.main()
