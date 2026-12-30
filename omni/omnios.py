@@ -1266,12 +1266,26 @@ def _download_one_package(base_url: str, base: str, dest: Path,
     Returns None on success (or an unchanged 304) and an error string on failure.
     """
     dl_url = f"{base_url}/{urllib.parse.quote(base, safe='')}"
+    # GitHub release assets cannot carry '~' in the download path: uploads
+    # land as '.deb13...' (dot) and only the dot name resolves (tilde and
+    # %7E both 404). Debian tilde versions (libglib2.0-0t64 etc.) therefore
+    # need the '~'->'.' fallback on 404 so canonical repos stay fetchable.
+    alt_url = dl_url
+    if '~' in base:
+        alt_url = f"{base_url}/{urllib.parse.quote(base.replace('~', '.'), safe='')}"
     err: Optional[str] = None
     for attempt in range(_DOWNLOAD_RETRIES):
         tmp: Optional[Path] = None
         try:
             req = urllib.request.Request(dl_url, headers=headers)
-            with urllib.request.urlopen(req, timeout=120) as r:
+            try:
+                resp = urllib.request.urlopen(req, timeout=120)
+            except urllib.error.HTTPError as he:
+                if he.code == 404 and alt_url != dl_url:
+                    resp = urllib.request.urlopen(urllib.request.Request(alt_url, headers=headers), timeout=120)
+                else:
+                    raise
+            with resp as r:
                 if getattr(r, "status", None) == 304 and dest.is_file():
                     return None
                 fd, tmp_name = tempfile.mkstemp(

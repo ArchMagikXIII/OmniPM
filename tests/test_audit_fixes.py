@@ -1069,3 +1069,33 @@ class GitPullEnvTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TildeFallbackDownload(unittest.TestCase):
+    """GitHub release assets store Debian '~' versions as '.deb13...'."""
+    def test_tilde_404_falls_back_to_dot_name(self):
+        from unittest import mock as _mock
+        import urllib.error as _ue
+        payload=b'fake-omni-bytes'
+        sha=hashlib.sha256(payload).hexdigest()
+        calls=[]
+        class FakeResp:
+            status=200
+            def __enter__(self): return self
+            def __exit__(self,*a): return False
+            def read(self,n=-1):
+                if not hasattr(self,'_sent'):
+                    self._sent=True; return payload
+                return b''
+        def fake(req, timeout=None):
+            calls.append(req.full_url)
+            if '~' in req.full_url:
+                raise _ue.HTTPError(req.full_url,404,'Not Found',{},None)
+            return FakeResp()
+        with tempfile.TemporaryDirectory() as td:
+            dest=Path(td)/'x.omni'
+            with _mock.patch('urllib.request.urlopen',side_effect=fake):
+                err=omnios._download_one_package('https://example.invalid/repo','libglib2.0-0t64-2.84.4.3~deb13u5-1.omni',dest,sha,{'User-Agent':'t'})
+            self.assertIsNone(err)
+            self.assertEqual(dest.read_bytes(),payload)
+            self.assertTrue(any('.deb13u5' in c for c in calls), calls)
