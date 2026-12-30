@@ -4156,6 +4156,9 @@ def _cached_omnios_dependency(name: str, out_dir: str, root: object = "/") -> Op
     cache = _P(out_dir)
     if not cache.is_dir():
         return None
+    # Converted deps are stamped convertedby=<converter version>. Entries missing/
+    # older predate converter fixes (e.g. sgml-base .INSTALL mkdir); re-convert them.
+    current_ver = str(__version__ or "")
     have = omnios._target_arch(_P(str(root or "/")))
     best: Optional[str] = None
     best_ver = ""
@@ -4164,6 +4167,9 @@ def _cached_omnios_dependency(name: str, out_dir: str, root: object = "/") -> Op
         if not info or omnios._dep_base(info.get("pkgname")) != name:
             continue
         if have and not omnios._arch_matches(info.get("arch"), have):
+            continue
+        stamp = str(info.get("convertedby") or "").strip()
+        if current_ver and (not stamp or omnios._ver_key(stamp) < omnios._ver_key(current_ver)):
             continue
         ver = str(info.get("pkgver") or "")
         if best is None or omnios._ver_key(ver) > omnios._ver_key(best_ver):
@@ -4242,6 +4248,12 @@ def _prepare_omnios_converted_deps(
         if cached_pkg:
             converted = cached_pkg
         else:
+            try:
+                _stale_names = {str((omnios.read_pkginfo(_f) or {}).get("pkgname") or "") for _f in _P(out_dir).glob("*.omni")}
+            except Exception:
+                _stale_names = set()
+            if dep in _stale_names:
+                print(f"omni: cached conversion for {dep} predates OmniPM {__version__}; re-converting")
             dl_dir = os.path.expanduser("~/.cache/omnipkg/omnios-deps")
             source = _fetch_foreign_package_for_omnios(dep, dl_dir)
             if not source:

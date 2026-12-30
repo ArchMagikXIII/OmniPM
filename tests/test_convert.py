@@ -204,6 +204,8 @@ class TestConvertDebToArch(unittest.TestCase):
             self.assertEqual(skipped, [])
             self.assertIsNotNone(text)
             self.assertIn("/etc/ssl/certs/ca-certificates.crt", text)
+            self.assertIn("update-ca-trust", text)
+            self.assertIn("/etc/ssl/cert.pem", text)
             self.assertIn("openssl x509 -hash", text)
             self.assertIn("find /etc/ssl/certs -type l", text)
             self.assertNotIn("debconf", text)

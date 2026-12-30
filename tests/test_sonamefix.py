@@ -48,5 +48,24 @@ class TestBundledRunpath(unittest.TestCase):
         self.assertNotIn("libdesktop_drop_plugin.so", missing)
 
 
+class TestSymbolSkew(unittest.TestCase):
+    def test_libadwaita_skew_warns(self):
+        src = "/usr/lib/libadwaita-1.so.0"
+        if not os.path.isfile(src):
+            self.skipTest("libadwaita not on host")
+        from omni.sonamefix import symbol_skew_warnings
+        warns = symbol_skew_warnings([src])
+        text = " ".join(warns)
+        self.assertTrue(any("gtk_enum_list_item_get_value" in w or "libgtk" in w for w in warns), warns)
+
+    def test_zenity_binary_not_skewed_by_own_lib(self):
+        src = "/usr/bin/zenity"
+        if not os.path.isfile(src):
+            self.skipTest("zenity not on host")
+        from omni.sonamefix import symbol_skew_warnings
+        warns = symbol_skew_warnings([src])
+        joined = " ".join(warns)
+        self.assertNotIn("gtk_enum_list_item_get_value", joined)
+
 if __name__ == "__main__":
     unittest.main()

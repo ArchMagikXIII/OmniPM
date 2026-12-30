@@ -617,6 +617,97 @@ def repair_missing_sonames(
     return fixed, unresolved
 
 
+def _elf_undefined_symbols(path: object) -> set:
+    """Undefined dynamic symbols of an ELF file via nm -D (empty if unavailable)."""
+    nm = shutil.which("nm")
+    if not nm:
+        return set()
+    try:
+        proc = subprocess.run([nm, "-D", "--undefined-only", str(path)], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    out = set()
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if parts:
+            name = parts[-1].split("@")[0].strip()
+            if name:
+                out.add(name)
+    return out
+
+
+def _elf_defined_symbols(path: object) -> set:
+    """Defined dynamic symbols of an ELF library via nm -D (empty if unavailable)."""
+    nm = shutil.which("nm")
+    if not nm:
+        return set()
+    try:
+        proc = subprocess.run([nm, "-D", "--defined-only", str(path)], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    out = set()
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            name = parts[2].split("@")[0].strip()
+            if name:
+                out.add(name)
+    return out
+
+
+def _resolve_soname_file(soname: str, root: object = "/") -> Optional[Path]:
+    """Resolve soname to a real installed file path following ldconfig dirs."""
+    root_abs = Path(os.path.abspath(str(Path(str(root or "/")))))
+    for rel in _LIB_DIRS:
+        cand = root_abs / rel / soname
+        if _resolves_inside(root_abs, cand):
+            return cand
+    return None
+
+
+def symbol_skew_warnings(files, root="/", provided=None, limit=10):
+    from .convert import _elf_dynamic
+    warnings = []
+    cache = {}
+    for path_obj in files:
+        if len(warnings) >= limit:
+            break
+        path = str(path_obj)
+        if not os.path.isfile(path):
+            continue
+        try:
+            shlibs, _own, _runpaths = _elf_dynamic(path)
+        except Exception:
+            continue
+        if not shlibs:
+            continue
+        needed = _elf_undefined_symbols(path)
+        if not needed:
+            continue
+        needed -= _elf_defined_symbols(path)
+        if not needed:
+            continue
+        available = set()
+        providers = []
+        for soname in shlibs:
+            provider = _resolve_soname_file(soname, root)
+            if provider is None:
+                continue
+            providers.append(soname)
+            key = str(provider)
+            if key not in cache:
+                cache[key] = _elf_defined_symbols(provider)
+            available |= cache[key]
+        if not providers or not available:
+            continue
+        missing = sorted(needed - available)
+        missing = [m for m in missing if not m.startswith('_ITM_') and m != '__gmon_start__' and not m.startswith('__cxa_finalize')]
+        if missing:
+            examples = chr(44).join(missing[:3])
+            prov = chr(44).join(providers[:3])
+            warnings.append("[omni] Warning: " + path + " needs symbols not provided by " + prov + " (e.g. " + examples + "); a newer provider may be required")
+    return warnings
+
 def verify_and_repair_package(
     pkg_path: object = None,
     *,
@@ -706,6 +797,16 @@ def verify_and_repair_package(
             for soname in target_missing:
                 if soname not in missing:
                     missing.append(soname)
+    try:
+        skew_files: List[object] = []
+        if files is not None:
+            skew_files = [root_path / rel if not str(rel).startswith("/") else rel for rel in files]
+        else:
+            skew_files = list(targets)
+        for _w in symbol_skew_warnings(skew_files, root, provided=local_names):
+            log(_w)
+    except Exception:
+        pass
     result["launches"] = launch_results
     result["missing"] = missing
     if not missing:

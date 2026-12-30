@@ -2259,6 +2259,7 @@ def build_omnios_package(
     provides: Iterable[str] = (),
     install_script: Optional[str] = None,
     compress_level: int = 3,
+    converted_by: str = "",
 ) -> str:
     """Pack a staging tree into an OmniOS `.omni` package.
 
@@ -2313,6 +2314,11 @@ def build_omnios_package(
     ]
     info_lines.extend(f"depends={dep}" for dep in clean_deps)
     info_lines.extend(f"provides={prov}" for prov in clean_provides)
+    if converted_by:
+        # Stamp foreign conversions with the converter version so cached
+        # conversions built by an older OmniPM are re-converted instead of
+        # silently reinstalled (stale sgml-base .INSTALL broke Steam).
+        info_lines.append(f"convertedby={converted_by}")
     (staging / ".PKGINFO").write_text("\n".join(info_lines) + "\n", encoding="utf-8")
     if install_script is not None:
         (staging / ".INSTALL").write_text(install_script, encoding="utf-8")

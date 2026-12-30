@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from omni import omnios
+from omni import __version__ as omni_version, omnios
 
 
 def _make_pkg(repo: Path, name: str, version: str, depends=(), files=None, desc="", provides=()):
@@ -184,7 +184,7 @@ def test_force_with_base_only_dep(tmp_path):
 
 
 def test_find_ldconfig_falls_back_to_sbin():
-    from omni import omnios
+    from omni import __version__ as omni_version, omnios
 
     with (
         mock.patch.object(omnios.shutil, "which", return_value=None),
@@ -590,10 +590,26 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         (stage / "usr/bin/click").write_bytes(b"x")
         pkg = Path(omnios.build_omnios_package(
             stage, self.tmp / "deps", name="python-click", version="8.1.7",
+            converted_by=omni_version,
         ))
         found = cli_module._cached_omnios_dependency("python-click", str(self.tmp / "deps"))
         self.assertEqual(found, str(pkg))
         self.assertIsNone(cli_module._cached_omnios_dependency("other", str(self.tmp / "deps")))
+
+    def test_stale_cached_converted_dependency_rejected(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd required")
+        from omni import cli as cli_module
+        stage = self.tmp / "stage-stale"
+        (stage / "usr/bin").mkdir(parents=True)
+        (stage / "usr/bin/click").write_bytes(b"x")
+        stale = Path(omnios.build_omnios_package(stage, self.tmp / "deps2", name="python-click", version="8.1.7"))
+        info = omnios.read_pkginfo(stale) or {}
+        self.assertNotIn("convertedby", info)
+        self.assertIsNone(cli_module._cached_omnios_dependency("python-click", str(self.tmp / "deps2")))
+        fresh = Path(omnios.build_omnios_package(stage, self.tmp / "deps3", name="python-click", version="8.1.7", converted_by=omni_version))
+        self.assertEqual(omnios.read_pkginfo(fresh).get("convertedby"), omni_version)
+        self.assertEqual(cli_module._cached_omnios_dependency("python-click", str(self.tmp / "deps3")), str(fresh))
 
     def test_missing_dependency_can_be_skipped(self):
         stage = self.tmp / "stage"
