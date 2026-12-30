@@ -1768,6 +1768,9 @@ def save_db(root: Path, db: Dict[str, Dict[str, object]]) -> None:
         tmp.write_text(
             json.dumps(db, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
+        # mkstemp makes 0600; keep the DB world-readable so plain
+        # `omni list` works without root (see load_db note).
+        os.chmod(tmp, 0o644)
         os.replace(tmp, db_file)
     except OSError:
         if tmp is not None:
