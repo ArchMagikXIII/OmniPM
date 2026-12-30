@@ -532,6 +532,30 @@ def _detect_build_commands(src_dir: str, prefix: str, system_install: bool) -> L
         cmds.append(install_cmd)
         return cmds
 
+    # Node CLI packages (package.json `bin`) with no build script: helper
+    # scripts such as build.sh may need arguments (or be only part of the
+    # tool), so install the package's CLI into the prefix instead.
+    pkg_json = os.path.join(src_dir, "package.json")
+    if os.path.exists(pkg_json):
+        try:
+            with open(pkg_json, "r", encoding="utf-8", errors="replace") as f:
+                pkg = json.load(f)
+        except Exception:
+            pkg = {}
+        scripts = pkg.get("scripts") if isinstance(pkg, dict) else None
+        has_build_script = isinstance(scripts, dict) and bool(scripts.get("build"))
+        if isinstance(pkg, dict) and pkg.get("bin") and not has_build_script:
+            if not _which("npm"):
+                _ensure_tool("npm")
+            if _which("npm"):
+                install_cmd = [
+                    "npm", "install", "-g", "--prefix", prefix,
+                    "--install-links", "--omit=dev", "--no-audit", "--no-fund", ".",
+                ]
+                if system_install and hasattr(os, "geteuid") and os.geteuid() != 0 and _which("sudo"):
+                    install_cmd = ["sudo"] + install_cmd
+                return [install_cmd]
+
     # Common script-based projects
     for script in ("setup.sh", "install.sh", "build.sh", "compile.sh"):
         p = os.path.join(src_dir, script)
