@@ -1444,6 +1444,33 @@ class TestConvertDebToArch(unittest.TestCase):
                 text,
             )
 
+    def test_standalone_ln_creates_parent_directory(self):
+        # sgml-base shape: its preinst mkdir is skipped, so postinst must
+        # create /etc/sgml before symlinking the catalog into it.
+        body = (
+            "#!/bin/sh\nset -e\n"
+            'if [ "$1" = "configure" ]; then\n'
+            "    update-catalog --quiet --update-super\n"
+            "    ln -sf /var/lib/sgml-base/supercatalog /etc/sgml/catalog\n"
+            "fi\n"
+        )
+        script = _generated_config_script(body)
+        self.assertIsNotNone(script)
+        self.assertIn('mkdir -p "/etc/sgml"', script)
+        self.assertIn(
+            'test -e "/etc/sgml/catalog" || ln -sf "/var/lib/sgml-base/supercatalog" "/etc/sgml/catalog"',
+            script,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            rewritten = script.replace("/etc/sgml", f"{td}/etc/sgml")
+            result = subprocess.run(
+                ["sh", "-c", rewritten], text=True, capture_output=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            link = f"{td}/etc/sgml/catalog"
+            self.assertTrue(os.path.islink(link))
+            self.assertEqual(os.readlink(link), "/var/lib/sgml-base/supercatalog")
+
     def test_flatpak_like_user_creation_porting(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

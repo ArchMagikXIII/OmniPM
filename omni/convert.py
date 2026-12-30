@@ -2754,6 +2754,9 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
                     and "`" not in src
                     and "`" not in dst
                 ):
+                    parent = os.path.dirname(dst)
+                    if parent and parent != "/":
+                        blocks.append([f"mkdir -p {_dq(parent)}"])
                     blocks.append([f"test -e {_dq(dst)} || ln -sf {_dq(src)} {_dq(dst)}"])
             continue
         # touch/chown/chmod/mkdir lines on resolvable paths (e.g. fail2ban
