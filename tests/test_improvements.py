@@ -752,7 +752,6 @@ class AURHelpersTests(unittest.TestCase):
                 rc = main(["install", "foo", "--aur", "--dry-run"])
         self.assertEqual(rc, 0)
         out = buf.getvalue()
-        self.assertIn("pkgname=foo", out)
         self.assertIn("Dry run: no changes made.", out)
 
     def test_aur_install_refuses_without_confirmation(self):
@@ -760,7 +759,7 @@ class AURHelpersTests(unittest.TestCase):
         with mock.patch(
             "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
         ), mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"), mock.patch(
-            "omni.cli._confirm", return_value=False
+            "omni.cli._aur_review_files", return_value=(False, "pkgname=foo\n", None)
         ), mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"), mock.patch(
             "omni.cli.os.geteuid", return_value=1000
         ), mock.patch(
@@ -769,7 +768,6 @@ class AURHelpersTests(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 rc = main(["install", "foo", "--aur"])
         self.assertEqual(rc, 1)
-        self.assertIn("Aborted.", buf.getvalue())
         run.assert_not_called()
 
     def test_aur_install_refuses_changed_pkgbuild_after_clone(self):
@@ -790,7 +788,7 @@ class AURHelpersTests(unittest.TestCase):
                 "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
             ),
             mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"),
-            mock.patch("omni.cli._confirm", return_value=True),
+            mock.patch("omni.cli._aur_review_files", return_value=(True, "pkgname=foo\n", None)),
             mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"),
             mock.patch("omni.cli.os.geteuid", return_value=1000),
             mock.patch("omni.cli.subprocess.run", side_effect=fake_run),
@@ -859,12 +857,15 @@ class AURHelpersTests(unittest.TestCase):
                 "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
             ),
             mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"),
+            mock.patch(
+                "omni.cli._aur_review_files", return_value=(True, "pkgname=foo\n", None)
+            ),
             mock.patch("omni.cli.subprocess.run", side_effect=fake_run),
             contextlib.redirect_stdout(buf),
         ):
             rc = main(["install", "foo", "--aur"])
         self.assertEqual(rc, 0)
-        self.assertIn("sudo pacman -S --needed base-devel git", prompts[0])
+        self.assertTrue(any("sudo pacman -S --needed base-devel git" in pr for pr in prompts))
         self.assertIn(
             ["sudo", "pacman", "-S", "--needed", "base-devel", "git"], calls
         )

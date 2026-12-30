@@ -775,6 +775,122 @@ def _confirm(prompt: str) -> bool:
     return ans in ("y", "yes")
 
 
+def _aur_editor() -> str:
+    """Editor for the AUR review popup: $EDITOR, then $VISUAL, then nano/vim/vi."""
+    for var in ("EDITOR", "VISUAL"):
+        v = (os.environ.get(var) or "").strip()
+        if v:
+            return v
+    for cand in ("nano", "vim", "vi", "nvim"):
+        if shutil.which(cand):
+            return cand
+    return "vi"
+
+
+def _aur_review_prompt() -> str:
+    """Ask what to do with the reviewed AUR files. Returns view|edit|build|abort.
+
+    yay-style: [v]iew fully, [e]dit PKGBUILD, [C]ontinue build, [A]bort.
+    Bare Enter continues (uppercase defaults, like yay). Non-interactive
+    stdin defaults to abort-safe 'view' listing only via caller handling.
+    """
+    try:
+        ans = input(
+            "[omni] AUR review: [v]iew PKGBUILD, [e]dit PKGBUILD, "
+            "[C]ontinue build, [A]bort (Enter = continue): "
+        ).strip().lower()
+    except EOFError:
+        return "abort"
+    if ans in ("", "c", "continue", "y", "yes"):
+        return "build"
+    if ans in ("v", "view"):
+        return "view"
+    if ans in ("e", "edit"):
+        return "edit"
+    return "abort"
+
+
+def _aur_review_files(
+    args: Any,
+    *,
+    git_url: str,
+    pkgbuild: Optional[str],
+    install_name: Optional[str],
+    install_script: Optional[str],
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """yay-style review popup for AUR files before building.
+
+    Returns (proceed, pkgbuild, install_script). Honours:
+    - args.yes (--yes/--noconfirm): build immediately, no prompt (scripts).
+    - args.edit (--edit): open the PKGBUILD in $EDITOR first.
+    - args.review (--review): force the popup even with --yes.
+    - non-interactive stdin without --yes: refuse to build (print + abort).
+    The reviewed text is what gets compared against the clone, so an
+    edited PKGBUILD is still verified byte-for-byte before makepkg runs.
+    """
+    want_popup = bool(getattr(args, "review", False)) or not bool(getattr(args, "yes", False))
+    if getattr(args, "edit", False) and sys.stdin.isatty():
+        pkgbuild = _aur_edit_text("PKGBUILD", pkgbuild or "")
+    if not want_popup:
+        return True, pkgbuild, install_script
+    if not sys.stdin.isatty():
+        print(
+            "[omni] Non-interactive shell: refusing to build an AUR package "
+            "without review. Re-run interactively, or pass --yes to build "
+            "the reviewed files as-is.",
+            file=sys.stderr,
+        )
+        return False, pkgbuild, install_script
+    while True:
+        choice = _aur_review_prompt()
+        if choice == "view":
+            print("--- PKGBUILD ---")
+            print(pkgbuild if pkgbuild else "(could not fetch PKGBUILD)")
+            print("--- end PKGBUILD ---")
+            if install_name:
+                print(f"--- {install_name} ---")
+                print(install_script if install_script is not None else f"(could not fetch {install_name})")
+                print(f"--- end {install_name} ---")
+            continue
+        if choice == "edit":
+            pkgbuild = _aur_edit_text("PKGBUILD", pkgbuild or "")
+            if install_name and install_script is not None:
+                install_script = _aur_edit_text(install_name, install_script)
+            continue
+        if choice == "build":
+            return True, pkgbuild, install_script
+        print("Aborted.")
+        return False, pkgbuild, install_script
+
+
+def _aur_edit_text(label: str, text: str) -> str:
+    """Open text in $EDITOR (via a private temp file) and return the result."""
+    import tempfile as _tf
+    editor = _aur_editor()
+    fd, path = _tf.mkstemp(prefix="omni-aur-", suffix="-" + label)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            argv = shlex.split(editor) + [path]
+        except ValueError:
+            argv = [editor, path]
+        rc = subprocess.run(argv, timeout=3600).returncode
+        if rc != 0:
+            print(f"[omni] Editor exited with status {rc}; keeping original {label}.", file=sys.stderr)
+            return text
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"[omni] Could not open editor for {label}: {e}; keeping original.", file=sys.stderr)
+        return text
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _record_installed_origins(
     names: List[str],
     manager: str,
@@ -1146,13 +1262,6 @@ def cmd_install(args: argparse.Namespace) -> int:
         install_script = _fetch_aur_file(base, install_name) if install_name else None
         if not getattr(args, "json", False):
             print(f"[omni] Found AUR package: {args.package} -> {git_url}")
-            print("--- PKGBUILD ---")
-            print(pkgbuild if pkgbuild else "(could not fetch PKGBUILD)")
-            print("--- end PKGBUILD ---")
-            if install_name:
-                print(f"--- {install_name} ---")
-                print(install_script if install_script is not None else f"(could not fetch {install_name})")
-                print(f"--- end {install_name} ---")
         if getattr(args, "dry_run", False) or getattr(args, "json", False):
             ok = pkgbuild is not None and (install_name is None or install_script is not None)
             err_msg = None
@@ -1186,8 +1295,14 @@ def cmd_install(args: argparse.Namespace) -> int:
                 f"Could not fetch {install_name}; refusing to build an unverified AUR package."
             )
             return 1
-        if not args.yes and not _confirm("Review the files above. Build and install this AUR package? [y/N] "):
-            print("Aborted.")
+        proceed, pkgbuild, install_script = _aur_review_files(
+            args,
+            git_url=git_url,
+            pkgbuild=pkgbuild,
+            install_name=install_name,
+            install_script=install_script,
+        )
+        if not proceed:
             return 1
         build_dir = tempfile.mkdtemp(prefix=f"omni-aur-{base}-")
         clone = subprocess.run(["git", "clone", "--depth", "1", git_url, build_dir], timeout=600)
@@ -5328,6 +5443,8 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--xbps", action="store_true", help="Fetch this package from Void by name, convert it to Arch, and install it")
     i.add_argument("--arch", action="store_true", help="Fetch this Arch package by name, convert it to the host format (.deb/.rpm), and install it")
     i.add_argument("--aur", action="store_true", help="Fetch this package from the AUR by name and build/install it from source")
+    i.add_argument("--review", action="store_true", help="Show the yay-style AUR review popup (view/edit/continue/abort) even with --yes")
+    i.add_argument("--edit", action="store_true", help="Open the AUR PKGBUILD in $EDITOR for review before building (implies review)")
     i.add_argument("--out", help="Output directory for converted .deb packages")
     i.add_argument("--root", help="Install into this root prefix (OmniOS native backend, e.g. Calamares target)")
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
