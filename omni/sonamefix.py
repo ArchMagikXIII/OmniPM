@@ -124,22 +124,45 @@ def missing_from_loader_error(stderr: str) -> List[str]:
     return found
 
 
-def missing_sonames_for_files(
-    files: Iterable[object], root: object = "/",
-    provided: Optional[Iterable[str]] = None,
-) -> List[str]:
+def _expand_runpath_dirs(runpaths, origin_dir: str, root_abs: Path) -> List[Path]:
+    """Expand DT_RUNPATH/DT_RPATH entries ($ORIGIN-aware) to real dirs."""
+    dirs: List[Path] = []
+    for entry in runpaths or []:
+        val = str(entry)
+        val = val.replace("${ORIGIN}", origin_dir).replace("$ORIGIN", origin_dir)
+        val = val.replace("${LIB}", "lib").replace("$LIB", "lib")
+        val = val.replace("${PLATFORM}", "x86_64").replace("$PLATFORM", "x86_64")
+        if os.path.isabs(val):
+            cand = root_abs / val.lstrip("/")
+        else:
+            cand = Path(os.path.normpath(os.path.join(origin_dir, val)))
+        cand = Path(os.path.normpath(str(cand)))
+        if cand not in dirs:
+            dirs.append(cand)
+    return dirs
+
+
+def missing_sonames_for_files(files: Iterable[object], root: object = "/", provided: Optional[Iterable[str]] = None) -> List[str]:
     """Return DT_NEEDED sonames of ELF files that the target root lacks.
 
-    ``provided`` lists library basenames bundled by the same package (for
-    example ``libffmpeg.so`` in ``/opt/freecode``), so they are not reported
-    as missing when the package provides them next to its binary.
+    A soname counts as satisfied when the dynamic loader itself would
+    find it: system lib dirs / ldconfig cache, another file in the
+    scanned set, a sibling library next to a scanned file, or anywhere
+    under the scanned file's DT_RUNPATH/DT_RPATH (with $ORIGIN expanded
+    against the file's own directory). Bundled-app libraries (Flutter
+    plugins, Electron helpers, flatpak-style trees) therefore stop
+    being reported as missing just because they are not in /usr/lib.
     """
-    from .convert import _elf_needed_sonames
+    from .convert import _elf_dynamic
 
+    root_abs = Path(os.path.abspath(str(Path(str(root or "/")))))
     missing: List[str] = []
-    provided_names: set = set(provided or ())
+    provided_names = set(provided or ())
     provided: set = set()
-    needed: List[str] = []
+    # (soname, [dirs the loader would search for that consumer]) pairs
+    needed: List[Tuple[str, List[Path]]] = []
+    needed_names: set = set()
+    scanned_dirs: List[Path] = []
     for path_obj in files:
         path = str(path_obj)
         try:
@@ -147,45 +170,67 @@ def missing_sonames_for_files(
                 continue
         except OSError:
             continue
-        shlibs = _elf_needed_sonames(path)
-        if not shlibs:
+        try:
+            shlibs, own, runpaths = _elf_dynamic(path)
+        except Exception:
             continue
-        from .convert import _elf_soname
-
-        own = _elf_soname(path)
+        origin_dir = os.path.dirname(os.path.abspath(path))
+        if Path(origin_dir) not in scanned_dirs:
+            scanned_dirs.append(Path(origin_dir))
+        search_dirs = _expand_runpath_dirs(runpaths, origin_dir, root_abs)
+        search_dirs.append(Path(origin_dir))
         if own:
             provided.add(own)
+        # Any library file sitting beside a scanned file is resolvable
+        # via that file's $ORIGIN-adjacent layout in bundled apps.
+        try:
+            for entry in os.listdir(origin_dir):
+                if entry.endswith(".so") or ".so." in entry:
+                    provided.add(entry)
+        except OSError:
+            pass
         for soname in shlibs:
-            if soname not in needed:
-                needed.append(soname)
-    for soname in needed:
+            if soname not in needed_names:
+                needed_names.add(soname)
+                needed.append((soname, list(search_dirs)))
+            else:
+                for name, dirs in needed:
+                    if name == soname:
+                        for d in search_dirs:
+                            if d not in dirs:
+                                dirs.append(d)
+                        break
+    for soname, dirs in needed:
         if soname in provided or soname in provided_names or soname_present(soname, root):
+            continue
+        # RUNPATH / bundled-dir resolution (loader semantics).
+        hit = False
+        for d in dirs:
+            cand = d / soname
+            try:
+                if _resolves_inside(root_abs, cand):
+                    hit = True
+                    break
+            except Exception:
+                continue
+        if hit:
             continue
         missing.append(soname)
     return missing
 
 
 def _ldd_missing_sonames(target: object) -> Optional[List[str]]:
-    """Use the dynamic loader (via ``ldd``) to list unresolved sonames.
-
-    Unlike the direct DT_NEEDED scan, this resolves package-private libraries
-    through RPATH/RUNPATH and also checks transitive dependencies (for
-    example libgnutls -> libgmp.so.10). Returns None when ldd is unusable so
-    the caller can fall back to the ELF scan.
-    """
     ldd = shutil.which("ldd")
     if not ldd:
         return None
     try:
-        proc = subprocess.run(
-            [ldd, str(target)], capture_output=True, text=True, timeout=30, check=False
-        )
+        proc = subprocess.run([ldd, str(target)], capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     out = (proc.stdout or "") + (proc.stderr or "")
     if "not a dynamic executable" in out or "not a dynamic object" in out:
         return None
-    found: List[str] = []
+    found = []
     for line in out.splitlines():
         m = re.match(r"\s*(\S+)\s+=>\s+not found\s*$", line)
         if not m:
@@ -329,8 +374,6 @@ def _provider_candidates(soname: str) -> List[str]:
             candidates.append(text)
 
     add(libbase)
-    # Common package names differ from the soname stem: Arch/Fedora/Void
-    # ship gmp (libgmp.so.10), Debian ships libgmp10; ffmpeg ships libav*.
     if libbase.startswith("lib") and len(libbase) > 3:
         add(libbase[3:])
     if libbase.startswith("libicu"):
@@ -604,9 +647,7 @@ def verify_and_repair_package(
     }
     local_names: set = set()
     if files is not None:
-        file_list = [str(f) for f in files]
-        local_names = {omnios._norm(f).rsplit("/", 1)[-1] for f in file_list if f}
-        targets = launch_targets_from_files(file_list, root)
+        targets = launch_targets_from_files(files, root)
     elif pkg_path is not None:
         members = package_members(pkg_path)
         local_names = {rel.rsplit("/", 1)[-1] for rel, _is_bin in members if rel}
@@ -621,9 +662,7 @@ def verify_and_repair_package(
     launch_results = []
     if not live_root:
         for target in targets:
-            for soname in missing_sonames_for_files(
-                [target], root, provided=local_names
-            ):
+            for soname in missing_sonames_for_files([target], root, provided=local_names):
                 if soname not in missing:
                     missing.append(soname)
     elif (
@@ -637,9 +676,7 @@ def verify_and_repair_package(
             "(OMNI_ALLOW_SOFT_LAUNCH=1)."
         )
         for target in targets:
-            pre_missing = missing_sonames_for_files(
-                [target], root, provided=local_names
-            )
+            pre_missing = missing_sonames_for_files([target], root, provided=local_names)
             launch = soft_launch_error(target, timeout=timeout)
             launch_results.append(
                 {
@@ -658,18 +695,14 @@ def verify_and_repair_package(
                 detail = first_line[-1] if first_line else ""
                 log(f"[omni] Soft launch of {target} failed: {detail}")
     else:
-        # No launch possible/desired (non-live root or disabled): use ldd on
-        # the live root (follows RPATH and transitive deps), else ELF scan.
+        # No launch possible/desired: use ldd on the live root (follows
+        # RPATH and transitive deps), falling back to the ELF scan.
         for target in targets:
             ldd_missing = _ldd_missing_sonames(target) if live_root else None
             if ldd_missing is not None:
-                target_missing = [
-                    s for s in ldd_missing if s not in local_names
-                ]
+                target_missing = [x for x in ldd_missing if x not in local_names]
             else:
-                target_missing = missing_sonames_for_files(
-                    [target], root, provided=local_names
-                )
+                target_missing = missing_sonames_for_files([target], root, provided=local_names)
             for soname in target_missing:
                 if soname not in missing:
                     missing.append(soname)
@@ -677,51 +710,15 @@ def verify_and_repair_package(
     result["missing"] = missing
     if not missing:
         return result
-
-    def scan_targets_missing() -> List[str]:
-        found: List[str] = []
-        for target in targets:
-            ldd_missing = _ldd_missing_sonames(target) if live_root else None
-            if ldd_missing is not None:
-                target_missing = [s for s in ldd_missing if s not in local_names]
-            else:
-                target_missing = missing_sonames_for_files(
-                    [target], root, provided=local_names
-                )
-            for soname in target_missing:
-                if soname not in found:
-                    found.append(soname)
-        return found
-
-    fixed: List[str] = []
-    unresolved: List[str] = []
-    attempted: set = set()
-    queue = list(missing)
-    # Installing a compatibility library can introduce its own missing
-    # dependencies (for example libxml2.so.16 from the repos needs
-    # libicuuc.so.78). Recheck the loader after each round, up to a limit.
-    for _round in range(8):
-        batch = [s for s in queue if s not in attempted]
-        if not batch:
-            break
-        attempted.update(batch)
-        round_fixed, round_unresolved = repair_missing_sonames(
-            batch,
-            root=root,
-            install_fn=install_fn,
-            work_dir=work_dir,
-            cache_dir=cache_dir,
-            package_format=package_format,
-            log=log,
-        )
-        fixed.extend(s for s in round_fixed if s not in fixed)
-        unresolved.extend(s for s in round_unresolved if s not in unresolved)
-        if not live_root or not round_fixed:
-            break
-        queue = [
-            s for s in scan_targets_missing()
-            if s not in attempted and s not in unresolved
-        ]
+    fixed, unresolved = repair_missing_sonames(
+        missing,
+        root=root,
+        install_fn=install_fn,
+        work_dir=work_dir,
+        cache_dir=cache_dir,
+        package_format=package_format,
+        log=log,
+    )
     result["fixed"] = fixed
     result["unresolved"] = unresolved
     if unresolved:

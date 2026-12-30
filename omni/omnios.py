@@ -1745,6 +1745,11 @@ def load_db(root: Path) -> Dict[str, Dict[str, object]]:
             data = json.loads(db_file.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
+        except PermissionError:
+            raise PermissionError(
+                f"cannot read {db_file}: permission denied "
+                "(run with pkexec/sudo, or chmod 0644 /var/lib/omni/installed.json)"
+            ) from None
         except (ValueError, OSError):
             pass
     return {}

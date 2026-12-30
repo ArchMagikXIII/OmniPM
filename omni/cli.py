@@ -75,7 +75,10 @@ def _fetch_aur_git_url(name: str) -> Optional[str]:
             chosen = entry
             break
     if chosen is None:
-        chosen = results[0]
+        # Never guess: results[0] may be a different project entirely.
+        # The user asked for `name`; only an exact Name/PackageBase hit
+        # is safe to clone and review.
+        return None
     base = str(chosen.get("PackageBase") or chosen.get("Name") or name).strip()
     if not base or "/" in base or base in (".", ".."):
         return None
@@ -197,7 +200,7 @@ def _ensure_aur_prerequisites(args: argparse.Namespace) -> int:
             f"Missing AUR build tools: {missing_text}. Install them with: {install_cmd}",
         )
     print(f"[omni] Installing AUR build tools: {install_cmd}")
-    installed = subprocess.run(_aur_install_argv(args))
+    installed = subprocess.run(_aur_install_argv(args), timeout=1800)
     if installed.returncode != 0:
         return _aur_error(
             args,
@@ -772,6 +775,171 @@ def _confirm(prompt: str) -> bool:
     return ans in ("y", "yes")
 
 
+def _scan_gate(target: str, text_or_files, *, yes: bool) -> bool:
+    """Scan outside-source scripts before they run.
+
+    Clean scans pass silently. Findings are printed; interactively the
+    user decides (recorded for learning), with --yes the scan is recorded
+    as bypassed and install proceeds. Non-interactive shells without
+    --yes are left to the caller's existing refusal path. Never raises:
+    a broken scanner must not brick installs (the report is advisory).
+    """
+    try:
+        from .scan import format_report, record_decision, scan_files, scan_text
+    except Exception:
+        return True
+    try:
+        if isinstance(text_or_files, dict):
+            files = {k: v for k, v in text_or_files.items() if v}
+            if not files:
+                return True
+            report = scan_files(files, target=target)
+        else:
+            if not text_or_files:
+                return True
+            report = scan_text(text_or_files, target=target)
+    except Exception:
+        return True
+    try:
+        for line in format_report(report):
+            print(line)
+    except Exception:
+        pass
+    if report.clean:
+        return True
+    if yes:
+        record_decision(target, report, "bypassed")
+        return True
+    try:
+        interactive = sys.stdin.isatty()
+    except Exception:
+        interactive = False
+    if not interactive:
+        return True
+    if _confirm("Install despite scan findings? [y/N] "):
+        record_decision(target, report, "proceed")
+        return True
+    record_decision(target, report, "abort")
+    print("Aborted.")
+    return False
+
+
+def _aur_editor() -> str:
+    """Editor for the AUR review popup: $EDITOR, then $VISUAL, then nano/vim/vi."""
+    for var in ("EDITOR", "VISUAL"):
+        v = (os.environ.get(var) or "").strip()
+        if v:
+            return v
+    for cand in ("nano", "vim", "vi", "nvim"):
+        if shutil.which(cand):
+            return cand
+    return "vi"
+
+
+def _aur_review_prompt() -> str:
+    """Ask what to do with the reviewed AUR files. Returns view|edit|build|abort.
+
+    yay-style: [v]iew fully, [e]dit PKGBUILD, [C]ontinue build, [A]bort.
+    Bare Enter continues (uppercase defaults, like yay). Non-interactive
+    stdin defaults to abort-safe 'view' listing only via caller handling.
+    """
+    try:
+        ans = input(
+            "[omni] AUR review: [v]iew PKGBUILD, [e]dit PKGBUILD, "
+            "[C]ontinue build, [A]bort (Enter = continue): "
+        ).strip().lower()
+    except EOFError:
+        return "abort"
+    if ans in ("", "c", "continue", "y", "yes"):
+        return "build"
+    if ans in ("v", "view"):
+        return "view"
+    if ans in ("e", "edit"):
+        return "edit"
+    return "abort"
+
+
+def _aur_review_files(
+    args: Any,
+    *,
+    git_url: str,
+    pkgbuild: Optional[str],
+    install_name: Optional[str],
+    install_script: Optional[str],
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """yay-style review popup for AUR files before building.
+
+    Returns (proceed, pkgbuild, install_script). Honours:
+    - args.yes (--yes/--noconfirm): build immediately, no prompt (scripts).
+    - args.edit (--edit): open the PKGBUILD in $EDITOR first.
+    - args.review (--review): force the popup even with --yes.
+    - non-interactive stdin without --yes: refuse to build (print + abort).
+    The reviewed text is what gets compared against the clone, so an
+    edited PKGBUILD is still verified byte-for-byte before makepkg runs.
+    """
+    want_popup = bool(getattr(args, "review", False)) or not bool(getattr(args, "yes", False))
+    if getattr(args, "edit", False) and sys.stdin.isatty():
+        pkgbuild = _aur_edit_text("PKGBUILD", pkgbuild or "")
+    if not want_popup:
+        return True, pkgbuild, install_script
+    if not sys.stdin.isatty():
+        print(
+            "[omni] Non-interactive shell: refusing to build an AUR package "
+            "without review. Re-run interactively, or pass --yes to build "
+            "the reviewed files as-is.",
+            file=sys.stderr,
+        )
+        return False, pkgbuild, install_script
+    while True:
+        choice = _aur_review_prompt()
+        if choice == "view":
+            print("--- PKGBUILD ---")
+            print(pkgbuild if pkgbuild else "(could not fetch PKGBUILD)")
+            print("--- end PKGBUILD ---")
+            if install_name:
+                print(f"--- {install_name} ---")
+                print(install_script if install_script is not None else f"(could not fetch {install_name})")
+                print(f"--- end {install_name} ---")
+            continue
+        if choice == "edit":
+            pkgbuild = _aur_edit_text("PKGBUILD", pkgbuild or "")
+            if install_name and install_script is not None:
+                install_script = _aur_edit_text(install_name, install_script)
+            continue
+        if choice == "build":
+            return True, pkgbuild, install_script
+        print("Aborted.")
+        return False, pkgbuild, install_script
+
+
+def _aur_edit_text(label: str, text: str) -> str:
+    """Open text in $EDITOR (via a private temp file) and return the result."""
+    import tempfile as _tf
+    editor = _aur_editor()
+    fd, path = _tf.mkstemp(prefix="omni-aur-", suffix="-" + label)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            argv = shlex.split(editor) + [path]
+        except ValueError:
+            argv = [editor, path]
+        rc = subprocess.run(argv, timeout=3600).returncode
+        if rc != 0:
+            print(f"[omni] Editor exited with status {rc}; keeping original {label}.", file=sys.stderr)
+            return text
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"[omni] Could not open editor for {label}: {e}; keeping original.", file=sys.stderr)
+        return text
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _record_installed_origins(
     names: List[str],
     manager: str,
@@ -1143,13 +1311,6 @@ def cmd_install(args: argparse.Namespace) -> int:
         install_script = _fetch_aur_file(base, install_name) if install_name else None
         if not getattr(args, "json", False):
             print(f"[omni] Found AUR package: {args.package} -> {git_url}")
-            print("--- PKGBUILD ---")
-            print(pkgbuild if pkgbuild else "(could not fetch PKGBUILD)")
-            print("--- end PKGBUILD ---")
-            if install_name:
-                print(f"--- {install_name} ---")
-                print(install_script if install_script is not None else f"(could not fetch {install_name})")
-                print(f"--- end {install_name} ---")
         if getattr(args, "dry_run", False) or getattr(args, "json", False):
             ok = pkgbuild is not None and (install_name is None or install_script is not None)
             err_msg = None
@@ -1183,11 +1344,23 @@ def cmd_install(args: argparse.Namespace) -> int:
                 f"Could not fetch {install_name}; refusing to build an unverified AUR package."
             )
             return 1
-        if not args.yes and not _confirm("Review the files above. Build and install this AUR package? [y/N] "):
-            print("Aborted.")
+        proceed, pkgbuild, install_script = _aur_review_files(
+            args,
+            git_url=git_url,
+            pkgbuild=pkgbuild,
+            install_name=install_name,
+            install_script=install_script,
+        )
+        if not proceed:
+            return 1
+        if not _scan_gate(
+            f"AUR {base}",
+            {"PKGBUILD": pkgbuild or "", (install_name or "install"): install_script or ""},
+            yes=bool(getattr(args, "yes", False)),
+        ):
             return 1
         build_dir = tempfile.mkdtemp(prefix=f"omni-aur-{base}-")
-        clone = subprocess.run(["git", "clone", "--depth", "1", git_url, build_dir])
+        clone = subprocess.run(["git", "clone", "--depth", "1", git_url, build_dir], timeout=600)
         if clone.returncode != 0:
             print(f"Failed to clone AUR repository: {git_url}")
             return clone.returncode or 1
@@ -1221,7 +1394,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         makepkg_cmd = ["makepkg", "-si"]
         if args.yes:
             makepkg_cmd.append("--noconfirm")
-        built = subprocess.run(makepkg_cmd, cwd=build_dir)
+        built = subprocess.run(makepkg_cmd, cwd=build_dir, timeout=3600)
         if built.returncode != 0:
             print(f"makepkg failed for {base} (exit {built.returncode}).")
             return built.returncode or 1
@@ -1601,7 +1774,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     print()
     print(f"Running: {cmd_str}")
-    proc = subprocess.run(cmd_argv)
+    proc = subprocess.run(cmd_argv, timeout=3600)
     if proc.returncode == 0:
         _record_installed_origins(
             install_names, manager, target_family, source_family, res=res
@@ -2062,7 +2235,7 @@ def _sync_system_omni_copy(
         ok = True
         for cmd in commands:
             try:
-                p = subprocess.run(cmd, check=False)
+                p = subprocess.run(cmd, check=False, timeout=1800)
             except OSError as e:
                 print(
                     f"[omni] system-wide omni copy update failed: {e}",
@@ -3148,7 +3321,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
             print("Aborted.")
             return 0
     print()
-    p = subprocess.run(cmd)
+    p = subprocess.run(cmd, timeout=3600)
     return p.returncode
 
 
@@ -3878,7 +4051,13 @@ def _install_omnios_package_file(
 
         try:
             dl_dir = tempfile.mkdtemp(prefix="omni-omnios-dl-")
-            pkg_path = _download_file(src, dl_dir)
+            print(
+                "[omni] Warning: installing a .omni package directly from a URL. "
+                "There is no repo index SHA256 for arbitrary URLs, so integrity "
+                "relies on TLS only. Prefer installing from a signed OmniOS repo.",
+                file=sys.stderr,
+            )
+            pkg_path = _download_file(src, dl_dir)  # TLS-verified; warns if no digest
         except Exception as e:
             print(f"Download failed: {e}")
             return 1
@@ -4094,6 +4273,10 @@ def _convert_to_omnios_and_maybe_install(
     print(f"Converted package: {out.target_package}")
     for n in out.notes:
         print(f"- {n}")
+    if not _scan_gate(
+        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+    ):
+        return 0
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
@@ -4178,6 +4361,10 @@ def _convert_to_omni_and_maybe_install(
     print(f"Converted package: {out.target_package}")
     for n in out.notes:
         print(f"- {n}")
+    if not _scan_gate(
+        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+    ):
+        return 0
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
@@ -4273,6 +4460,10 @@ def _convert_and_maybe_install(
     cmd = ["sudo", "pacman", "-U", "--noconfirm", out.target_package]
     print()
     print("Install command:", shlex.join(cmd))
+    if not _scan_gate(
+        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+    ):
+        return 0
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
@@ -4280,7 +4471,7 @@ def _convert_and_maybe_install(
         if not _confirm("Install converted package? [y/N] "):
             print("Aborted.")
             return 0
-    p = subprocess.run(cmd)
+    p = subprocess.run(cmd, timeout=3600)
     if p.returncode != 0:
         return p.returncode
     try:
@@ -4565,6 +4756,11 @@ def _converted_install_command(target: str, package_path: str) -> Tuple[str, Lis
         for tool in ("dnf", "yum"):
             if shutil.which(tool):
                 return tool, [tool, "install", "-y", package_path]
+        print(
+            "[omni] Warning: dnf/yum not found; falling back to "
+            "`rpm -i --nosignature` (package signature will NOT be checked).",
+            file=sys.stderr,
+        )
         return "rpm", ["rpm", "-i", "--nosignature", package_path]
     if target == "xbps":
         return "xbps-install", ["xbps-install", "-y", package_path]
@@ -4671,6 +4867,10 @@ def _convert_arch_input(
     cmd = (["sudo"] if shutil.which("sudo") else []) + install_cmd
     print()
     print("Install command:", shlex.join(cmd))
+    if not _scan_gate(
+        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+    ):
+        return 0
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
@@ -4678,7 +4878,7 @@ def _convert_arch_input(
         if not _confirm("Install converted package? [y/N] "):
             print("Aborted.")
             return 0
-    rc = subprocess.run(cmd).returncode
+    rc = subprocess.run(cmd, timeout=3600).returncode
     if rc == 0:
         try:
             from .bridge import record_converted_install
@@ -4906,6 +5106,12 @@ def cmd_convert(args: argparse.Namespace) -> int:
             cmd = (["sudo"] if shutil.which("sudo") else []) + install_cmd
             print()
             print("Install command:", shlex.join(cmd))
+            if not _scan_gate(
+                out.pkgname or src,
+                getattr(out, "install_text", "") or "",
+                yes=bool(getattr(args, "yes", False)),
+            ):
+                return 0
             if not getattr(args, "yes", False):
                 if not sys.stdin.isatty():
                     print("Non-interactive shell: re-run with --yes to install.")
@@ -4913,7 +5119,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 if not _confirm("Install converted package? [y/N] "):
                     print("Aborted.")
                     return 0
-            rc = subprocess.run(cmd).returncode
+            rc = subprocess.run(cmd, timeout=3600).returncode
             if rc == 0:
                 try:
                     from .bridge import record_converted_install
@@ -5152,6 +5358,10 @@ def cmd_versions(args: argparse.Namespace) -> int:
         _root = _P(getattr(args, "root", None) or "/")
         try:
             _db = _omnios.load_db(_root)
+        except PermissionError as e:
+            print(f"Failed to read installed database: {e}")
+            print("Hint: re-run with pkexec/sudo.")
+            return 1
         except Exception as e:
             print(f"Failed to read installed database: {e}")
             return 1
@@ -5314,6 +5524,8 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--xbps", action="store_true", help="Fetch this package from Void by name, convert it to Arch, and install it")
     i.add_argument("--arch", action="store_true", help="Fetch this Arch package by name, convert it to the host format (.deb/.rpm), and install it")
     i.add_argument("--aur", action="store_true", help="Fetch this package from the AUR by name and build/install it from source")
+    i.add_argument("--review", action="store_true", help="Show the yay-style AUR review popup (view/edit/continue/abort) even with --yes")
+    i.add_argument("--edit", action="store_true", help="Open the AUR PKGBUILD in $EDITOR for review before building (implies review)")
     i.add_argument("--out", help="Output directory for converted .deb packages")
     i.add_argument("--root", help="Install into this root prefix (OmniOS native backend, e.g. Calamares target)")
     i.add_argument("--prefix", help="Install prefix for source-build fallback (default: ~/.local, or /usr/local with --system)")
