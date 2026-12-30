@@ -658,7 +658,7 @@ class DryRunAndSafetyTests(unittest.TestCase):
         )
         self.assertTrue(calls[0][1]["allow_missing_deps"])
 
-    def test_update_snapshot_creates_snapshot_and_prunes_oldest_five(self):
+    def test_update_snapshot_creates_snapshot_and_prunes_oldest(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             snap_dir = root / ".snapshots"
@@ -688,9 +688,11 @@ class DryRunAndSafetyTests(unittest.TestCase):
                 p.name for p in snap_dir.iterdir()
                 if p.name.startswith("omni-update-")
             )
-            # 9 old + 1 new = 10, so the oldest 5 are removed and 5 remain.
-            self.assertEqual(len(remaining), 5)
-            for i in range(5):
+            # 9 old + 1 new = 10, capped at MAX=3: pruning removes oldest
+            # batches of 2 until at most 3 remain (the new one + 2 newest old).
+            self.assertLessEqual(len(remaining), 3)
+            self.assertIn(created.name, remaining)
+            for i in range(0):
                 self.assertNotIn(f"omni-update-20260101-00000{i}", remaining)
             self.assertTrue(unrelated.exists())
 

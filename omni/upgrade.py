@@ -766,8 +766,8 @@ def format_upgrade_plan(plan: UpgradePlan) -> List[str]:
 
 
 UPDATE_SNAPSHOT_PREFIX = "omni-update-"
-UPDATE_SNAPSHOT_MAX = 10
-UPDATE_SNAPSHOT_DELETE_BATCH = 5
+UPDATE_SNAPSHOT_MAX = 3
+UPDATE_SNAPSHOT_DELETE_BATCH = 2
 
 
 def _run_btrfs(args: List[str], timeout: int = 120):
@@ -802,22 +802,29 @@ def prune_update_snapshots(
 ) -> List[Path]:
     """Prune old ``omni-update-*`` snapshots in ``<root>/.snapshots``.
 
-    When the count reaches ``max_keep`` (10), the oldest ``delete_batch`` (5)
-    snapshots are removed. This keeps the 5 newest and holds at most 10.
+    When the count reaches ``max_keep`` (3), the oldest ``delete_batch`` (2)
+    snapshots are removed. This keeps the 2 newest and holds at most 3.
+    Each snapshot is roughly the size of the root filesystem changes since
+    it was taken, so keeping many of them wastes tens of GB.
     Other directories in ``.snapshots`` are left untouched.
     """
     snap_dir = Path(root) / ".snapshots"
-    if not snap_dir.is_dir():
+    snap_dirs = [snap_dir]
+    alt = Path(root) / "snapshots"
+    if alt.is_dir():
+        snap_dirs.append(alt)
+    if not snap_dir.is_dir() and not any(d.is_dir() for d in snap_dirs):
         return []
-    snaps = sorted(
-        (
-            p for p in snap_dir.iterdir()
-            if p.name.startswith(UPDATE_SNAPSHOT_PREFIX)
-            and p.is_dir()
-            and not p.is_symlink()
-        ),
-        key=lambda p: p.name,
-    )
+    snaps = []
+    for _d in snap_dirs:
+        if _d.is_dir():
+            snaps.extend(
+                p for p in _d.iterdir()
+                if p.name.startswith(UPDATE_SNAPSHOT_PREFIX)
+                and p.is_dir()
+                and not p.is_symlink()
+            )
+    snaps = sorted(snaps, key=lambda p: p.name)
     removed: List[Path] = []
 
     def _delete_batch(batch: List[Path]) -> None:
