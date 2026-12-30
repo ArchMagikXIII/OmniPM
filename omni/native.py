@@ -883,9 +883,15 @@ def _run_scriptlet(
     if not body or not str(body).strip():
         return True
     script = "omni_scriptlet() {\n" + str(body).rstrip() + "\n}\nomni_scriptlet \"$@\"\n"
+    # Run from an exclusive temp file (like omnios.py scriptlets) rather
+    # than `sh -c`, so the body is never re-parsed by a second shell layer
+    # and args pass purely as argv.
+    fd, path = tempfile.mkstemp(prefix=f"omni-{name}-", suffix=".sh")
     try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(script)
         p = subprocess.run(
-            ["/bin/sh", "-c", script, f"omni-{name}", *(str(a) for a in (args or []))],
+            ["/bin/sh", path, *(str(a) for a in (args or []))],
             cwd=cwd or "/",
             check=False,
             timeout=600,
@@ -895,14 +901,24 @@ def _run_scriptlet(
             f"[omni] Warning: Omni {name} scriptlet could not run: {e}.",
             file=sys.stderr,
         )
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
         return False
-    if p.returncode != 0:
-        print(
-            f"[omni] Warning: Omni {name} scriptlet exited with status {p.returncode}.",
-            file=sys.stderr,
-        )
-        return False
-    return True
+    try:
+        if p.returncode != 0:
+            print(
+                f"[omni] Warning: Omni {name} scriptlet exited with status {p.returncode}.",
+                file=sys.stderr,
+            )
+            return False
+        return True
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def _verify_extracted_payload(td: str, entries: List[Dict[str, Any]]) -> None:

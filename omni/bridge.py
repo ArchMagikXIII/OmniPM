@@ -496,7 +496,10 @@ def _detect_build_commands(src_dir: str, prefix: str, system_install: bool) -> L
     if os.path.exists(os.path.join(src_dir, "go.mod")) and _which("go"):
         # build main packages to prefix/bin when possible
         if system_install:
-            return [["sh", "-lc", f"GOBIN=/usr/local/bin go install ./... || (go build -o /tmp/{os.path.basename(src_dir)} ./... )"]]
+            base = os.path.basename(src_dir)
+            priv = tempfile.mkdtemp(prefix="omni-go-" + base + "-")
+            out_path = os.path.join(priv, base)
+            return [["sh", "-lc", f"GOBIN=/usr/local/bin go install ./... || (go build -o {shlex_quote(out_path)} ./...)"]]
         return [["sh", "-lc", f"mkdir -p {shlex_quote(bin_dir)} && GOBIN={shlex_quote(bin_dir)} go install ./..."]]
 
     if os.path.exists(os.path.join(src_dir, "pyproject.toml")) and _which("python3"):
