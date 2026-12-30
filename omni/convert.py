@@ -5225,7 +5225,11 @@ def _parse_arch_install_script(text: str) -> Dict[str, str]:
                 is_helper = current not in _ARCH_INSTALL_FUNCTIONS
                 buf = [line] if is_helper else []
             continue
-        if line.strip() == "}":
+        # Only a top-level closing brace ends the function. Nested shell
+        # functions (for example handle_triggers() inside post_install after
+        # converting a Debian postinst) have indented closing braces and must
+        # stay in the body instead of truncating it.
+        if line.rstrip() == "}":
             if is_helper:
                 buf.append(line)
                 helpers.append("\n".join(buf))

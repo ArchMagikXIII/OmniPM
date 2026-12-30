@@ -4320,6 +4320,26 @@ class TestArchInstallArgumentTransform(unittest.TestCase):
         self.assertTrue(postinst.startswith("#!/bin/sh\nset -e\n__omni_postinst_install() {"))
         self.assertNotIn("vercmp()", postinst)
 
+    def test_nested_function_in_maintainer_script_not_truncated(self):
+        install = (
+            "#!/bin/sh\n"
+            "post_install() {\n"
+            "    handle_triggers () {\n"
+            "        echo triggered\n"
+            "    }\n"
+            "    handle_triggers\n"
+            "}\n"
+        )
+        bodies = convert_module._parse_arch_install_script(install)
+        self.assertIn("handle_triggers () {", bodies["post_install"])
+        self.assertTrue(bodies["post_install"].endswith("    handle_triggers"))
+        script = convert_module._arch_install_to_omnios_script(bodies)
+        self.assertIsNotNone(script)
+        proc = subprocess.run(
+            ["sh", "-n"], input=script, text=True, capture_output=True, check=False
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_deb_heredoc_lines_not_indented(self):
         bodies = {
             "post_install": (
