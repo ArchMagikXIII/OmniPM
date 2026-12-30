@@ -221,6 +221,7 @@ def validate_manifest(
         raise ValueError("omni: manifest 'packages' must be a list")
     clean_packages: List[Dict[str, str]] = []
     seen_names: set = set()
+    seen_files: Dict[str, str] = {}
     for item in packages_raw:
         if not isinstance(item, dict):
             raise ValueError("omni: manifest package entry must be an object")
@@ -238,6 +239,12 @@ def validate_manifest(
         fname = omnios._sanitize_index_filename(raw_file)
         if fname is None:
             raise ValueError(f"omni: unsafe manifest package filename: {raw_file!r}")
+        if fname in seen_files:
+            raise ValueError(
+                f"omni: duplicate package file in manifest: {fname} "
+                f"(already listed for {seen_files[fname]})"
+            )
+        seen_files[fname] = name
         if not omnios._SHA256_RE.match(sha):
             raise ValueError(f"omni: manifest package {name} has invalid SHA256: {sha!r}")
         clean_packages.append({
@@ -278,8 +285,31 @@ def validate_manifest(
             raise ValueError(f"omni: manifest kernel has invalid version: {kver!r}")
         if not ksha or not omnios._SHA256_RE.match(ksha):
             raise ValueError(f"omni: manifest kernel has invalid SHA256: {ksha!r}")
+        # The kernel block is an identity claim about a catalog package:
+        # it must name a package the signed catalog actually contains,
+        # and its digest must match that catalog entry. A kernel block
+        # pointing outside the catalog (or at a different payload) would
+        # let generation state record a kernel the manifest never
+        # proved. (2026-12-30 audit follow-up.)
+        _kcat = next((p for p in clean_packages if p["name"] == kpkg), None)
+        if _kcat is None:
+            raise ValueError(
+                f"omni: manifest kernel package {kpkg!r} is not in the "
+                "signed package catalog"
+            )
+        if _kcat["sha256"] != ksha:
+            raise ValueError(
+                f"omni: manifest kernel SHA256 does not match catalog "
+                f"entry for {kpkg}: {ksha} != {_kcat['sha256']}"
+            )
         clean_kernel = {"version": kver, "package": kpkg, "sha256": ksha}
     min_ver = data.get("min_omnipm_version")
+    if min_ver is not None and str(min_ver).strip():
+        if not re.fullmatch(r"\d+(\.\d+)*", str(min_ver).strip()):
+            raise ValueError(
+                f"omni: manifest min_omnipm_version is not a numeric "
+                f"version: {str(min_ver).strip()!r}"
+            )
     return {
         "generation": gen,
         "omnios_commit": commit,

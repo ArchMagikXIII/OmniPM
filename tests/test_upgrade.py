@@ -235,7 +235,10 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             "packages": [
                 {"name": "app", "version": "2.0", "file": p2.name, "sha256": p2_sha},
             ],
-            "kernel": {"version": "6.12.9", "package": "linux-omnios", "sha256": p2_sha},
+            # Kernel block must name a catalog package with a matching
+            # digest (validate_manifest binds it); here the kernel identity
+            # rides on the app package payload for the fixture.
+            "kernel": {"version": "6.12.9", "package": "app", "sha256": p2_sha},
         }
         m_bytes = json.dumps(manifest).encode("utf-8")
         m_file = self.tmp / "manifest.json"
@@ -1004,3 +1007,57 @@ class TestConffilesAndUpgrade(unittest.TestCase):
             upgrade.rollback_generation(self.root)
         self.assertIn("refusing backup outside", str(ctx.exception))
         self.assertEqual(upgrade.load_generation(self.root)["generation"], 1)
+
+    def test_validate_manifest_kernel_must_bind_to_catalog(self):
+        sha = "a" * 64
+        base = {
+            "generation": 1,
+            "omnios_commit": "x",
+            "packages": [
+                {"name": "app", "version": "1", "file": "app-1.omni", "sha256": sha}
+            ],
+        }
+        # Kernel package absent from the signed catalog: refuse.
+        bad = dict(base, kernel={"version": "1", "package": "linux-omnios", "sha256": sha})
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.validate_manifest(bad)
+        self.assertIn("not in the signed package catalog", str(ctx.exception))
+        # Kernel digest mismatching its catalog entry: refuse.
+        bad2 = {
+            "generation": 1,
+            "omnios_commit": "x",
+            "packages": [
+                {"name": "linux-omnios", "version": "1", "file": "linux-omnios-1.omni", "sha256": sha}
+            ],
+            "kernel": {"version": "1", "package": "linux-omnios", "sha256": "b" * 64},
+        }
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.validate_manifest(bad2)
+        self.assertIn("does not match catalog", str(ctx.exception))
+        # Matching kernel block: accepted.
+        ok = dict(bad2)
+        ok["kernel"] = {"version": "1", "package": "linux-omnios", "sha256": sha}
+        self.assertEqual(upgrade.validate_manifest(ok)["kernel"]["package"], "linux-omnios")
+
+    def test_validate_manifest_duplicate_file_and_bad_minver(self):
+        sha = "a" * 64
+        dup = {
+            "generation": 1,
+            "omnios_commit": "x",
+            "packages": [
+                {"name": "a", "version": "1", "file": "x-1.omni", "sha256": sha},
+                {"name": "b", "version": "1", "file": "x-1.omni", "sha256": sha},
+            ],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.validate_manifest(dup)
+        self.assertIn("duplicate package file", str(ctx.exception))
+        badver = {
+            "generation": 1,
+            "omnios_commit": "x",
+            "min_omnipm_version": "notaversion!!",
+            "packages": [{"name": "a", "version": "1", "file": "a-1.omni", "sha256": sha}],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.validate_manifest(badver)
+        self.assertIn("min_omnipm_version is not a numeric version", str(ctx.exception))
