@@ -2146,6 +2146,9 @@ def _omnipm_pin_satisfied(pin: str, min_version: str = "") -> bool:
 def _git_pull_env(repo: str) -> Dict[str, str]:
     env = dict(os.environ)
     env.setdefault('GIT_TERMINAL_PROMPT', '0')
+    env.setdefault('GIT_CONFIG_COUNT', '1')
+    env.setdefault('GIT_CONFIG_KEY_0', 'safe.directory')
+    env.setdefault('GIT_CONFIG_VALUE_0', repo)
     if os.geteuid() != 0:
         return env
     homes: List[str] = []
