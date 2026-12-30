@@ -8449,13 +8449,13 @@ def _arch_install_to_xbps_scripts(
     return install_text, remove_text, sorted(skipped)
 
 
-def _elf_dynamic(path: str) -> Tuple[List[str], Optional[str]]:
-    """Return (DT_NEEDED sonames, DT_SONAME) of an ELF file (pure-Python parse)."""
+def _elf_dynamic(path: str) -> Tuple[List[str], Optional[str], List[str]]:
+    """Return (DT_NEEDED sonames, DT_SONAME, DT_RUNPATH/DT_RPATH dirs)."""
     try:
         with open(path, "rb") as f:
             ident = f.read(16)
             if len(ident) < 16 or ident[:4] != b"\x7fELF":
-                return [], None
+                return [], None, []
             ei_class = ident[4]
             ei_data = ident[5]
             endian = "<" if ei_data == 1 else ">"
@@ -8471,7 +8471,7 @@ def _elf_dynamic(path: str) -> Tuple[List[str], Optional[str]]:
                 f.seek(42)
                 phentsize, phnum = struct.unpack(endian + "HH", f.read(4))
             if phoff == 0 or phnum == 0 or phentsize == 0:
-                return [], None
+                return [], None, []
 
             loads: List[Tuple[int, int, int]] = []  # (vaddr, offset, filesz)
             dyn_offset = None
@@ -8495,10 +8495,11 @@ def _elf_dynamic(path: str) -> Tuple[List[str], Optional[str]]:
                     dyn_offset = p_offset
                     dyn_filesz = p_filesz
             if dyn_offset is None:
-                return [], None
+                return [], None, []
 
             needed_offsets: List[int] = []
             soname_offset: Optional[int] = None
+            runpath_offsets: List[int] = []
             strtab_vaddr = None
             strsz = 0
             entry_size = 16 if is64 else 8
@@ -8523,8 +8524,10 @@ def _elf_dynamic(path: str) -> Tuple[List[str], Optional[str]]:
                     strsz = int(d_val)
                 elif d_tag == 14:  # DT_SONAME
                     soname_offset = int(d_val)
+                elif d_tag in (15, 29):  # DT_RPATH=15, DT_RUNPATH=29
+                    runpath_offsets.append(int(d_val))
             if strtab_vaddr is None:
-                return [], None
+                return [], None, []
 
             strtab_offset = None
             for vaddr, offset, filesz in loads:
@@ -8532,7 +8535,7 @@ def _elf_dynamic(path: str) -> Tuple[List[str], Optional[str]]:
                     strtab_offset = offset + (strtab_vaddr - vaddr)
                     break
             if strtab_offset is None:
-                return [], None
+                return [], None, []
             f.seek(strtab_offset)
             strtab = f.read(strsz) if strsz > 0 else b""
             out: List[str] = []
@@ -8550,9 +8553,19 @@ def _elf_dynamic(path: str) -> Tuple[List[str], Optional[str]]:
                 end = strtab.find(b"\x00", soname_offset)
                 if end != -1:
                     soname = strtab[soname_offset:end].decode("utf-8", "ignore").strip() or None
-            return out, soname
+            runpaths: List[str] = []
+            for off in runpath_offsets:
+                if 0 <= off < len(strtab):
+                    end = strtab.find(bytes([0]), off)
+                    if end != -1:
+                        val = strtab[off:end].decode('utf-8', 'ignore').strip()
+                        for part in val.split(':'):
+                            part = part.strip()
+                            if part and part not in runpaths:
+                                runpaths.append(part)
+            return out, soname, runpaths
     except Exception:
-        return [], None
+        return [], None, []
 
 
 _HOST_LIB_DIRS = ("/usr/lib", "/lib", "/usr/lib64", "/lib64", "/usr/lib32", "/usr/local/lib")
@@ -8566,6 +8579,8 @@ def _elf_host_soname_warnings(pkgroot: str) -> List[str]:
     ``libncurses.so.6``). Sonames provided by the payload itself are excluded.
     """
     needed: Dict[str, List[str]] = {}
+    # soname -> dirs (payload-relative) the loader would search for it
+    search_dirs: Dict[str, List[str]] = {}
     provided: set[str] = set()
     for dirpath, dirnames, filenames in os.walk(pkgroot):
         dirnames.sort()
@@ -8578,21 +8593,43 @@ def _elf_host_soname_warnings(pkgroot: str) -> List[str]:
                     continue
             except OSError:
                 continue
-            sonames, own = _elf_dynamic(path)
+            sonames, own, runpaths = _elf_dynamic(path)
             if own:
                 provided.add(own)
+            # A bundled library file in the payload provides its own
+            # filename even without DT_SONAME (Flutter/Electron trees).
+            if fname.endswith(".so") or ".so." in fname:
+                provided.add(fname)
             if not sonames:
                 continue
             rel = "/" + os.path.relpath(path, pkgroot)
+            origin_dir = os.path.dirname(path)
+            dirs: List[str] = [origin_dir]
+            for entry in runpaths or []:
+                val = str(entry).replace("${ORIGIN}", origin_dir).replace("$ORIGIN", origin_dir)
+                val = val.replace("${LIB}", "lib").replace("$LIB", "lib")
+                val = val.replace("${PLATFORM}", "x86_64").replace("$PLATFORM", "x86_64")
+                cand = val if os.path.isabs(val) else os.path.normpath(os.path.join(origin_dir, val))
+                if os.path.isabs(val):
+                    cand = os.path.normpath(os.path.join(pkgroot, val.lstrip("/")))
+                if cand not in dirs:
+                    dirs.append(cand)
             for soname in sonames:
                 users = needed.setdefault(soname, [])
                 if rel not in users:
                     users.append(rel)
+                sdirs = search_dirs.setdefault(soname, [])
+                for d in dirs:
+                    if d not in sdirs:
+                        sdirs.append(d)
     warnings: List[str] = []
     for soname in sorted(needed):
         if soname in provided:
             continue
         if any(os.path.lexists(os.path.join(d, soname)) for d in _HOST_LIB_DIRS):
+            continue
+        # Bundled beside the consumer, or under its DT_RUNPATH/RPATH.
+        if any(os.path.lexists(os.path.join(d, soname)) for d in search_dirs.get(soname, [])):
             continue
         examples = ", ".join(needed[soname][:3])
         warnings.append(
@@ -8802,7 +8839,7 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
                 continue
             if not os.path.isfile(full):
                 continue
-            needed_list, own_soname = _elf_dynamic(full)
+            needed_list, own_soname, _runpaths2 = _elf_dynamic(full)
             for soname in needed_list:
                 if soname not in shlib_requires:
                     shlib_requires.append(soname)

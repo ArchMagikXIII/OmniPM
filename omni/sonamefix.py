@@ -124,13 +124,44 @@ def missing_from_loader_error(stderr: str) -> List[str]:
     return found
 
 
-def missing_sonames_for_files(files: Iterable[object], root: object = "/") -> List[str]:
-    """Return DT_NEEDED sonames of ELF files that the target root lacks."""
-    from .convert import _elf_needed_sonames
+def _expand_runpath_dirs(runpaths, origin_dir: str, root_abs: Path) -> List[Path]:
+    """Expand DT_RUNPATH/DT_RPATH entries ($ORIGIN-aware) to real dirs."""
+    dirs: List[Path] = []
+    for entry in runpaths or []:
+        val = str(entry)
+        val = val.replace("${ORIGIN}", origin_dir).replace("$ORIGIN", origin_dir)
+        val = val.replace("${LIB}", "lib").replace("$LIB", "lib")
+        val = val.replace("${PLATFORM}", "x86_64").replace("$PLATFORM", "x86_64")
+        if os.path.isabs(val):
+            cand = root_abs / val.lstrip("/")
+        else:
+            cand = Path(os.path.normpath(os.path.join(origin_dir, val)))
+        cand = Path(os.path.normpath(str(cand)))
+        if cand not in dirs:
+            dirs.append(cand)
+    return dirs
 
+
+def missing_sonames_for_files(files: Iterable[object], root: object = "/") -> List[str]:
+    """Return DT_NEEDED sonames of ELF files that the target root lacks.
+
+    A soname counts as satisfied when the dynamic loader itself would
+    find it: system lib dirs / ldconfig cache, another file in the
+    scanned set, a sibling library next to a scanned file, or anywhere
+    under the scanned file's DT_RUNPATH/DT_RPATH (with $ORIGIN expanded
+    against the file's own directory). Bundled-app libraries (Flutter
+    plugins, Electron helpers, flatpak-style trees) therefore stop
+    being reported as missing just because they are not in /usr/lib.
+    """
+    from .convert import _elf_dynamic
+
+    root_abs = Path(os.path.abspath(str(Path(str(root or "/")))))
     missing: List[str] = []
     provided: set = set()
-    needed: List[str] = []
+    # (soname, [dirs the loader would search for that consumer]) pairs
+    needed: List[Tuple[str, List[Path]]] = []
+    needed_names: set = set()
+    scanned_dirs: List[Path] = []
     for path_obj in files:
         path = str(path_obj)
         try:
@@ -138,19 +169,50 @@ def missing_sonames_for_files(files: Iterable[object], root: object = "/") -> Li
                 continue
         except OSError:
             continue
-        shlibs = _elf_needed_sonames(path)
-        if not shlibs:
+        try:
+            shlibs, own, runpaths = _elf_dynamic(path)
+        except Exception:
             continue
-        from .convert import _elf_soname
-
-        own = _elf_soname(path)
+        origin_dir = os.path.dirname(os.path.abspath(path))
+        if Path(origin_dir) not in scanned_dirs:
+            scanned_dirs.append(Path(origin_dir))
+        search_dirs = _expand_runpath_dirs(runpaths, origin_dir, root_abs)
+        search_dirs.append(Path(origin_dir))
         if own:
             provided.add(own)
+        # Any library file sitting beside a scanned file is resolvable
+        # via that file's $ORIGIN-adjacent layout in bundled apps.
+        try:
+            for entry in os.listdir(origin_dir):
+                if entry.endswith(".so") or ".so." in entry:
+                    provided.add(entry)
+        except OSError:
+            pass
         for soname in shlibs:
-            if soname not in needed:
-                needed.append(soname)
-    for soname in needed:
+            if soname not in needed_names:
+                needed_names.add(soname)
+                needed.append((soname, list(search_dirs)))
+            else:
+                for name, dirs in needed:
+                    if name == soname:
+                        for d in search_dirs:
+                            if d not in dirs:
+                                dirs.append(d)
+                        break
+    for soname, dirs in needed:
         if soname in provided or soname_present(soname, root):
+            continue
+        # RUNPATH / bundled-dir resolution (loader semantics).
+        hit = False
+        for d in dirs:
+            cand = d / soname
+            try:
+                if _resolves_inside(root_abs, cand):
+                    hit = True
+                    break
+            except Exception:
+                continue
+        if hit:
             continue
         missing.append(soname)
     return missing
