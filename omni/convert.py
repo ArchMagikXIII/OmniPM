@@ -3488,6 +3488,96 @@ def _choose_debian_entry(
     return max(matches, key=rank)
 
 
+
+def _debian_verify_packages_index(suite: str, arch: str, packages_gz_path: str) -> None:
+    """Verify Packages.gz against the signed Debian Release file.
+
+    Fetches dists/<suite>/InRelease, verifies its detached signature with
+    gpgv against the host apt keyrings (/usr/share/keyrings + trusted.gpg.d),
+    then checks the SHA256 listed for main/binary-<arch>/Packages.gz matches
+    the downloaded file. Fail-closed when gpgv exists and InRelease is
+    fetchable; if verification cannot even be attempted (no gpgv / no
+    keyrings / InRelease unreachable), warns and proceeds on TLS + the
+    in-index per-package SHA256 (existing behaviour). Cached indexes older
+    than this check existed are unverified by definition - the 24h cache is
+    refreshed through this path on next fetch.
+    """
+    import shutil as _sh
+    gpgv = _sh.which("gpgv")
+    keyrings = [
+        d for d in ("/usr/share/keyrings", "/etc/apt/trusted.gpg.d")
+        if os.path.isdir(d)
+    ]
+    kr_files = []
+    for d in keyrings:
+        try:
+            kr_files += [os.path.join(d, f) for f in os.listdir(d) if f.endswith((".gpg", ".asc"))]
+        except OSError:
+            pass
+    if not gpgv or not kr_files:
+        print(
+            "[omni] Warning: cannot verify Debian index signature "
+            "(no gpgv/keyrings); trusting TLS + per-package SHA256.",
+            file=sys.stderr,
+        )
+        return
+    import tempfile as _tf
+    tmpdir = _tf.mkdtemp(prefix="omni-deb-verify-")
+    try:
+        inrel = os.path.join(tmpdir, "InRelease")
+        try:
+            _http_download_to_file(
+                f"https://deb.debian.org/debian/dists/{suite}/InRelease", inrel,
+                16 * 1024 * 1024, timeout=60,
+            )
+        except Exception as e:
+            raise RuntimeError(f"cannot fetch Debian InRelease for {suite}: {e}") from e
+        sig_ok = False
+        for kr in kr_files:
+            code, _out, _err = _run([gpgv, "--keyring", kr, inrel])
+            if code == 0:
+                sig_ok = True
+                break
+        if not sig_ok:
+            raise RuntimeError(
+                f"Debian InRelease signature verification FAILED for suite {suite}; "
+                "refusing to trust the index."
+            )
+        with open(inrel, "r", encoding="utf-8", errors="ignore") as f:
+            release_text = f.read()
+        rel_path = f"main/binary-{arch}/Packages.gz"
+        expected = None
+        in_sha256 = False
+        for line in release_text.splitlines():
+            s = line.strip()
+            if s == "SHA256:":
+                in_sha256 = True
+                continue
+            if in_sha256:
+                parts = s.split()
+                if len(parts) >= 3 and parts[2] == rel_path:
+                    expected = parts[0].lower()
+                    break
+                if s and not line[:1].isspace():
+                    break
+        if not expected:
+            raise RuntimeError(
+                f"Debian Release for {suite} lists no SHA256 for {rel_path}; refusing."
+            )
+        import hashlib as _hl
+        h = _hl.sha256()
+        with open(packages_gz_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        if h.hexdigest().lower() != expected:
+            raise RuntimeError(
+                f"Debian Packages.gz SHA256 mismatch for {suite}/{arch}; refusing."
+            )
+    finally:
+        import shutil as _sh2
+        _sh2.rmtree(tmpdir, ignore_errors=True)
+
+
 def _debian_index_text(suite: str, arch: str) -> str:
     cache_dir = os.path.expanduser("~/.cache/omnipkg/debian-index")
     os.makedirs(cache_dir, exist_ok=True)
@@ -3501,6 +3591,7 @@ def _debian_index_text(suite: str, arch: str) -> str:
             pass  # corrupt or partial cache: refetch below
     url = f"https://deb.debian.org/debian/dists/{suite}/main/binary-{arch}/Packages.gz"
     _http_download_to_file(url, cache_path, 256 * 1024 * 1024, timeout=60)
+    _debian_verify_packages_index(suite, arch, cache_path)
     with open(cache_path, "rb") as f:
         return gzip.decompress(f.read()).decode("utf-8", "ignore")
 

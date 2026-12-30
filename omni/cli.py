@@ -200,7 +200,7 @@ def _ensure_aur_prerequisites(args: argparse.Namespace) -> int:
             f"Missing AUR build tools: {missing_text}. Install them with: {install_cmd}",
         )
     print(f"[omni] Installing AUR build tools: {install_cmd}")
-    installed = subprocess.run(_aur_install_argv(args))
+    installed = subprocess.run(_aur_install_argv(args), timeout=1800)
     if installed.returncode != 0:
         return _aur_error(
             args,
@@ -1190,7 +1190,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             print("Aborted.")
             return 1
         build_dir = tempfile.mkdtemp(prefix=f"omni-aur-{base}-")
-        clone = subprocess.run(["git", "clone", "--depth", "1", git_url, build_dir])
+        clone = subprocess.run(["git", "clone", "--depth", "1", git_url, build_dir], timeout=600)
         if clone.returncode != 0:
             print(f"Failed to clone AUR repository: {git_url}")
             return clone.returncode or 1
@@ -1224,7 +1224,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         makepkg_cmd = ["makepkg", "-si"]
         if args.yes:
             makepkg_cmd.append("--noconfirm")
-        built = subprocess.run(makepkg_cmd, cwd=build_dir)
+        built = subprocess.run(makepkg_cmd, cwd=build_dir, timeout=3600)
         if built.returncode != 0:
             print(f"makepkg failed for {base} (exit {built.returncode}).")
             return built.returncode or 1
@@ -1604,7 +1604,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     print()
     print(f"Running: {cmd_str}")
-    proc = subprocess.run(cmd_argv)
+    proc = subprocess.run(cmd_argv, timeout=3600)
     if proc.returncode == 0:
         _record_installed_origins(
             install_names, manager, target_family, source_family, res=res
@@ -2065,7 +2065,7 @@ def _sync_system_omni_copy(
         ok = True
         for cmd in commands:
             try:
-                p = subprocess.run(cmd, check=False)
+                p = subprocess.run(cmd, check=False, timeout=1800)
             except OSError as e:
                 print(
                     f"[omni] system-wide omni copy update failed: {e}",
@@ -3151,7 +3151,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
             print("Aborted.")
             return 0
     print()
-    p = subprocess.run(cmd)
+    p = subprocess.run(cmd, timeout=3600)
     return p.returncode
 
 
@@ -3881,7 +3881,13 @@ def _install_omnios_package_file(
 
         try:
             dl_dir = tempfile.mkdtemp(prefix="omni-omnios-dl-")
-            pkg_path = _download_file(src, dl_dir)  # TLS-verified; no index SHA256 exists for arbitrary URLs (warns inside)
+            print(
+                "[omni] Warning: installing a .omni package directly from a URL. "
+                "There is no repo index SHA256 for arbitrary URLs, so integrity "
+                "relies on TLS only. Prefer installing from a signed OmniOS repo.",
+                file=sys.stderr,
+            )
+            pkg_path = _download_file(src, dl_dir)  # TLS-verified; warns if no digest
         except Exception as e:
             print(f"Download failed: {e}")
             return 1
@@ -4283,7 +4289,7 @@ def _convert_and_maybe_install(
         if not _confirm("Install converted package? [y/N] "):
             print("Aborted.")
             return 0
-    p = subprocess.run(cmd)
+    p = subprocess.run(cmd, timeout=3600)
     if p.returncode != 0:
         return p.returncode
     try:
@@ -4686,7 +4692,7 @@ def _convert_arch_input(
         if not _confirm("Install converted package? [y/N] "):
             print("Aborted.")
             return 0
-    rc = subprocess.run(cmd).returncode
+    rc = subprocess.run(cmd, timeout=3600).returncode
     if rc == 0:
         try:
             from .bridge import record_converted_install
@@ -4921,7 +4927,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 if not _confirm("Install converted package? [y/N] "):
                     print("Aborted.")
                     return 0
-            rc = subprocess.run(cmd).returncode
+            rc = subprocess.run(cmd, timeout=3600).returncode
             if rc == 0:
                 try:
                     from .bridge import record_converted_install
