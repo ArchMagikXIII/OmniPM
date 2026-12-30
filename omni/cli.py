@@ -775,6 +775,55 @@ def _confirm(prompt: str) -> bool:
     return ans in ("y", "yes")
 
 
+def _scan_gate(target: str, text_or_files, *, yes: bool) -> bool:
+    """Scan outside-source scripts before they run.
+
+    Clean scans pass silently. Findings are printed; interactively the
+    user decides (recorded for learning), with --yes the scan is recorded
+    as bypassed and install proceeds. Non-interactive shells without
+    --yes are left to the caller's existing refusal path. Never raises:
+    a broken scanner must not brick installs (the report is advisory).
+    """
+    try:
+        from .scan import format_report, record_decision, scan_files, scan_text
+    except Exception:
+        return True
+    try:
+        if isinstance(text_or_files, dict):
+            files = {k: v for k, v in text_or_files.items() if v}
+            if not files:
+                return True
+            report = scan_files(files, target=target)
+        else:
+            if not text_or_files:
+                return True
+            report = scan_text(text_or_files, target=target)
+    except Exception:
+        return True
+    try:
+        for line in format_report(report):
+            print(line)
+    except Exception:
+        pass
+    if report.clean:
+        return True
+    if yes:
+        record_decision(target, report, "bypassed")
+        return True
+    try:
+        interactive = sys.stdin.isatty()
+    except Exception:
+        interactive = False
+    if not interactive:
+        return True
+    if _confirm("Install despite scan findings? [y/N] "):
+        record_decision(target, report, "proceed")
+        return True
+    record_decision(target, report, "abort")
+    print("Aborted.")
+    return False
+
+
 def _aur_editor() -> str:
     """Editor for the AUR review popup: $EDITOR, then $VISUAL, then nano/vim/vi."""
     for var in ("EDITOR", "VISUAL"):
@@ -1303,6 +1352,12 @@ def cmd_install(args: argparse.Namespace) -> int:
             install_script=install_script,
         )
         if not proceed:
+            return 1
+        if not _scan_gate(
+            f"AUR {base}",
+            {"PKGBUILD": pkgbuild or "", (install_name or "install"): install_script or ""},
+            yes=bool(getattr(args, "yes", False)),
+        ):
             return 1
         build_dir = tempfile.mkdtemp(prefix=f"omni-aur-{base}-")
         clone = subprocess.run(["git", "clone", "--depth", "1", git_url, build_dir], timeout=600)
@@ -4218,6 +4273,10 @@ def _convert_to_omnios_and_maybe_install(
     print(f"Converted package: {out.target_package}")
     for n in out.notes:
         print(f"- {n}")
+    if not _scan_gate(
+        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+    ):
+        return 0
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
@@ -4302,6 +4361,10 @@ def _convert_to_omni_and_maybe_install(
     print(f"Converted package: {out.target_package}")
     for n in out.notes:
         print(f"- {n}")
+    if not _scan_gate(
+        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+    ):
+        return 0
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
@@ -4397,6 +4460,10 @@ def _convert_and_maybe_install(
     cmd = ["sudo", "pacman", "-U", "--noconfirm", out.target_package]
     print()
     print("Install command:", shlex.join(cmd))
+    if not _scan_gate(
+        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+    ):
+        return 0
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
@@ -4800,6 +4867,10 @@ def _convert_arch_input(
     cmd = (["sudo"] if shutil.which("sudo") else []) + install_cmd
     print()
     print("Install command:", shlex.join(cmd))
+    if not _scan_gate(
+        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+    ):
+        return 0
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
@@ -5035,6 +5106,12 @@ def cmd_convert(args: argparse.Namespace) -> int:
             cmd = (["sudo"] if shutil.which("sudo") else []) + install_cmd
             print()
             print("Install command:", shlex.join(cmd))
+            if not _scan_gate(
+                out.pkgname or src,
+                getattr(out, "install_text", "") or "",
+                yes=bool(getattr(args, "yes", False)),
+            ):
+                return 0
             if not getattr(args, "yes", False):
                 if not sys.stdin.isatty():
                     print("Non-interactive shell: re-run with --yes to install.")

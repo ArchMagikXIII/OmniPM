@@ -135,6 +135,7 @@ class ConvertResult:
     optdepends: List[str] = field(default_factory=list)
     provides: List[str] = field(default_factory=list)
     scripts: List[str] = field(default_factory=list)
+    install_text: str = ""  # translated .INSTALL/scriptlet body (scanned before install)
 
 
 def _run(cmd: List[str], cwd: Optional[str] = None, input_data: Optional[bytes] = None,
@@ -4531,6 +4532,7 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
             control_dir, pkgname=pkgname
         )
         res.scripts = kept_scripts
+        res.install_text = install_text or ""
         if install_text:
             with open(os.path.join(pkgroot, ".INSTALL"), "w", encoding="utf-8") as f:
                 f.write(install_text)
@@ -5192,6 +5194,7 @@ def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] 
 
         install_text, kept_scripts, skipped_scripts = _translate_rpm_scripts(tags)
         res.scripts = kept_scripts
+        res.install_text = install_text or ""
         if install_text:
             with open(os.path.join(pkgroot, ".INSTALL"), "w", encoding="utf-8") as f:
                 f.write(install_text)
@@ -9020,6 +9023,7 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
             plistlib.dump(props, f)
         with open(os.path.join(extract, "files.plist"), "wb") as f:
             plistlib.dump(files_plist, f)
+        res.install_text = install_text or ""
         script_entries: List[str] = []
         if install_text:
             with open(os.path.join(extract, "INSTALL"), "w", encoding="utf-8") as f:
