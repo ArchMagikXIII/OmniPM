@@ -2930,11 +2930,11 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
             allow_base=allow_base,
         )
     except KeyError as e:
-        # With --force, tolerate real-world dependency cycles (krb5 <->
-        # keyutils, glycin <-> librsvg via gdk-pixbuf2): retry resolving
-        # with cycles broken, since the packages only need each other's
-        # files present at runtime, not at install time.
-        if force and "dependency cycle" in str(e):
+        # Real-world dependency cycles (krb5 <-> keyutils, glycin <->
+        # librsvg via gdk-pixbuf2) are normal in Arch-derived repos. Break
+        # them automatically with a warning: the packages only need each
+        # other's files present at runtime, not at install time.
+        if "dependency cycle" in str(e):
             try:
                 plan = resolve(
                     names, root, force=force,
@@ -2943,8 +2943,8 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
                     allow_base=allow_base,
                     break_cycles=True,
                 )
-            except KeyError:
-                print(str(e))
+            except KeyError as e2:
+                print(str(e2))
                 return 1
         else:
             print(str(e))
@@ -3042,15 +3042,32 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
                 if deps else []
             )
         except KeyError as e:
-            print(str(e))
-            unreadable = unreadable_repo_packages(root)
-            if unreadable:
-                print(
-                    f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
-                    "could not be read; zstd is required to read compressed .omni packages",
-                    file=sys.stderr,
-                )
-            return 1
+            if "dependency cycle" in str(e):
+                try:
+                    dep_plan = resolve(
+                        deps, root, allow_missing=allow_missing_deps,
+                        deps_are_top=False, break_cycles=True,
+                    )
+                except KeyError as e2:
+                    print(str(e2))
+                    unreadable = unreadable_repo_packages(root)
+                    if unreadable:
+                        print(
+                            f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
+                            "could not be read; zstd is required to read compressed .omni packages",
+                            file=sys.stderr,
+                        )
+                    return 1
+            else:
+                print(str(e))
+                unreadable = unreadable_repo_packages(root)
+                if unreadable:
+                    print(
+                        f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
+                        "could not be read; zstd is required to read compressed .omni packages",
+                        file=sys.stderr,
+                    )
+                return 1
     if expected_sha256:
         info["sha256"] = expected_sha256.lower()
     info["file"] = str(pkg_path)

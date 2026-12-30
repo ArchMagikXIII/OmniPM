@@ -1783,9 +1783,12 @@ class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
         self.assertIn("omni: refusing to install glibc", proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
 
-        # Dependency cycle (KeyError) must also print omni: error, not traceback.
-        self._make_raw_pkg("cyca", "1.0", depends=["cycb"])
-        self._make_raw_pkg("cycb", "1.0", depends=["cyca"])
+        # Dependency cycles (real Arch cycles like gdk-pixbuf2 -> glycin ->
+        # librsvg -> gdk-pixbuf2) are broken automatically, not fatal.
+        self._make_raw_pkg("cyca", "1.0", depends=["cycb"],
+                           files={"usr/bin/cyca": b"a"})
+        self._make_raw_pkg("cycb", "1.0", depends=["cyca"],
+                           files={"usr/bin/cycb": b"b"})
         proc2 = subprocess.run(
             [
                 cli_module.sys.executable,
@@ -1799,7 +1802,10 @@ class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
             text=True,
             check=False,
         )
-        self.assertEqual(proc2.returncode, 1)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertIn("dependency cycle broken", proc2.stderr)
+        self.assertTrue((self.root / "usr/bin/cyca").exists())
+        self.assertTrue((self.root / "usr/bin/cycb").exists())
         self.assertNotIn("Traceback", proc2.stderr)
 
     def test_local_package_with_base_dependency_installs(self):
