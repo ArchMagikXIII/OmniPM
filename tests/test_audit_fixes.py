@@ -19,6 +19,21 @@ from omni.detect import SystemInfo
 
 
 class SonameFixTests(unittest.TestCase):
+    def test_package_provided_soname_is_not_reported_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            needed = convert._elf_needed_sonames("/bin/sh")
+            self.assertTrue(needed)
+            missing = sonamefix.missing_sonames_for_files(
+                ["/bin/sh"], td, provided=needed
+            )
+            self.assertEqual(missing, [])
+
+    def test_provider_candidates_include_distro_package_names(self):
+        cands = sonamefix._provider_candidates("libgmp.so.10")
+        self.assertIn("gmp", cands)
+        self.assertIn("libgmp10", cands)
+        self.assertIn("icu", sonamefix._provider_candidates("libicuuc.so.78"))
+
     def test_dangling_symlink_is_not_a_present_soname(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -45,6 +60,8 @@ class SonameFixTests(unittest.TestCase):
         ), mock.patch.object(
             sonamefix, "missing_sonames_for_files", return_value=[]
         ) as scan, mock.patch.object(
+            sonamefix, "_ldd_missing_sonames", return_value=None
+        ), mock.patch.object(
             sonamefix, "soft_launch_error"
         ) as launch, mock.patch.dict(
             os.environ, {}, clear=False
