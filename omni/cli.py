@@ -2175,7 +2175,7 @@ def _git_pull_env(repo: str) -> Dict[str, str]:
         ssh_dir = os.path.join(home, '.ssh')
         if home == '/root' or not os.path.isdir(ssh_dir):
             continue
-        opts = 'StrictHostKeyChecking=accept-new'
+        opts = '-o StrictHostKeyChecking=accept-new'
         key = os.path.join(ssh_dir, 'id_ed25519')
         if not os.path.isfile(key):
             key = os.path.join(ssh_dir, 'id_rsa')
