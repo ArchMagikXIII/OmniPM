@@ -1757,7 +1757,14 @@ def _dep_base(name: object) -> str:
 
 def available_package_names(root: Path = Path("/"), fetch_remote: bool = True) -> set:
     """Return installed and repo package names (including provides)."""
-    names = {_dep_base(n) for n in load_db(root)}
+    _db = load_db(root)
+    names = {_dep_base(n) for n in _db}
+    for _entry in _db.values():
+        if isinstance(_entry, dict):
+            for _prov in _entry.get("provides") or []:
+                _pname = _dep_base(_prov)
+                if _pname:
+                    names.add(_pname)
     for info in _iter_repo_packages(root, fetch_remote=fetch_remote):
         name = _dep_base(info.get("pkgname"))
         if name:
@@ -2113,6 +2120,17 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
     """Topologically ordered install plan (deps first). Raises KeyError/ValueError."""
     db = load_db(root)
     by_name: Dict[str, Dict[str, object]] = _repo_package_index(root)
+    # Virtual names provided by installed packages (e.g. libstdc++ is
+    # provided by the base gcc package, which is not in any repo). A
+    # dependency on such a name is already satisfied and must not be
+    # reported missing just because no repo package carries that name.
+    installed_provides: Dict[str, str] = {}
+    for _owner, _entry in db.items():
+        if isinstance(_entry, dict):
+            for _prov in _entry.get("provides") or []:
+                _pname = _dep_base(_prov)
+                if _pname and _pname not in db:
+                    installed_provides.setdefault(_pname, _owner)
 
     plan: List[Dict[str, object]] = []
     seen: set = set()
@@ -2134,6 +2152,15 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
                     "base system and is not managed by omni (use --allow-base to replace it)"
                 )
         info = by_name.get(name)
+        if name in installed_provides and name not in chain:
+            # Satisfied by an installed package's provides (e.g. the base
+            # gcc package provides libstdc++). Unless the user explicitly
+            # requested this virtual name on the command line, treat it as
+            # satisfied; an explicit top-level request falls through to
+            # the repo lookup below.
+            if not top:
+                seen.add(name)
+                return
         if name in db and name not in chain:
             # Already installed: skip when no repo version exists (base
             # package like openssl/systemd, satisfied by the base system)

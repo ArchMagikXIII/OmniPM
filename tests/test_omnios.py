@@ -386,6 +386,23 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         db = json.loads((self.root / "var/lib/omni/installed.json").read_text())
         self.assertEqual(set(db), {"app", "libbar", "libbaz"})
 
+    def test_installed_provides_satisfy_virtual_dependency(self):
+        # Base gcc provides libstdc++/libgcc_s but is not in any repo;
+        # a converted package depending on libstdc++ (luciole case)
+        # must resolve against the installed provides, not fail missing.
+        (self.root / "var/lib/omni").mkdir(parents=True, exist_ok=True)
+        (self.root / "var/lib/omni/installed.json").write_text(json.dumps({
+            "gcc": {"version": "14.2.0",
+                    "files": ["usr/lib64/libstdc++.so.6"],
+                    "provides": ["libstdc++", "libgcc_s"]}}))
+        _make_pkg(self.repo, "app", "1.0", depends=["libstdc++"],
+                  files={"usr/bin/app": b"#!/bin/sh\n"})
+        self.assertIn("libstdc++", omnios.available_package_names(self.root))
+        self.assertEqual(omnios.install_packages(["app"], root=self.root), 0)
+        self.assertTrue((self.root / "usr/bin/app").exists())
+        db = json.loads((self.root / "var/lib/omni/installed.json").read_text())
+        self.assertEqual(set(db), {"gcc", "app"})
+
     def test_versioned_local_package_dependencies(self):
         _make_pkg(self.repo, "libfoo", "1.0", files={"usr/lib/libfoo.so": b"x"})
         stage = self.tmp / "stage"
