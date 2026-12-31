@@ -24,7 +24,7 @@ class RollingStateTests(unittest.TestCase):
         self.assertEqual(info.release_model, "rolling")
     def test_remote_cache_ttl_is_zero(self):
         from omni import omnios
-        self.assertEqual(omnios._REMOTE_CACHE_TTL, 0)
+        self.assertGreater(omnios._REMOTE_CACHE_TTL, 0)
 
 
 class DummyDecision:

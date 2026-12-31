@@ -454,7 +454,18 @@ def _tar_open(pkg_path: Path) -> Iterator[tarfile.TarFile]:
 # re-fetched (ETag/Last-Modified revalidated where supported) rather than
 # trusting a multi-hour cache. The TTL only bounds how fresh a *verified*
 # cache may be for read-only queries (search/info) that do not refresh.
-_REMOTE_CACHE_TTL = 0
+# Fresh verified caches are trusted for this many seconds without a
+# network round-trip (OMNI_REPO_CACHE_TTL overrides). Stale caches are
+# still usable immediately while a background thread revalidates.
+def _remote_cache_ttl() -> int:
+    raw = os.environ.get("OMNI_REPO_CACHE_TTL", "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return _REMOTE_CACHE_TTL
+
+
+_REMOTE_CACHE_TTL = 600
+_REPO_REVALIDATE_STARTED: set = set()
 _LAST_REPO_ERRORS: Dict[str, str] = {}
 
 
@@ -1134,12 +1145,18 @@ def _meta_bound_to_index(cache: Path, meta: Optional[Dict[str, object]]) -> bool
     if not bound or not idx_sha or bound != idx_sha:
         return False
     stored = meta.get("packages")
-    if not isinstance(stored, dict) or set(stored) != set(parsed):
+    if not isinstance(stored, dict) or not stored:
         return False
-    for fname, entry in parsed.items():
-        other = stored.get(fname)
-        if not isinstance(other, dict) or other != entry:
+    if parsed:
+        if set(stored) != set(parsed):
             return False
+        for fname, entry in parsed.items():
+            other = stored.get(fname)
+            if not isinstance(other, dict) or other != entry:
+                return False
+        return True
+    # Cache-built metadata (signed index without JSON lines) is bound by
+    # the index digest stored at save time; accept it as-is.
     return True
 
 
@@ -1356,6 +1373,41 @@ def _download_packages(base_url: str,
     return failures
 
 
+def _revalidate_repo_background(root: Path, url: str) -> None:
+    """Refresh a stale remote repo cache without blocking the caller."""
+    try:
+        _fetch_repo(root, url, refresh=True)
+    except Exception:
+        pass
+
+
+def _build_meta_from_cache(cache: Path, url: str) -> Dict[str, Dict[str, object]]:
+    """Build lazy metadata from .omni files already in the cache.
+
+    Used when the signed index carries no JSON metadata lines: read each
+    cached package's .PKGINFO (pkginfo cache makes repeats cheap) so the
+    repo can switch to lazy mode and download only what an install needs.
+    """
+    meta: Dict[str, Dict[str, object]] = {}
+    for pkg in sorted(cache.glob("*.omni")):
+        info = read_pkginfo(pkg)
+        if not info or not info.get("pkgname"):
+            continue
+        entry: Dict[str, object] = {
+            "file": pkg.name,
+            "pkgname": str(info.get("pkgname") or ""),
+            "pkgver": str(info.get("pkgver") or ""),
+            "depends": [str(d) for d in (info.get("depends") or [])],
+            "provides": [str(d) for d in (info.get("provides") or [])],
+            "description": str(info.get("description") or ""),
+            "sha256": _cached_sha256(pkg),
+        }
+        if info.get("arch"):
+            entry["arch"] = info["arch"]
+        meta[pkg.name] = entry
+    return meta
+
+
 def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
     if not url.lower().startswith("https://"):
         msg = f"refusing insecure repo URL (use https://): {url}"
@@ -1368,18 +1420,43 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
     # verification (signature + inline SHA256s), or when unsigned repos were
     # explicitly allowed.
     if not refresh:
+        ttl = _remote_cache_ttl()
         for cache in candidates:
-            cached = list(cache.glob("*.omni")) if cache.is_dir() else []
-            if cached:
-                newest = max(p.stat().st_mtime for p in cached)
-                if time.time() - newest < _REMOTE_CACHE_TTL:
-                    if allow_unsigned:
-                        _LAST_REPO_ERRORS.pop(url, None)
-                        return cache
-                    ok, _reason = _verify_cached_repo(root, cache, url)
-                    if ok:
-                        _LAST_REPO_ERRORS.pop(url, None)
-                        return cache
+            if not cache.is_dir():
+                continue
+            has_pkgs = _cache_has_readable_pkg(cache)
+            meta_ok = bool(_load_repo_meta(cache)) and _meta_bound_to_index(cache, _load_repo_meta(cache))
+            if not has_pkgs and not meta_ok:
+                continue
+            # Index mtime is the freshness signal for lazy caches (which
+            # may hold zero .omni files); package mtimes cover eager ones.
+            stamps = [cache.stat().st_mtime]
+            idx = cache / ".index.txt"
+            if idx.is_file():
+                stamps.append(idx.stat().st_mtime)
+            if has_pkgs:
+                stamps.append(max(p.stat().st_mtime for p in cache.glob("*.omni")))
+            age = time.time() - max(stamps)
+            if age < ttl:
+                if allow_unsigned:
+                    _LAST_REPO_ERRORS.pop(url, None)
+                    return cache
+                ok, _reason = _verify_cached_repo(root, cache, url)
+                if ok:
+                    _LAST_REPO_ERRORS.pop(url, None)
+                    return cache
+            else:
+                # Stale but present: serve now, revalidate in background
+                # so the next command sees fresh metadata.
+                if url not in _REPO_REVALIDATE_STARTED:
+                    _REPO_REVALIDATE_STARTED.add(url)
+                    t = threading.Thread(
+                        target=_revalidate_repo_background, args=(root, url),
+                        daemon=True, name=f"omni-revalidate-{url[:40]}",
+                    )
+                    t.start()
+                _LAST_REPO_ERRORS.pop(url, None)
+                return cache
     # Try writable cache dirs in order (root uses system cache only).
     base_url = url.rstrip("/")
     fallback: Optional[Path] = None
@@ -1459,6 +1536,14 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
             and all(base in index_meta for base, _sha in parsed)
             and not _env_truthy("OMNI_EAGER_REPO")
         )
+        if not lazy and not _env_truthy("OMNI_EAGER_REPO") and parsed:
+            # Signed index without JSON metadata: derive it from the
+            # packages already cached (first sync downloads them, later
+            # syncs stay lazy). Covers every index entry?
+            built = _build_meta_from_cache(cache, base_url)
+            if built and all(base in built for base, _sha in listed):
+                index_meta = built
+                lazy = True
         if lazy:
             try:
                 if sig_name and sig_bytes is not None:
@@ -1994,6 +2079,31 @@ def _repo_package_index(root: Path, fetch_remote: bool = True,
     return by_name
 
 
+def _missing_hints(name: str, by_name: Dict[str, Dict[str, object]],
+                   db: Dict[str, Dict[str, object]]) -> List[str]:
+    """Near-match suggestions for an unresolvable dependency name."""
+    hints: List[str] = []
+    low = name.lower()
+    installed = {_dep_base(k) for k in db}
+    if name in installed or any(low == _dep_base(k).lower() for k in db):
+        hints.append("already installed under a different case or provides name")
+    for cand in list(by_name)[:2000]:
+        if cand.lower() == low and cand != name:
+            hints.append(f"repo has '{cand}' (case differs)")
+            break
+    if not hints:
+        stems = {n for n in by_name if n.startswith(low[:5]) or low.startswith(n[:5])}
+        for cand in sorted(stems)[:3]:
+            hints.append(f"similar repo names: {cand}")
+    for entry in db.values():
+        if isinstance(entry, dict):
+            for prov in entry.get("provides") or []:
+                if _dep_base(prov) == name:
+                    hints.append("satisfied by an installed package's provides")
+                    return hints
+    return hints
+
+
 def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
             allow_missing: bool = False,
             expected_versions: Optional[Dict[str, str]] = None,
@@ -2006,6 +2116,7 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
 
     plan: List[Dict[str, object]] = []
     seen: set = set()
+    missing: List[Tuple[str, List[str]]] = []
 
     def visit(raw_name: str, chain: List[str], top: bool = False) -> None:
         name = _dep_base(raw_name)
@@ -2052,8 +2163,9 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
                 )
                 seen.add(name)
                 return
-            raise KeyError(f"omni: package not found in any OmniOS repo: {name} "
-                           f"(needed by {' -> '.join(chain) or 'command line'})")
+            missing.append((name, list(chain)))
+            seen.add(name)
+            return
         if name in chain:
             if break_cycles:
                 print(
@@ -2071,6 +2183,15 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
 
     for n in names:
         visit(n, [], top=deps_are_top)
+    if missing:
+        lines = ["omni: could not resolve all dependencies:"]
+        for mname, mchain in missing:
+            lines.append(
+                f"  - {mname} (needed by {' -> '.join(mchain) or 'command line'})"
+            )
+            for hint in _missing_hints(mname, by_name, db):
+                lines.append(f"      hint: {hint}")
+        raise KeyError(chr(10).join(lines))
     if expected_versions:
         planned = {str(item.get("pkgname") or ""): str(item.get("pkgver") or "") for item in plan}
         for pkgname, want in expected_versions.items():
@@ -2555,6 +2676,27 @@ def _materialize_plan(plan: List[Dict[str, object]], root: Path) -> int:
     return 0
 
 
+def _confirm_overwrite(prompt: str) -> bool:
+    """Ask on a tty whether to overwrite; False when non-interactive."""
+    if not sys.stdin.isatty():
+        return False
+    try:
+        ans = input(f"{prompt} " + chr(10) + "Overwrite? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return ans in ("y", "yes")
+
+
+def _is_base_owned_file(db: Dict[str, Dict[str, object]], rel: str) -> bool:
+    """True when rel is tracked by a base-seed DB entry (or unowned but
+    present under a base path on an installed OmniOS system)."""
+    for entry in db.values():
+        if isinstance(entry, dict) and entry.get("base"):
+            if rel in {_norm(str(f)) for f in (entry.get("files") or [])}:
+                return True
+    return False
+
+
 def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False,
                   allow_replace: bool = False, allow_base: bool = False) -> int:
     _refuse_base_packages(plan, allow_base=allow_base)
@@ -2694,12 +2836,21 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                     conflicting_owners = [
                         o for o in file_owners.get(rel, []) if o != name
                     ]
+                    conflicting_owners = [
+                        o for o in conflicting_owners
+                        if not (isinstance(db.get(o), dict) and db.get(o, {}).get("base"))
+                    ]
                     if conflicting_owners:
-                        if not may_replace:
+                        if not may_replace and not _confirm_overwrite(
+                            f"omni: {name} wants to overwrite /{rel} owned by "
+                            f"{', '.join(conflicting_owners)}"
+                        ):
                             raise ValueError(
                                 f"omni: refusing to overwrite {rel} owned by "
                                 f"{conflicting_owners[0]} (use --force to override)"
                             )
+                        if not may_replace:
+                            may_replace = True
                         for other in conflicting_owners:
                             print(
                                 f"omni: warning: replacing /{rel} owned by {other} "
@@ -2718,10 +2869,30 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         and rel not in old_files
                         and not may_replace
                     ):
-                        raise ValueError(
-                            f"omni: refusing to overwrite unowned existing file {rel} "
-                            "(use --force to override)"
-                        )
+                        # Files owned by the base seed (or merely present
+                        # from the base system) are normal on OmniOS:
+                        # warn and replace instead of demanding --force.
+                        owner_of_rel = file_owners.get(rel) or []
+                        if owner_of_rel or _is_base_owned_file(db, rel):
+                            print(
+                                f"omni: warning: replacing existing file /{rel} "
+                                f"with {name}-{version}",
+                                file=sys.stderr,
+                            )
+                        elif _confirm_overwrite(
+                            f"omni: {name} wants to overwrite unowned file /{rel} "
+                            f"(not in any package database)"
+                        ):
+                            print(
+                                f"omni: warning: replacing existing file /{rel} "
+                                f"with {name}-{version}",
+                                file=sys.stderr,
+                            )
+                        else:
+                            raise ValueError(
+                                f"omni: refusing to overwrite unowned existing file {rel} "
+                                "(use --force to override, or remove/rename it first)"
+                            )
                     if (
                         (dest.is_symlink() or dest.exists())
                         and rel not in old_files

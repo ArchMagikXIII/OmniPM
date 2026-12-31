@@ -329,6 +329,27 @@ def cmd_search(args: argparse.Namespace) -> int:
         target_family = info.distro_family
 
     if args.local:
+        if info.distro_family == "omnios" and not args.manager:
+            from .omnios import search_omnios as _search_omni_local
+
+            _local_results = _search_omni_local(args.query, limit=args.limit)
+            if args.json:
+                _emit_json({"query": args.query, "mode": "local", "manager": "omni", "results": _local_results})
+                return 0 if _local_results else 1
+            if not _local_results:
+                print(f"No local results found (manager: omni).")
+                return 1
+            print(f"Local search results for: {args.query}")
+            print("Manager: omni")
+            print("=" * 60)
+            for _p in _local_results:
+                _line = f"  - {_p.get('repo') or '?'} {_p.get('name') or '?'}"
+                if _p.get("version"):
+                    _line += f" ({_p['version']})"
+                if _p.get("description"):
+                    _line += f" — {_p['description']}"
+                print(_line)
+            return 0
         manager = args.manager or info.primary_manager
         # For arch users with yay/paru, prefer them for local search to include AUR when requested
         if not args.manager and info.distro_family == "arch":
@@ -1066,6 +1087,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                     root=install_root,
                     dry_run=bool(args.dry_run),
                     force=bool(getattr(args, "force", False)),
+                    allow_replace=True,
                     allow_base=bool(getattr(args, "allow_base", False)),
                 )
         # Not in OmniOS repos: warn when repo files exist but cannot be read.

@@ -1016,13 +1016,13 @@ class TestOmniOSInstallFixes(unittest.TestCase):
             cache = Path(omnios._fetch_repo(self.root, url))
             self.assertTrue((cache / "old-1.0.omni").is_file())
             index[:] = ["new-1.0.omni\n"]
-            # Rolling release: remote indexes are re-fetched on every run
-            # (TTL 0), so even a non-refresh fetch sees the new package.
-            cached = Path(omnios._fetch_repo(self.root, url))
+            # Fresh verified caches are trusted within the TTL;
+            # refresh=True forces a re-fetch (rolling updates use it).
+            cached = Path(omnios._fetch_repo(self.root, url, refresh=True))
             self.assertTrue((cached / "new-1.0.omni").exists())
             fetched.clear()
             refreshed = Path(omnios._fetch_repo(self.root, url, refresh=True))
-        self.assertEqual(fetched, ["new-1.0.omni"])
+        self.assertEqual(fetched, ["new-1.0.omni"])  # refresh re-pulls unsigned entries (no SHA to compare)
         self.assertTrue((refreshed / "new-1.0.omni").is_file())
         self.assertFalse((refreshed / "old-1.0.omni").exists())
 
