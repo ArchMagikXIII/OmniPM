@@ -1492,6 +1492,44 @@ class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
         )
         self.assertFalse((self.root / "var/lib/omni/scriptlets/scrr.install").exists())
 
+    def test_fetch_repo_signed_index_without_meta_builds_lazy_from_cache(self):
+        # Regression: a signed index with "<sha256>  <file>" lines and no
+        # JSON metadata lines falls into the "build meta from cache"
+        # branch in _fetch_repo. `listed` holds (base, dest, sha)
+        # 3-tuples; unpacking it as 2-tuples raised
+        # "ValueError: too many values to unpack (expected 2)" and made
+        # `omni self-update` unable to read the OmniOS repos at all.
+        cache = self.root / omnios.CACHE_REL / omnios._url_key("https://example.invalid/repo")
+        cache.mkdir(parents=True)
+        pkg = _make_pkg(cache, "app", "1.0", files={"usr/bin/app": b"#!/bin/sh\n"})
+        sha = omnios._cached_sha256(pkg)
+        index = (sha + "  app-1.0.omni\n").encode()
+
+        class FakeResp:
+            def __init__(self, data):
+                self._buf = io.BytesIO(data)
+            def read(self, size=-1):
+                return self._buf.read(size)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("/index.txt"):
+                return FakeResp(index)
+            raise FileNotFoundError(url)
+
+        with (
+            mock.patch.dict(os.environ, {"OMNI_ALLOW_UNSIGNED_REPOS": "1"}),
+            mock.patch.object(omnios.urllib.request, "urlopen", side_effect=fake_urlopen),
+        ):
+            got = omnios._fetch_repo(self.root, "https://example.invalid/repo", refresh=True)
+        self.assertIsNotNone(got)
+        meta = omnios._load_repo_meta(Path(got))
+        self.assertIsNotNone(meta)
+        self.assertIn("app-1.0.omni", meta.get("packages") or {})
     def test_fetch_repo_verifies_sha256_and_refreshes_rebuilt_same_filename(self):
         import hashlib
 

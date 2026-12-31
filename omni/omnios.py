@@ -1541,7 +1541,7 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
             # packages already cached (first sync downloads them, later
             # syncs stay lazy). Covers every index entry?
             built = _build_meta_from_cache(cache, base_url)
-            if built and all(base in built for base, _sha in listed):
+            if built and all(base in built for base, _dest, _sha in listed):
                 index_meta = built
                 lazy = True
         if lazy:
