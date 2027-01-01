@@ -4115,7 +4115,7 @@ class TestConvertedRemoval(unittest.TestCase):
                 self.assertTrue(ok, msg)
                 self.assertIn(["pacman", "-Q", "fortunes-debian-hints"], calls)
                 self.assertIn(
-                    ["sudo", "pacman", "-R", "--noconfirm", "fortunes-debian-hints"],
+                    ["sudo", "pacman", "-R", "fortunes-debian-hints"],  # Block 7: no baked --noconfirm without --yes
                     calls,
                 )
                 self.assertEqual(bridge.list_installs(), [])

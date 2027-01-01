@@ -213,7 +213,20 @@ def _find_rustup() -> Optional[str]:
     return None
 
 
+def _rustup_auto_allowed() -> bool:
+    """Block 7: never auto-run `curl | sh` (or switch the default
+    toolchain) without explicit consent."""
+    v = (os.environ.get("OMNI_ALLOW_RUSTUP_INSTALL") or "").strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
+_TOOLCHAIN_NOTES: List[str] = []
+
+
 def _install_rustup_official() -> bool:
+    if not _rustup_auto_allowed():
+        print("[omni] Refusing to auto-install rustup via `curl | sh` (set OMNI_ALLOW_RUSTUP_INSTALL=1 to allow).")
+        return False
     if _which("curl"):
         download = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs"
     elif _which("wget"):
@@ -243,8 +256,19 @@ def _install_rustup_stable(mgr: Optional[str]) -> tuple[bool, str]:
         rustup = _find_rustup()
     if rustup:
         _prepend_cargo_bin()
-        print("[omni] Setting Rust toolchain: rustup default stable")
         _run([rustup, "toolchain", "install", "stable", "--profile", "minimal"], timeout=1200, stream=True)
+        # Block 7: do not silently switch an existing default toolchain.
+        try:
+            _cur_code, _cur_out, _ = _run([rustup, "show", "active-toolchain"], timeout=60)
+            _cur = (_cur_out or "").strip()
+        except Exception:
+            _cur = ""
+        if _cur and "stable" not in _cur and not _rustup_auto_allowed():
+            return False, (
+                f"rustup active toolchain is {_cur!r}; refusing to switch the default "
+                "to stable without OMNI_ALLOW_RUSTUP_INSTALL=1"
+            )
+        print("[omni] Setting Rust toolchain: rustup default stable")
         code, _, _ = _run([rustup, "default", "stable"], timeout=300, stream=True)
         if code == 0:
             return True, "rustup stable toolchain ready"
@@ -258,7 +282,7 @@ def _ensure_tool(tool: str) -> tuple[bool, str]:
             return True, f"{tool} already present"
         ver = _tool_version(tool)
         if ver is None:
-            return True, f"{tool} already present (could not read version)"
+            return False, f"{tool} present but version could not be read; cannot verify >={_format_tool_version((min_ver[0], min_ver[1], 0))} (Block 7: fail closed)"
         if ver >= (min_ver[0], min_ver[1], 0):
             return True, f"{tool} already present ({_format_tool_version(ver)})"
         old_msg = (
@@ -349,6 +373,13 @@ def _ensure_tool(tool: str) -> tuple[bool, str]:
     print(f"[omni] Installing build tool: {pkg}")
     code, out, err = _run(cmd, timeout=900, stream=True)
     if code == 0:
+        # Block 7: re-check the floor after a fresh install.
+        if min_ver and _which(tool):
+            _nv = _tool_version(tool)
+            if _nv is None:
+                return False, f"installed {pkg} via {mgr} but {tool} version could not be read"
+            if _nv < (min_ver[0], min_ver[1], 0):
+                return False, f"installed {pkg} via {mgr} but {tool} {_format_tool_version(_nv)} < required {_format_tool_version((min_ver[0], min_ver[1], 0))}"
         return True, f"installed {pkg} via {mgr}"
     return False, f"failed to install {pkg} via {mgr}"
 
@@ -489,7 +520,7 @@ def _detect_build_commands(src_dir: str, prefix: str, system_install: bool) -> L
             return [
                 ["cargo", "build", "--release"],
                 # best-effort: install first executable-like artifact name matching project
-                ["sh", "-lc", f"BIN={os.path.basename(src_dir)!s}; if [ -x target/release/$BIN ]; then sudo install -Dm755 target/release/$BIN /usr/local/bin/$BIN; else echo 'Built, but no obvious binary named '$BIN; fi"],
+                ["sh", "-lc", f"BIN={os.path.basename(src_dir)!s}; if [ -x target/release/$BIN ]; then sudo install -Dm755 target/release/$BIN /usr/local/bin/$BIN; else echo 'omni: cargo build produced no binary named '$BIN; failing' >&2; exit 1; fi"],
             ]
         return [["cargo", "install", "--path", ".", "--root", prefix]]
 
@@ -979,10 +1010,8 @@ def remove_install(
         if q is not None and q.returncode == 0:
             print(f"[omni] Removing pacman package: {pacman_name}")
             try:
-                p = subprocess.run(
-                    ["sudo", "pacman", "-R", "--noconfirm", pacman_name],
-                    timeout=600,
-                )
+                _rm = ["sudo", "pacman", "-R"] + (["--noconfirm"] if yes else []) + [pacman_name]
+                p = subprocess.run(_rm, timeout=600)
             except (OSError, subprocess.SubprocessError) as e:
                 return False, f"pacman -R failed for '{pacman_name}': {e}"
             if p.returncode != 0:
@@ -1240,6 +1269,8 @@ def build_from_source(
         needed += ["go"]
     if os.path.exists(os.path.join(src_dir, "pyproject.toml")) or os.path.exists(os.path.join(src_dir, "setup.py")):
         needed += ["python3"]
+    if os.path.exists(os.path.join(src_dir, "package.json")):
+        needed += ["node"]
     if os.path.exists(os.path.join(src_dir, "Makefile")) or os.path.exists(os.path.join(src_dir, "configure")):
         needed += ["make"]
     tool_errors: List[str] = []

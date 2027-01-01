@@ -67,7 +67,7 @@ class TestNativeFirstInstall(unittest.TestCase):
         self.assertEqual(rc, 0)
         conv_deb.assert_not_called()
         called = [c.args[0] for c in subprocess_mod.run.call_args_list]
-        self.assertIn(["sudo", "pacman", "-S", "ripgrep"], called)
+        self.assertIn(["sudo", "pacman", "-S", "--noconfirm", "ripgrep"], called)  # Block 7: -y reaches pacman
 
     def test_mapping_missing_from_native_repo_falls_back_to_conversion(self):
         args = build_parser().parse_args(["install", "foo", "--yes"])

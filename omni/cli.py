@@ -106,6 +106,14 @@ def _fetch_aur_pkgbuild(base: str) -> Optional[str]:
     return _fetch_aur_file(base, "PKGBUILD")
 
 
+def _clean_aur_install_raw(raw: str, pkgname: str, base: str) -> Optional[str]:
+    raw = raw.replace("${pkgname}", pkgname).replace("$pkgname", pkgname)
+    raw = raw.replace("${pkgbase}", base).replace("$pkgbase", base)
+    if not raw or "/" in raw or "\\" in raw or ".." in raw or "$" in raw:
+        return None
+    return raw
+
+
 def _extract_aur_install_file(pkgbuild: str, base: str) -> Optional[str]:
     """Extract the `install=` scriptlet filename from a PKGBUILD, if any."""
     pkgname = base
@@ -114,17 +122,95 @@ def _extract_aur_install_file(pkgbuild: str, base: str) -> Optional[str]:
         if m_name:
             pkgname = m_name.group(1)
             break
+    # Inline install= (scriptlet defined in the PKGBUILD itself, e.g.
+    # install="post_install() {...}") is not a file: refuse the build
+    # unless the caller handles it (review-or-refuse, Block 7).
+    names = _aur_install_files(pkgbuild, base)
+    return names[0] if names else None
+
+
+def _aur_install_files(pkgbuild: str, base: str) -> List[str]:
+    """All simple `install=` filenames declared in a PKGBUILD.
+
+    Covers the scalar form and the split-package array form
+    (install=("a.install" "b.install")). Returns [] when there is no
+    simple file form; use _aur_install_inline to detect the inline form
+    that must be refused.
+    """
+    pkgname = base
     for line in pkgbuild.splitlines():
+        m_name = re.match(r"^\s*pkgname\s*=\s*['\"]?([A-Za-z0-9@._+-]+)['\"]?\s*$", line)
+        if m_name:
+            pkgname = m_name.group(1)
+            break
+    out: List[str] = []
+    for line in pkgbuild.splitlines():
+        m_arr = re.match(r"^\s*install\s*=\s*\((.*)\)\s*(?:#.*)?$", line)
+        if m_arr:
+            for tok in re.findall(r"['\"]?([^\s'\"(),;]+)['\"]?", m_arr.group(1)):
+                clean = _clean_aur_install_raw(tok, pkgname, base)
+                if clean and clean not in out:
+                    out.append(clean)
+            continue
         m = re.match(r"^\s*install\s*=\s*['\"]?([^\s'\";#]+)['\"]?\s*(?:#.*)?$", line)
         if m:
-            raw = m.group(1)
-            raw = raw.replace("${pkgname}", pkgname).replace("$pkgname", pkgname)
-            raw = raw.replace("${pkgbase}", base).replace("$pkgbase", base)
-            if not raw or "/" in raw or "\\" in raw or ".." in raw or "$" in raw:
-                return None
-            return raw
-    return None
+            clean = _clean_aur_install_raw(m.group(1), pkgname, base)
+            if clean and clean not in out:
+                out.append(clean)
+    return out
 
+
+def _aur_install_inline(pkgbuild: str) -> bool:
+    """True when a PKGBUILD defines install= inline (not a plain filename).
+
+    Such scriptlets run from the PKGBUILD text itself, which IS reviewed
+    as part of the PKGBUILD scan, but the plain file fetch/compare path
+    cannot byte-verify them separately; callers refuse rather than build
+    them unreviewed in the file path.
+    """
+    for line in (pkgbuild or "").splitlines():
+        s = line.strip()
+        if not s.startswith("install"):
+            continue
+        m = re.match(r"^install\s*=\s*(.*)$", s)
+        if not m:
+            continue
+        rhs = m.group(1).strip()
+        if rhs.startswith("("):
+            continue  # array form handled by _aur_install_files
+        val = rhs.strip("'\"")
+        # ${pkgname}.install / $pkgbase-style filenames are simple forms
+        # (handled by _aur_install_files); anything with a path, paren or
+        # space is an inline-definition / unparseable scriptlet.
+        _stripped = re.sub(r"\$\{?pkg(?:name|base)\}?|\$pkgbase|\$pkgname", "PKG", val)
+        if val and ("/" in val or "(" in val or " " in val.strip() or "$" in _stripped):
+            return True
+    return False
+
+
+def _aur_helper_files(pkgbuild: str) -> List[str]:
+    """Local files a PKGBUILD may run during build (patches, helper scripts).
+
+    Parsed from source=() entries that are bare local filenames (no URL,
+    no scheme). These run unreviewed today; the AUR flow must review or
+    refuse them (Block 7)."""
+
+    out: List[str] = []
+    for m in re.finditer(r"source\s*=\s*\((.*?)\)", pkgbuild or "", re.S):
+        body = m.group(1)
+        for tok in re.findall(r"['\"]?([^\s'\"(),;]+)['\"]?", body):
+            if "::" in tok or "://" in tok or tok.startswith(("git+", "http")):
+                # name::url form: the part before :: is the saved filename.
+                tok = tok.split("::", 1)[0]
+                if "/" in tok or "://" in tok:
+                    continue
+            if "/" in tok or "\\" in tok or ".." in tok or tok.startswith("-"):
+                continue
+            # Only treat patch/helper-looking names as build-time files;
+            # data files are still shown by the caller when present.
+            if tok not in out:
+                out.append(tok)
+    return out
 
 def _emit_json(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False))
@@ -674,7 +760,7 @@ def cmd_translate(args: argparse.Namespace) -> int:
                 res.notes.append(f"Local/native search suggestions found via {search_manager} (not exact match).")
     install_names = res.target_names if res.source == "mappings" else res.target_names[:1]
     try:
-        suggested = install_command(manager, install_names) if (install_names and manager) else None
+        suggested = install_command(manager, install_names, yes=bool(getattr(args, "yes", False))) if (install_names and manager) else None
     except ValueError:
         suggested = None
     if not suggested and not res.target_names and target_family == "omnios" and getattr(info, "distro_family", None) == "omnios":
@@ -760,37 +846,41 @@ def cmd_translate(args: argparse.Namespace) -> int:
     return 0 if res.target_names else 2
 
 
-def install_argv(manager: str, packages: List[str]) -> List[str]:
-    """Return a native install command as an argv list (no shell involved)."""
+def install_argv(manager: str, packages: List[str], yes: bool = False) -> List[str]:
+    """Return a native install command as an argv list (no shell involved).
+
+    Block 7: `yes` propagates the non-interactive flag to the native
+    manager so `omni install -y` does not stall on apt/pacman prompts.
+    """
     if not manager or not str(manager).strip():
         raise ValueError("No package manager selected")
     pkgs = [str(p) for p in packages]
     if not pkgs or any(not p or p.startswith("-") or "/" in p or "\\" in p for p in pkgs):
         raise ValueError(f"Invalid package name(s): {packages!r}")
     if manager == "apt":
-        return ["sudo", "apt", "install", *pkgs]
+        return ["sudo", "apt", "install", *(["-y"] if yes else []), *pkgs]
     if manager == "apt-get":
-        return ["sudo", "apt-get", "install", *pkgs]
+        return ["sudo", "apt-get", "install", *(["-y"] if yes else []), *pkgs]
     if manager == "pacman":
-        return ["sudo", "pacman", "-S", *pkgs]
+        return ["sudo", "pacman", "-S", *(["--noconfirm"] if yes else []), *pkgs]
     if manager == "yay":
-        return ["yay", "-S", *pkgs]
+        return ["yay", "-S", *(["--noconfirm"] if yes else []), *pkgs]
     if manager == "paru":
-        return ["paru", "-S", *pkgs]
+        return ["paru", "-S", *(["--noconfirm"] if yes else []), *pkgs]
     if manager == "dnf":
-        return ["sudo", "dnf", "install", *pkgs]
+        return ["sudo", "dnf", "install", *(["-y"] if yes else []), *pkgs]
     if manager == "yum":
-        return ["sudo", "yum", "install", *pkgs]
+        return ["sudo", "yum", "install", *(["-y"] if yes else []), *pkgs]
     if manager == "xbps-install":
-        return ["sudo", "xbps-install", "-S", *pkgs]
+        return ["sudo", "xbps-install", "-S", *(["-y"] if yes else []), *pkgs]
     if manager == "zypper":
-        return ["sudo", "zypper", "install", *pkgs]
-    return [manager, "install", *pkgs]
+        return ["sudo", "zypper", *(["--non-interactive"] if yes else []), "install", *pkgs]
+    return [manager, "install", *(["-y"] if yes else []), *pkgs]
 
 
-def install_command(manager: str, packages: List[str], include_aur: bool = False) -> str:
+def install_command(manager: str, packages: List[str], include_aur: bool = False, yes: bool = False) -> str:
     """Human-readable install command; execution should use install_argv()."""
-    return shlex.join(install_argv(manager, packages))
+    return shlex.join(install_argv(manager, packages, yes=yes))
 
 
 def _confirm(prompt: str) -> bool:
@@ -831,7 +921,7 @@ def _scan_gate(target: str, text_or_files, *, yes: bool) -> bool:
     try:
         from .scan import format_report, record_decision, scan_files, scan_text
     except Exception:
-        return True
+        return bool(yes)
     try:
         if isinstance(text_or_files, dict):
             files = {k: v for k, v in text_or_files.items() if v}
@@ -843,7 +933,7 @@ def _scan_gate(target: str, text_or_files, *, yes: bool) -> bool:
                 return True
             report = scan_text(text_or_files, target=target)
     except Exception:
-        return True
+        return bool(yes)
     try:
         for line in format_report(report):
             print(line)
@@ -918,8 +1008,8 @@ def _aur_review_files(
     - args.edit (--edit): open the PKGBUILD in $EDITOR first.
     - args.review (--review): force the popup even with --yes.
     - non-interactive stdin without --yes: refuse to build (print + abort).
-    The reviewed text is what gets compared against the clone, so an
-    edited PKGBUILD is still verified byte-for-byte before makepkg runs.
+    Block 7: edited text is written into the clone by the caller (not
+    byte-compared against it); unedited files are still byte-compared.
     """
     want_popup = bool(getattr(args, "review", False)) or not bool(getattr(args, "yes", False))
     if getattr(args, "edit", False) and sys.stdin.isatty():
@@ -1351,17 +1441,24 @@ def cmd_install(args: argparse.Namespace) -> int:
         if base.endswith(".git"):
             base = base[:-4]
         pkgbuild = _fetch_aur_pkgbuild(base)
-        install_name = _extract_aur_install_file(pkgbuild, base) if pkgbuild else None
+        install_files = _aur_install_files(pkgbuild, base) if pkgbuild else []
+        install_name = install_files[0] if install_files else None
         install_script = _fetch_aur_file(base, install_name) if install_name else None
+        _install_inline = _aur_install_inline(pkgbuild) if pkgbuild else False
         if not getattr(args, "json", False):
             print(f"[omni] Found AUR package: {args.package} -> {git_url}")
         if getattr(args, "dry_run", False) or getattr(args, "json", False):
-            ok = pkgbuild is not None and (install_name is None or install_script is not None)
+            ok = pkgbuild is not None and (install_name is None or install_script is not None) and not _install_inline
             err_msg = None
             if pkgbuild is None:
                 err_msg = "Could not fetch PKGBUILD"
             elif install_name is not None and install_script is None:
                 err_msg = f"Could not fetch install script {install_name}"
+            elif _install_inline:
+                err_msg = "Inline install= scriptlet in PKGBUILD; refusing to build (review-or-refuse)"
+            elif len(install_files) > 1:
+                err_msg = "Split-package install= files present (" + ", ".join(install_files) + "); only the first is fetchable in preview"
+                ok = False
             data = {
                 "mode": "aur",
                 "source_kind": "aur",
@@ -1370,6 +1467,8 @@ def cmd_install(args: argparse.Namespace) -> int:
                 "pkgbuild": pkgbuild,
                 "install_file": install_name,
                 "install_script": install_script,
+                "install_files": install_files,
+                "install_inline": _install_inline,
                 "ok": ok,
                 "error": err_msg,
                 "dry_run": bool(getattr(args, "dry_run", False)),
@@ -1383,11 +1482,23 @@ def cmd_install(args: argparse.Namespace) -> int:
         if pkgbuild is None:
             print("Could not fetch the PKGBUILD; refusing to build an unverified AUR package.")
             return 1
+        if _install_inline:
+            print("Inline install= scriptlet in PKGBUILD; refusing to build (review-or-refuse).")
+            return 1
+        if len(install_files) > 1:
+            print(
+                "Split-package install= files present ("
+                + ", ".join(install_files)
+                + "); refusing to build with only the first reviewed."
+            )
+            return 1
         if install_name is not None and install_script is None:
             print(
                 f"Could not fetch {install_name}; refusing to build an unverified AUR package."
             )
             return 1
+        _fetched_pkgbuild = pkgbuild
+        _fetched_install = install_script
         proceed, pkgbuild, install_script = _aur_review_files(
             args,
             git_url=git_url,
@@ -1397,9 +1508,19 @@ def cmd_install(args: argparse.Namespace) -> int:
         )
         if not proceed:
             return 1
+        _scan_files = {"PKGBUILD": pkgbuild or "", (install_name or "install"): install_script or ""}
+        for _hf in _aur_helper_files(pkgbuild):
+            if _hf in _scan_files:
+                continue
+            try:
+                _ht = _fetch_aur_file(base, _hf)
+            except Exception:
+                _ht = None
+            if _ht is not None:
+                _scan_files[_hf] = _ht
         if not _scan_gate(
             f"AUR {base}",
-            {"PKGBUILD": pkgbuild or "", (install_name or "install"): install_script or ""},
+            _scan_files,
             yes=bool(getattr(args, "yes", False)),
         ):
             return 1
@@ -1408,6 +1529,18 @@ def cmd_install(args: argparse.Namespace) -> int:
         if clone.returncode != 0:
             print(f"Failed to clone AUR repository: {git_url}")
             return clone.returncode or 1
+        # Block 7: record the exact commit built (clone is unpinned HEAD).
+        clone_commit = ""
+        try:
+            _rev = subprocess.run(
+                ["git", "-C", build_dir, "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=60,
+            )
+            clone_commit = (_rev.stdout or "").strip()
+        except Exception:
+            clone_commit = ""
+        if clone_commit:
+            print(f"[omni] AUR clone commit: {clone_commit}")
         try:
             with open(
                 os.path.join(build_dir, "PKGBUILD"), "r", encoding="utf-8", errors="replace"
@@ -1416,9 +1549,20 @@ def cmd_install(args: argparse.Namespace) -> int:
         except OSError as e:
             print(f"Could not read the cloned PKGBUILD: {e}")
             return 1
+        # Block 7: --edit writes the edited text INTO the clone instead of
+        # guaranteeing a byte-compare refusal. Unedited files must still
+        # match the fetched/reviewed text exactly.
         if cloned_pkgbuild != pkgbuild:
-            print("The cloned PKGBUILD differs from the reviewed PKGBUILD; refusing to build.")
-            return 1
+            if pkgbuild == _fetched_pkgbuild:
+                print("The cloned PKGBUILD differs from the reviewed PKGBUILD; refusing to build.")
+                return 1
+            try:
+                with open(os.path.join(build_dir, "PKGBUILD"), "w", encoding="utf-8") as f:
+                    f.write(pkgbuild)
+                print("[omni] Wrote edited PKGBUILD into the build clone.")
+            except OSError as e:
+                print(f"Could not write edited PKGBUILD into clone: {e}; refusing to build.")
+                return 1
         if install_name is not None:
             try:
                 with open(
@@ -1429,10 +1573,27 @@ def cmd_install(args: argparse.Namespace) -> int:
                 print(f"Could not read the cloned {install_name}: {e}")
                 return 1
             if cloned_install != install_script:
-                print(
-                    f"The cloned {install_name} differs from the reviewed {install_name}; "
-                    "refusing to build."
-                )
+                if install_script == _fetched_install:
+                    print(
+                        f"The cloned {install_name} differs from the reviewed {install_name}; "
+                        "refusing to build."
+                    )
+                    return 1
+                try:
+                    with open(os.path.join(build_dir, install_name), "w", encoding="utf-8") as f:
+                        f.write(install_script or "")
+                    print(f"[omni] Wrote edited {install_name} into the build clone.")
+                except OSError as e:
+                    print(f"Could not write edited {install_name} into clone: {e}; refusing to build.")
+                    return 1
+        # Block 7: helper/patch files in the clone that were not fetched
+        # for review must not run unreviewed. Files we scanned above are
+        # in _scan_files; any source=() local file present in the clone
+        # but not scanned => refuse.
+        for _hf in _aur_helper_files(pkgbuild):
+            _hp = os.path.join(build_dir, _hf)
+            if os.path.isfile(_hp) and _hf not in _scan_files:
+                print(f"Unreviewed helper file {_hf} in AUR clone; refusing to build.")
                 return 1
         print(f"[omni] Building AUR package {base} with makepkg...")
         makepkg_cmd = ["makepkg", "-si"]
@@ -1445,7 +1606,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         try:
             from .bridge import record_package_origin
 
-            record_package_origin(args.package or base, "aur", repo="aur", manager="aur")
+            record_package_origin(args.package or base, "aur", repo="aur", manager="aur", source_url=git_url, version=clone_commit or None)
         except Exception:
             pass
         print(f"AUR package {base} installed.")
@@ -1485,7 +1646,13 @@ def cmd_install(args: argparse.Namespace) -> int:
                 for s in plan.steps:
                     print(f"  - {s}")
             return 0 if plan.ok else 2
-        # Automatic mode: execute directly (use --yes for consistency; -U implies auto)
+        if not getattr(args, "yes", False):
+            if not sys.stdin.isatty():
+                print("Non-interactive shell: re-run with --yes to execute source build/install.")
+                return 1
+            if not _confirm("Proceed with source build/install? [y/N] "):
+                print("Aborted.")
+                return 1
         print("Auto-detecting build system (CMake/Meson/Make/Cargo/Go/Python)...")
         built = build_from_source(args.package, source_url=source_url, execute=True, system_install=system_install, prefix=prefix)
         if built.source_url:
@@ -1627,7 +1794,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         # In JSON mode, don't execute; just return resolution + command.
         install_names = res.target_names if res.source == "mappings" else res.target_names[:1]
         try:
-            cmd_str = install_command(manager, install_names) if (manager and install_names and not native_missing) else None
+            cmd_str = install_command(manager, install_names, yes=bool(getattr(args, 'yes', False))) if (manager and install_names and not native_missing) else None
         except ValueError:
             cmd_str = None
         data = _resolution_to_dict(res)
@@ -1752,11 +1919,11 @@ def cmd_install(args: argparse.Namespace) -> int:
         if not args.yes:
             if not sys.stdin.isatty():
                 print("Non-interactive shell: re-run with --yes to execute source build/install.")
-                return 0
+                return 1
             ok = _confirm("Proceed with source build/install? [y/N] ")
             if not ok:
                 print("Aborted.")
-                return 0
+                return 1
         print()
         print("Running source build/install...")
         built = build_from_source(res.canonical or res.query, source_url=plan.source_url, execute=True, system_install=system_install, prefix=prefix)
@@ -1795,7 +1962,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     install_names = res.target_names if res.source == "mappings" else res.target_names[:1]
     try:
-        cmd_argv = install_argv(manager, install_names)
+        cmd_argv = install_argv(manager, install_names, yes=bool(getattr(args, 'yes', False)))
     except ValueError as e:
         print(f"\nCannot install: {e}")
         return 2
@@ -1810,11 +1977,11 @@ def cmd_install(args: argparse.Namespace) -> int:
     if not args.yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to execute.")
-            return 0
+            return 1
         ok = _confirm("Proceed? [y/N] ")
         if not ok:
             print("Aborted.")
-            return 0
+            return 1
 
     print()
     print(f"Running: {cmd_str}")
@@ -3864,7 +4031,7 @@ def _confirm_omnios_install(
         return 1
     if not _confirm(prompt):
         print("Aborted.")
-        return 0
+        return 1
     return None
 
 
@@ -4527,14 +4694,14 @@ def _convert_to_omnios_and_maybe_install(
     if not _scan_gate(
         out.pkgname or src, _convert_scan_input(out), yes=yes
     ):
-        return 0
+        return 1
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
-            return 0
+            return 1
         if not _confirm("Install OmniOS package? [y/N] "):
             print("Aborted.")
-            return 0
+            return 1
     from pathlib import Path as _P
 
     dep_out = out_dir or os.path.dirname(str(out.target_package)) or "/tmp"
@@ -4616,14 +4783,14 @@ def _convert_to_omni_and_maybe_install(
     if not _scan_gate(
         out.pkgname or src, _convert_scan_input(out), yes=yes
     ):
-        return 0
+        return 1
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
-            return 0
+            return 1
         if not _confirm("Install Omni-native package? [y/N] "):
             print("Aborted.")
-            return 0
+            return 1
     rc = _install_omni_native(out.target_package, force=force)
     if rc == 0:
         payload["installed"] = True
@@ -4710,20 +4877,20 @@ def _convert_and_maybe_install(
     print(f"Converted package: {out.target_package}")
     for n in out.notes:
         print(f"- {n}")
-    cmd = ["sudo", "pacman", "-U", "--noconfirm", out.target_package]
+    cmd = ["sudo", "pacman", "-U"] + (["--noconfirm"] if yes else []) + [out.target_package]
     print()
     print("Install command:", shlex.join(cmd))
     if not _scan_gate(
         out.pkgname or src, _convert_scan_input(out), yes=yes
     ):
-        return 0
+        return 1
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
-            return 0
+            return 1
         if not _confirm("Install converted package? [y/N] "):
             print("Aborted.")
-            return 0
+            return 1
     p = subprocess.run(cmd, timeout=3600)
     if p.returncode != 0:
         return p.returncode
@@ -4998,17 +5165,23 @@ def _fetch_and_convert_xbps(
     )
 
 
-def _converted_install_command(target: str, package_path: str) -> Tuple[str, List[str]]:
-    """Pick an installer that also pulls the package's dependencies."""
+def _converted_install_command(target: str, package_path: str, yes: bool = True) -> Tuple[str, List[str]]:
+    """Pick an installer that also pulls the package's dependencies.
+
+    Block 7: `yes` controls the unattended flag. Callers that have not
+    confirmed must pass yes=False so no prompt is silently bypassed
+    (converted installs used to bake -y/--noconfirm regardless).
+    """
+    y = ["-y"] if yes else []
     if target == "deb":
         for tool in ("apt-get", "apt"):
             if shutil.which(tool):
-                return tool, [tool, "install", "-y", package_path]
+                return tool, [tool, "install", *y, package_path]
         return "dpkg", ["dpkg", "-i", package_path]
     if target == "rpm":
         for tool in ("dnf", "yum"):
             if shutil.which(tool):
-                return tool, [tool, "install", "-y", package_path]
+                return tool, [tool, "install", *y, package_path]
         print(
             "[omni] Warning: dnf/yum not found; falling back to "
             "`rpm -i --nosignature` (package signature will NOT be checked).",
@@ -5016,7 +5189,7 @@ def _converted_install_command(target: str, package_path: str) -> Tuple[str, Lis
         )
         return "rpm", ["rpm", "-i", "--nosignature", package_path]
     if target == "xbps":
-        return "xbps-install", ["xbps-install", "-y", package_path]
+        return "xbps-install", ["xbps-install", *(["-y"] if yes else []), package_path]
     return "dpkg", ["dpkg", "-i", package_path]
 
 
@@ -5111,7 +5284,7 @@ def _convert_arch_input(
     if dry_run:
         print("Dry run: converted package was not installed.")
         return 0
-    tool, install_cmd = _converted_install_command(target, out.target_package)
+    tool, install_cmd = _converted_install_command(target, out.target_package, yes=yes)
     if shutil.which(tool) is None:
         print(
             f"Note: {tool} not found on this host; install the converted package "
@@ -5124,14 +5297,14 @@ def _convert_arch_input(
     if not _scan_gate(
         out.pkgname or src, _convert_scan_input(out), yes=yes
     ):
-        return 0
+        return 1
     if not yes:
         if not sys.stdin.isatty():
             print("Non-interactive shell: re-run with --yes to install.")
-            return 0
+            return 1
         if not _confirm("Install converted package? [y/N] "):
             print("Aborted.")
-            return 0
+            return 1
     rc = subprocess.run(cmd, timeout=3600).returncode
     if rc == 0:
         try:
@@ -5266,10 +5439,10 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 if not getattr(args, "yes", False):
                     if not sys.stdin.isatty():
                         print("Non-interactive shell: re-run with --yes to install.")
-                        return 0
+                        return 1
                     if not _confirm("Install OmniOS package? [y/N] "):
                         print("Aborted.")
-                        return 0
+                        return 1
                 return _install_omnios_package_file(
                     src,
                     root=install_root,
@@ -5350,7 +5523,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     "install the converted package on the matching system."
                 )
                 return 1
-            tool, install_cmd = _converted_install_command(target, out.target_package)
+            tool, install_cmd = _converted_install_command(target, out.target_package, yes=yes)
             if shutil.which(tool) is None:
                 print(
                     f"Note: {tool} not found on this host; install the converted package "
@@ -5365,14 +5538,14 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 _convert_scan_input(out),
                 yes=bool(getattr(args, "yes", False)),
             ):
-                return 0
+                return 1
             if not getattr(args, "yes", False):
                 if not sys.stdin.isatty():
                     print("Non-interactive shell: re-run with --yes to install.")
-                    return 0
+                    return 1
                 if not _confirm("Install converted package? [y/N] "):
                     print("Aborted.")
-                    return 0
+                    return 1
             rc = subprocess.run(cmd, timeout=3600).returncode
             if rc == 0:
                 try:
@@ -5405,6 +5578,60 @@ def cmd_convert(args: argparse.Namespace) -> int:
         json_out=False,
         force=bool(getattr(args, "force", False)),
     )
+
+
+def _native_remove_argv(manager: str, name: str, yes: bool = False) -> List[str]:
+    """Argv to remove a package via the host native manager (Block 7)."""
+    if manager in ("apt", "apt-get"):
+        return ["sudo", manager, "remove", *(["-y"] if yes else []), name]
+    if manager == "pacman":
+        return ["sudo", "pacman", "-R", *(["--noconfirm"] if yes else []), name]
+    if manager in ("yay", "paru"):
+        return [manager, "-R", *(["--noconfirm"] if yes else []), name]
+    if manager in ("dnf", "yum"):
+        return ["sudo", manager, "remove", *(["-y"] if yes else []), name]
+    if manager == "xbps-remove":
+        return ["sudo", "xbps-remove", "-y", name]
+    if manager == "zypper":
+        return ["sudo", "zypper", *(["--non-interactive"] if yes else []), "remove", name]
+    return [manager, "remove", name]
+
+
+def _remove_via_native_manager(name: str, *, yes: bool = False, dry_run: bool = False) -> Optional[int]:
+    """Remove a natively-installed package. Returns None when the package
+    is not installed via a host manager (caller falls through)."""
+    if not name or name.startswith("-") or "/" in name:
+        return None
+    try:
+        info = detect_system()
+    except Exception:
+        return None
+    # Only when installed per the native DB (is_installed) - do not guess.
+    for mgr in (info.primary_manager, *(info.package_managers or [])):
+        if not mgr:
+            continue
+        try:
+            installed = is_installed(name, mgr)
+        except Exception:
+            continue
+        if not installed:
+            continue
+        argv = _native_remove_argv(mgr, name, yes=yes)
+        print("Remove command:")
+        print("  " + shlex.join(argv))
+        if dry_run:
+            print(f"Dry run: would remove {name} via {mgr} (no changes made).")
+            return 0
+        if not yes:
+            if not sys.stdin.isatty():
+                print("Non-interactive shell: re-run with --yes to remove.")
+                return 1
+            if not _confirm(f"Remove {name} via {mgr}? [y/N] "):
+                print("Aborted.")
+                return 1
+        p = subprocess.run(argv, timeout=3600)
+        return p.returncode
+    return None
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
@@ -5500,6 +5727,15 @@ def cmd_remove(args: argparse.Namespace) -> int:
                     break
             except Exception:
                 continue
+        if not found and target and not recent:
+            try:
+                _info = detect_system()
+                for _mgr in (_info.primary_manager, *(_info.package_managers or [])):
+                    if _mgr and is_installed(target, _mgr):
+                        found = True
+                        break
+            except Exception:
+                pass
         if not found and recent:
             found = bool(list_installs())
         elif not found:
@@ -5527,6 +5763,15 @@ def cmd_remove(args: argparse.Namespace) -> int:
     native_rc: Optional[int] = None
     if target and not recent:
         native_rc = _remove_omni_native_package(target)
+        if native_rc is None:
+            # Block 7: packages installed by the host native manager
+            # (apt/pacman/...) are removable too.
+            _nat = _remove_via_native_manager(
+                target, yes=bool(getattr(args, "yes", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+            if _nat is not None:
+                return _nat
 
     try:
         remove_kwargs = {"yes": True} if getattr(args, "yes", False) else {}
@@ -5855,7 +6100,7 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--root", help="OmniOS root prefix holding etc/omni/repos.conf")
     rp.set_defaults(func=cmd_repo)
 
-    r = sub.add_parser("remove", help="Remove a package: OmniOS DB entry, Omni-native record, or tracked source/converted install")
+    r = sub.add_parser("remove", help="Remove a package: OmniOS DB entry, Omni-native record, tracked source/converted install, or host-native (apt/pacman/dnf) package")
     r.add_argument("name", nargs="?", help="Project or converted package name to remove (or omit to list tracked installs)")
     r.add_argument("-U", "--url", help="Source URL or package name to remove, or 'recent' for the last tracked install")
     r.add_argument("--recent", action="store_true", help="Remove the most recent tracked source install")
@@ -5982,6 +6227,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     except TimeoutError as e:
         print(f"Error: network request timed out: {e}", file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired as e:
+        print(f"Error: command timed out: {e.cmd if e.cmd else ''} after {e.timeout}s", file=sys.stderr)
+        return 124
+    except OSError as e:
+        print(f"Error: {e}", file=sys.stderr)
         return 1
     except (RuntimeError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)

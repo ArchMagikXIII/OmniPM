@@ -1103,7 +1103,7 @@ class ToolchainVersionTests(unittest.TestCase):
             mock.patch.object(bridge_module, "_which", side_effect=fake_which),
             mock.patch.object(bridge_module, "_run", side_effect=fake_run),
             mock.patch.object(bridge_module, "_detect_manager", return_value=None),
-            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "OMNI_ALLOW_RUSTUP_INSTALL": "1"}),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             ok, msg = bridge_module._ensure_tool("cargo")
@@ -1275,3 +1275,156 @@ class TestBlock3UpdateBlastRadius(unittest.TestCase):
             pkgs = updates.collect_installed(info)
         kinds = {p.name: p.source_kind for p in pkgs}
         self.assertEqual(kinds.get("libc6"), "debian")
+
+
+class TestBlock7CliHonesty(unittest.TestCase):
+    def test_install_argv_yes_reaches_native_managers(self):
+        self.assertIn("-y", install_argv("apt", ["ripgrep"], yes=True))
+        self.assertIn("--noconfirm", install_argv("pacman", ["ripgrep"], yes=True))
+        self.assertIn("--noconfirm", install_argv("yay", ["ripgrep"], yes=True))
+        self.assertNotIn("-y", install_argv("apt", ["ripgrep"]))
+        self.assertNotIn("--noconfirm", install_argv("pacman", ["ripgrep"]))
+        self.assertIn("--noconfirm", install_command("pacman", ["ripgrep"], yes=True))
+
+    def test_aur_install_files_split_and_inline(self):
+        pb = "pkgname=(a b)\ninstall=(\"a.install\" \"b.install\")\n"
+        self.assertEqual(cli_module._aur_install_files(pb, "foo"), ["a.install", "b.install"])
+        self.assertFalse(cli_module._aur_install_inline(pb))
+        inline = cli_module._aur_install_inline("pkgname=foo\ninstall=\"post_install() { :; }\"\n")
+        self.assertTrue(inline)
+        # ${pkgname}.install is the simple form, not inline.
+        simple = "pkgname=foo\ninstall=${pkgname}.install\n"
+        self.assertFalse(cli_module._aur_install_inline(simple))
+        self.assertEqual(cli_module._extract_aur_install_file(simple, "foo"), "foo.install")
+
+    def test_aur_helper_files_parsed(self):
+        pb = "source=(\"https://example.com/x.tar.gz\" \"fix.patch\" \"helper.sh\")\n"
+        files = cli_module._aur_helper_files(pb)
+        self.assertIn("fix.patch", files)
+        self.assertIn("helper.sh", files)
+        self.assertNotIn("https://example.com/x.tar.gz", files)
+
+    def test_aur_edited_pkgbuild_written_into_clone(self):
+        buf = io.StringIO()
+        calls = []
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[:2] == ["git", "clone"]:
+                bd = cmd[-1]
+                with open(os.path.join(bd, "PKGBUILD"), "w", encoding="utf-8") as f:
+                    f.write("pkgname=foo\n")
+                return types.SimpleNamespace(returncode=0)
+            if cmd[:3] == ["git", "-C", cmd[2] if len(cmd)>2 else ""]:
+                return types.SimpleNamespace(returncode=0, stdout="abc123\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="abc123\n", stderr="")
+        with (
+            mock.patch("omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"),
+            mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n"),
+            mock.patch("omni.cli._aur_review_files", return_value=(True, "pkgname=foo-edited\n", None)),
+            mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"),
+            mock.patch("omni.cli.os.geteuid", return_value=1000),
+            mock.patch("omni.cli.subprocess.run", side_effect=fake_run),
+            mock.patch("omni.cli._fetch_aur_file", return_value=None),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur", "--yes"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Wrote edited PKGBUILD", buf.getvalue())
+        self.assertIn("abc123", buf.getvalue())
+
+    def test_aur_inline_install_refused(self):
+        buf = io.StringIO()
+        pb = "pkgname=foo\ninstall=\"post_install() { :; }\"\n"
+        with (
+            mock.patch("omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"),
+            mock.patch("omni.cli._fetch_aur_pkgbuild", return_value=pb),
+            mock.patch("omni.cli.shutil.which", return_value="/usr/bin/makepkg"),
+            mock.patch("omni.cli.os.geteuid", return_value=1000),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = main(["install", "foo", "--aur", "--yes"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Inline install=", buf.getvalue())
+
+    def test_main_catches_oserror_and_timeout(self):
+        import subprocess as _sp
+        from omni.cli import build_parser as _bp
+        # Simulate a command raising OSError via a fake subcommand func.
+        parser = _bp()
+        args = parser.parse_args(["search", "x"])
+        def _boom(_a):
+            raise OSError("disk gone")
+        args.func = _boom
+        import io as _io
+        err = _io.StringIO()
+        with mock.patch("omni.cli.sys.argv", ["omni", "search", "x"]):
+            pass
+        # main() re-parses argv; instead call the handler path directly:
+        # main catches OSError from args.func; verify via monkeypatched parse.
+        orig_parse = parser.parse_args
+        def fake_parse(argv=None):
+            a = orig_parse(["search", "x"])
+            a.func = _boom
+            return a
+        with mock.patch("omni.cli.build_parser", return_value=parser):
+            parser.parse_args = fake_parse
+            try:
+                rc = main(["search", "x"])
+            finally:
+                parser.parse_args = orig_parse
+        self.assertEqual(rc, 1)
+
+    def test_toolchain_unparseable_version_fails_closed(self):
+        with (
+            mock.patch.object(bridge_module, "_which", return_value=True),
+            mock.patch.object(bridge_module, "_tool_version", return_value=None),
+        ):
+            ok, msg = bridge_module._ensure_tool("cargo")
+        self.assertFalse(ok)
+        self.assertIn("could not be read", msg)
+
+    def test_rustup_curl_sh_refused_without_consent(self):
+        self.assertFalse(bridge_module._rustup_auto_allowed())
+        with mock.patch.dict(os.environ, {"OMNI_ALLOW_RUSTUP_INSTALL": "0"}):
+            self.assertFalse(bridge_module._rustup_auto_allowed())
+        with mock.patch.dict(os.environ, {"OMNI_ALLOW_RUSTUP_INSTALL": "1"}):
+            self.assertTrue(bridge_module._rustup_auto_allowed())
+
+    def test_converted_install_command_yes_flag(self):
+        with mock.patch("omni.cli.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n == "apt-get" else None):
+            tool, cmd = cli_module._converted_install_command("deb", "/tmp/foo.deb", yes=False)
+            self.assertNotIn("-y", cmd)
+            tool, cmd = cli_module._converted_install_command("deb", "/tmp/foo.deb", yes=True)
+            self.assertIn("-y", cmd)
+
+    def test_remove_via_native_manager_pacman(self):
+        argv = cli_module._native_remove_argv("pacman", "ripgrep", yes=True)
+        self.assertEqual(argv, ["sudo", "pacman", "-R", "--noconfirm", "ripgrep"])
+        argv = cli_module._native_remove_argv("pacman", "ripgrep")
+        self.assertNotIn("--noconfirm", argv)
+        argv = cli_module._native_remove_argv("apt", "ripgrep", yes=True)
+        self.assertIn("-y", argv)
+
+    def test_cargo_system_install_fails_without_binary(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            (src / "Cargo.toml").write_text("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n")
+            with mock.patch.object(bridge_module, "_which", return_value=True):
+                cmds = bridge_module._detect_build_commands(str(src), prefix="/tmp/pfx", system_install=True)
+            joined = " ".join(" ".join(c) for c in cmds)
+            self.assertIn("exit 1", joined)
+
+    def test_scan_gate_broken_scanner_fails_closed_without_yes(self):
+        with mock.patch("omni.cli.sys.stdin.isatty", return_value=False):
+            # Import failure path is hard to force; instead verify the
+            # yes flag is threaded: broken scan_text raises -> False w/o yes.
+            import omni.scan as scan_mod
+            orig = scan_mod.scan_text
+            def _raise(*a, **k):
+                raise RuntimeError("scanner boom")
+            scan_mod.scan_text = _raise
+            try:
+                self.assertFalse(cli_module._scan_gate("x", "echo hi", yes=False))
+                self.assertTrue(cli_module._scan_gate("x", "echo hi", yes=True))
+            finally:
+                scan_mod.scan_text = orig
