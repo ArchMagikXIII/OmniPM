@@ -106,7 +106,10 @@ PROTECTED_FILES = frozenset({
     "etc/omni/repos.conf",
     "etc/omni/omnipm-commit",
 })
-# Packages allowed to ship the omni binary itself.
+# The omnipm package itself owns its build-pin record; every other package
+# is refused (Block 2 list was unconditional, which broke self-update).
+_OMNIPM_OWNED_FILES = frozenset({"etc/omni/omnipm-commit"})
+# Packages allowed to ship the omni binary / omnipm pin record itself.
 _OMNI_OWNERS = frozenset({"omni", "omnipm"})
 
 
@@ -117,6 +120,8 @@ def _is_protected_path(rel: str, pkgname: str) -> bool:
         return True
     if canon.startswith(PROTECTED_PREFIXES):
         return True
+    if canon in _OMNIPM_OWNED_FILES and str(pkgname) in _OMNI_OWNERS:
+        return False
     if canon in PROTECTED_FILES:
         return True
     if canon == "usr/bin/omni" and str(pkgname) not in _OMNI_OWNERS:

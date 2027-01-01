@@ -2308,6 +2308,22 @@ class TestBlock2ProtectedPaths(unittest.TestCase):
         self.assertEqual(omnios.install_packages(["omnipm"], root=self.root), 0)
         self.assertTrue((self.root / "usr/bin/omni").is_file())
 
+    def test_omnipm_may_ship_its_commit_pin_but_others_may_not(self):
+        # Regression (gen-24 self-update): omnipm ships
+        # etc/omni/omnipm-commit by design; Block 2 must not refuse itself.
+        self.assertFalse(omnios._is_protected_path("etc/omni/omnipm-commit", "omnipm"))
+        self.assertFalse(omnios._is_protected_path("./etc/omni/omnipm-commit", "omni"))
+        self.assertTrue(omnios._is_protected_path("etc/omni/omnipm-commit", "evil"))
+        self.assertTrue(omnios._is_protected_path("etc/omni/generation.json", "omnipm"))
+        _make_pkg(self.repo, "omnipm", "9.9", files={
+            "etc/omni/omnipm-commit": b"deadbeef\n",
+            "usr/bin/omni": b"#!/bin/sh\n",
+        })
+        self.assertEqual(omnios.install_packages(["omnipm"], root=self.root), 0)
+        self.assertEqual(
+            (self.root / "etc/omni/omnipm-commit").read_bytes(), b"deadbeef\n"
+        )
+
     def test_symlinked_parent_to_protected_refused(self):
         # Package A plants usr/esc -> /etc/omni/keys (inside root, resolves
         # to etc/omni/keys). Package B writes through it.

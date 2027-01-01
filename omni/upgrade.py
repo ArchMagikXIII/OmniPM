@@ -1011,6 +1011,7 @@ _PROTECTED_FILES = frozenset({
     "etc/omni/repos.conf",
     "etc/omni/omnipm-commit",
 })
+_OMNIPM_OWNED_FILES = frozenset({"etc/omni/omnipm-commit"})
 
 
 def _is_protected_path(rel: str, pkgname: str) -> bool:
@@ -1023,6 +1024,8 @@ def _is_protected_path(rel: str, pkgname: str) -> bool:
     rel = omnios._norm(rel)
     if rel.startswith(_PROTECTED_PREFIXES):
         return True
+    if rel in _OMNIPM_OWNED_FILES and pkgname in ("omni", "omnipm"):
+        return False
     if rel in _PROTECTED_FILES:
         return True
     if rel == "usr/bin/omni" and pkgname not in ("omni", "omnipm"):
