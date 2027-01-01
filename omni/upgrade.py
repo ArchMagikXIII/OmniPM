@@ -804,7 +804,16 @@ def format_upgrade_plan(plan: UpgradePlan) -> List[str]:
     if plan.reboot_reasons:
         lines.append("Reboot recommended after upgrade: " + ", ".join(plan.reboot_reasons))
     if not plan.upgrades and not plan.installs and not plan.removals and not plan.kernel_change:
-        lines.append("System is already at this generation.")
+        if plan.current_generation is not None and plan.target_generation == plan.current_generation:
+            lines.append("System is already at this generation.")
+        elif plan.current_generation is not None and plan.target_generation is not None and plan.target_generation > plan.current_generation:
+            lines.append(
+                f"No package changes needed: installed packages already match "
+                f"generation {plan.target_generation}; applying advances the "
+                f"generation state {plan.current_generation} -> {plan.target_generation}."
+            )
+        else:
+            lines.append("No package changes needed.")
     return lines
 
 

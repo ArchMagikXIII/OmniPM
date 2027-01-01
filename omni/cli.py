@@ -3433,7 +3433,12 @@ def _cmd_upgrade_manifest(args, root, needs_root) -> int:
             )
         return 0
     if not plan.upgrades and not plan.installs and not plan.removals and not plan.kernel_change:
-        return 0
+        # Nothing to change on disk. If the target generation is ahead of
+        # the current one, still fall through: applying records the new
+        # generation state (state-only advance). Only a true
+        # already-at-target plan is a no-op here.
+        if plan.current_generation is None or plan.target_generation is None or plan.target_generation <= plan.current_generation:
+            return 0
     if not getattr(args, "yes", False):
         if not sys.stdin.isatty():
             print("Run `omni upgrade -y` to proceed non-interactively.")

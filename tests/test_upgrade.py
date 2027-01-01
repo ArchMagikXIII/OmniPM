@@ -103,6 +103,34 @@ class TestConffilesAndUpgrade(unittest.TestCase):
                 "packages": [{"name": "app", "version": "1.0", "file": "../evil.omni", "sha256": valid_sha}],
             })
 
+    def test_empty_plan_generation_advance_wording(self):
+        # Regression (gen 29 live): all catalog packages already match
+        # the manifest, so the plan is empty, but the generation still
+        # advances. The plan must say so instead of claiming the system
+        # is already at the target generation.
+        from omni.upgrade import UpgradePlan
+        plan = UpgradePlan(
+            current_generation=28, target_generation=29,
+            current_commit="a", target_commit="b",
+            manifest_sha256="c" * 64,
+            repo_url="https://example.invalid/repo",
+            upgrades=[], installs=[], removals=[], kernel_change=None,
+        )
+        lines = upgrade.format_upgrade_plan(plan)
+        joined = "\n".join(lines)
+        self.assertIn("No package changes needed", joined)
+        self.assertIn("28 -> 29", joined)
+        self.assertNotIn("already at this generation", joined)
+        # True already-at-target is still reported as such.
+        plan2 = UpgradePlan(
+            current_generation=29, target_generation=29,
+            current_commit="b", target_commit="b",
+            manifest_sha256="c" * 64,
+            repo_url="https://example.invalid/repo",
+            upgrades=[], installs=[], removals=[], kernel_change=None,
+        )
+        self.assertIn("already at this generation", "\n".join(upgrade.format_upgrade_plan(plan2)))
+
     def test_adopt_recognises_kernel_cachyos_packages(self):
         # Regression: adopt only looked for linux-* names, so a system
         # running kernel-cachyos-rc fell back to the uname label and
