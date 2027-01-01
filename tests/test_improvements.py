@@ -1,5 +1,6 @@
 import ast
 import contextlib
+import pathlib
 import io
 import os
 import tempfile
@@ -820,6 +821,27 @@ class AURHelpersTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("differs from the reviewed PKGBUILD", buf.getvalue())
         self.assertFalse(any(c[0] == "makepkg" for c in calls))
+
+    def test_aur_native_autoinstalls_build_prereqs(self):
+        # cliamp regression: native AUR build needs flac.pc/libmpg123.pc
+        # (runtime depends with -dev files). The builder must resolve
+        # depends+makedepends against the OmniOS DB/repo and fetch +
+        # convert Arch packages for names not in the repo, instead of
+        # refusing or dying in pkg-config.
+        text = (pathlib.Path(__file__).resolve().parents[1] / "omni" / "cli.py").read_text(encoding="utf-8")
+        self.assertIn("Installing build prerequisites", text)
+        self.assertIn("fetch_arch_package_by_name", text)
+        self.assertIn("convert_to_omnios", text)
+        self.assertIn("_omnios_install_local_files_command([str(_res.target_package)]", text)
+
+    def test_aur_source_rename_syntax(self):
+        # makepkg: "cliamp-3.1.0.tar.gz::https://..." must download the
+        # URL and save under the local name, not pass the whole string
+        # to urlopen ("unknown url type: cliamp-3.1.0.tar.gz").
+        src = pathlib.Path(__file__).resolve().parents[1] / "omni" / "cli.py"
+        text = src.read_text(encoding="utf-8")
+        self.assertIn("_rename, _url = _src.split", text)
+        self.assertIn("_dl_to_file(_url", text)
 
     def test_aur_native_build_without_pacman(self):
         # OmniOS has no pacman/makepkg: _aur_use_native_build() must be

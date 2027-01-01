@@ -364,9 +364,76 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
     archs = (meta.get("arch") or "x86_64").split()
     arch = "x86_64" if "x86_64" in archs else (archs[0] if archs else "x86_64")
     missing = [t for t in (meta.get("makedepends") or "").split() if shutil.which(t) is None]
+    # Auto-install build prerequisites (makedepends + runtime depends
+    # whose -dev files CGO/pkg-config builds need, e.g. cliamp needs
+    # flac.pc/libmpg123.pc). Refusing with "install them yourself" made
+    # native AUR builds dead-end on packages whose deps are plain
+    # converted .omni packages. Arch names map through OmniOS repo
+    # provides; unresolvable names are reported by name, never guessed.
+    _want = list(dict.fromkeys(
+        [(d.split(">")[0].split("<")[0].split("=")[0].strip()) for d in (meta.get("makedepends") or "").split()]
+        + [(d.split(">")[0].split("<")[0].split("=")[0].strip()) for d in (meta.get("depends") or "").split()]
+    ))
+    _want = [w for w in _want if w and w not in ("glibc", "gcc-libs", "libstdc++")]
+    if _want and not getattr(args, "dry_run", False):
+        try:
+            from .omnios import load_db as _ldb, _repo_package_index as _rpi
+        except Exception:
+            _ldb = None
+        _todo = []
+        if _ldb is not None:
+            _dbnow = _ldb(_P("/"))
+            _idx = _rpi(_P("/"))
+            for _w in _want:
+                if shutil.which(_w):
+                    continue
+                _ent = _dbnow.get(_w)
+                if isinstance(_ent, dict):
+                    continue
+                if any(_w in {_dep_base(_pr) for _pr in (e.get("provides") or [])} for e in _dbnow.values() if isinstance(e, dict)):
+                    continue
+                if _w in _idx:
+                    _todo.append(_w)
+                else:
+                    # Not an OmniOS repo package name (Arch "flac" /
+                    # "mpg123" live in canonical as converted
+                    # libflac14/libmpg123-0t64, runtime-only): fetch the
+                    # Arch package, convert and install it so its -dev
+                    # files (flac.pc/libmpg123.pc) land for the build.
+                    try:
+                        import tempfile as _tf2
+                        from .convert import fetch_arch_package_by_name as _farch, convert_to_omnios as _c2o
+                        _dl = _tf2.mkdtemp(prefix=f"omni-aur-prereq-{_w}-")
+                        _fetched = _farch(_w, out_dir=_dl)
+                        _srcpath = _fetched[0] if isinstance(_fetched, (tuple, list)) else _fetched
+                        if _srcpath:
+                            _res = _c2o(str(_srcpath), out_dir=_dl)
+                            if _res.ok and _res.target_package:
+                                print(f"[omni] Installing {_w} (converted from Arch) for {base}...")
+                                if _omnios_install_local_files_command([str(_res.target_package)], root="/", force=False) == 0:
+                                    continue
+                                print(f"[omni] Note: converted {_w} installed but rc!=0; continuing.")
+                            else:
+                                print(f"[omni] Note: could not convert Arch {_w} ({_res.error}); continuing -- build may fail if it needs its files.")
+                        else:
+                            print(f"[omni] Note: {_w} not available from Arch either (needed by {base}); continuing -- build may fail if it needs its files.")
+                    except Exception as _e:
+                        print(f"[omni] Note: {_w} prerequisite fetch failed ({_e}); continuing -- build may fail if it needs its files.")
+        if _todo:
+            print(f"[omni] Installing build prerequisites for {base}: {', '.join(_todo)}")
+            try:
+                _confirm_omnios_install(yes=bool(getattr(args, "yes", False)), dry_run=False)
+            except Exception:
+                pass
+            _rc = _omnios_install_command(_todo, root="/", force=False)
+            if _rc != 0:
+                print(f"[omni] Could not install build prerequisites for {base}; refusing to guess. Install them (e.g. `omni install <name>`) and retry.")
+                return 1
     if missing:
-        print(f"[omni] Missing makedepends for {base}: {', '.join(missing)}. Install them (e.g. `omni install <name>`) and retry. Refusing to guess.")
-        return 1
+        _still = [t for t in missing if shutil.which(t) is None]
+        if _still:
+            print(f"[omni] Missing makedepends for {base}: {', '.join(_still)}. Install them (e.g. `omni install <name>`) and retry. Refusing to guess.")
+            return 1
     work = _tf.mkdtemp(prefix=f"omni-aur-native-{base}-")
     srcdir = os.path.join(work, "src")
     pkgdir_root = os.path.join(work, "pkg")
@@ -379,13 +446,25 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
     _sums = (meta.get("sha256sums") or "").split()
     for _i, _src in enumerate((meta.get("source") or "").split()):
         _expected = _sums[_i] if _i < len(_sums) else ""
-        if "://" in _src or _src.startswith("git+"):
-            _fname = _src.rsplit("/", 1)[-1].split("#")[0] or f"source{_i}"
+        # makepkg rename syntax: "localname::URL" downloads URL and
+        # saves it under localname (cliamp-3.1.0.tar.gz::https://...).
+        _url = _src
+        _rename = ""
+        if "::" in _src:
+            _rename, _url = _src.split("::", 1)
+        if "://" in _url or _url.startswith("git+"):
+            _fname = os.path.basename(_rename) if _rename else (_url.rsplit("/", 1)[-1].split("#")[0] or f"source{_i}")
             _dest = os.path.join(srcdir, _fname)
             try:
-                _dl_to_file(_src, _dest, 2 * 1024 * 1024 * 1024, timeout=600)
+                if _url.startswith("git+"):
+                    _giturl = _url[4:].split("#")[0]
+                    _r = subprocess.run(["git", "clone", "--depth", "1", _giturl, _dest], capture_output=True, text=True, timeout=600)
+                    if _r.returncode != 0:
+                        raise RuntimeError((_r.stderr or "").strip()[-300:])
+                else:
+                    _dl_to_file(_url, _dest, 2 * 1024 * 1024 * 1024, timeout=600)
             except Exception as _e:
-                print(f"[omni] Failed to download source {_src}: {_e}")
+                print(f"[omni] Failed to download source {_url}: {_e}")
                 return 1
             if _expected and _expected != "SKIP":
                 import hashlib as _hl
