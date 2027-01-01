@@ -136,6 +136,8 @@ class ConvertResult:
     provides: List[str] = field(default_factory=list)
     scripts: List[str] = field(default_factory=list)
     install_text: str = ""  # translated .INSTALL/scriptlet body (scanned before install)
+    scan_texts: Dict[str, str] = field(default_factory=dict)  # name -> script body, ALL directions (Block 6)
+    trust: str = ""  # authenticity label for by-name/direct downloads (Block 6)
 
 
 def _run(cmd: List[str], cwd: Optional[str] = None, input_data: Optional[bytes] = None,
@@ -151,11 +153,37 @@ def _run(cmd: List[str], cwd: Optional[str] = None, input_data: Optional[bytes] 
     return p.returncode, p.stdout or b"", p.stderr or b""
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Pin redirects to HTTPS: an https initial URL must never be
+    silently downgraded to http by a 3xx (Block 6)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        newurl = (newurl or "").strip()
+        if newurl.lower().startswith("http://"):
+            raise RuntimeError(f"Refusing redirect from {req.full_url} to insecure {newurl}")
+        if newurl and not newurl.lower().startswith("https://"):
+            raise RuntimeError(f"Refusing redirect to unsupported scheme: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTPS_OPENER = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+try:
+    urllib.request.install_opener(_HTTPS_OPENER)
+except Exception:
+    pass
+
+
+def _https_urlopen(req, timeout=60):
+    # Goes through urllib.request.urlopen so callers/tests mocking urlopen
+    # still intercept; the installed opener enforces https-only redirects.
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _http_read_limited(url: str, max_bytes: int, timeout: float = 60) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": f"OmniPM/{__version__}"})
     chunks: List[bytes] = []
     total = 0
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _https_urlopen(req, timeout=timeout) as resp:
         while True:
             chunk = resp.read(1024 * 1024)
             if not chunk:
@@ -180,7 +208,7 @@ def _http_download_to_file(
         )
         os.close(fd)
         total = 0
-        with open(tmp_path, "wb") as f, urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open(tmp_path, "wb") as f, _https_urlopen(req, timeout=timeout) as resp:
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
@@ -240,10 +268,14 @@ def _safe_extract_archive(
     code, out, err = _run(list_cmd, input_data=input_data)
     if code != 0:
         return code, out, err
-    for raw_name in out.decode("utf-8", "ignore").splitlines():
-        name = raw_name.strip()
-        if not name:
-            continue
+    _names = [n.strip() for n in out.decode("utf-8", "ignore").splitlines() if n.strip()]
+    # Block 6: decompression-bomb caps (entries + total uncompressed size).
+    _MAX_ENTRIES = int(os.environ.get("OMNI_MAX_ARCHIVE_ENTRIES", "200000"))
+    _MAX_TOTAL = int(os.environ.get("OMNI_MAX_ARCHIVE_BYTES", str(16 * 1024 * 1024 * 1024)))
+    if len(_names) > _MAX_ENTRIES:
+        msg = f"Refusing to extract {label}: {len(_names)} entries exceeds cap {_MAX_ENTRIES} (decompression bomb guard)."
+        return 1, b"", msg.encode("utf-8")
+    for name in _names:
         if name.startswith(("/", "\\")) or any(part == ".." for part in name.replace("\\", "/").split("/")):
             msg = f"Refusing to extract {label}: unsafe path {name!r} (absolute or '..' escape)."
             return 1, b"", msg.encode("utf-8")
@@ -265,6 +297,23 @@ def _safe_extract_archive(
             )
             return 1, b"", msg.encode("utf-8")
         return code, out, err
+    # Block 6: total-size cap + strip setuid/setgid/sticky from extracted files.
+    _total = 0
+    for _cur, _dirs, _files in os.walk(dest, followlinks=False):
+        for _fn in _files:
+            _p = os.path.join(_cur, _fn)
+            try:
+                if os.path.islink(_p):
+                    continue
+                _total += os.lstat(_p).st_size
+                _m = os.lstat(_p).st_mode
+                if _m & 0o7000:
+                    os.chmod(_p, _m & ~0o7000)
+            except OSError:
+                continue
+        if _total > _MAX_TOTAL:
+            msg = f"Refusing {label}: extracted size exceeds cap {_MAX_TOTAL} bytes (decompression bomb guard)."
+            return 1, b"", msg.encode("utf-8")
     # Validate the extracted tree instead of parsing human-readable
     # bsdtar listings. Relative symlinks must stay inside the destination;
     # absolute symlinks are package-root links and must not contain '..'.
@@ -650,6 +699,23 @@ def _script_body_is_trivial(body: str) -> bool:
             continue
         return False
     return True
+
+
+def _bash_syntax_ok(text: str) -> bool:
+    """True if bash accepts the generated script (Block 6 gate).
+
+    Generated/translated scriptlets run as root; a syntax error should
+    fail conversion loudly instead of shipping a broken .INSTALL.
+    """
+    if not text or not text.strip():
+        return True
+    if not shutil.which("bash"):
+        return True  # cannot check; do not block conversion on missing bash
+    try:
+        p = subprocess.run(["bash", "-n", "/dev/stdin"], input=text.encode(), capture_output=True, timeout=30)
+        return p.returncode == 0
+    except Exception:
+        return False
 
 
 def _partial_port_notes(script_text: Optional[str], label: str) -> List[str]:
@@ -2003,6 +2069,23 @@ def _ucf_port_script(body: str, *, remove: bool = False) -> Optional[str]:
     return "\n".join([header] + out_lines) + "\n"
 
 
+def _shell_escape_default(value: str) -> str:
+    """Escape a debconf default for safe embedding in ${VAR:-...} (Block 6).
+
+    The expansion sits inside double quotes in generated scriptlets, so a
+    default containing $(...), backticks, quotes or a closing brace must
+    never execute / break out. Backslash-escape the dangerous characters;
+    the shell then treats them literally inside the parameter expansion.
+    """
+    out = []
+    for ch in str(value or ""):
+        if ch in ('\\', '"', '$', '`'):
+            out.append('\\' + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None) -> Optional[str]:
     """Port debconf-generated config installs (mktemp template + ucf) to Arch.
 
@@ -2082,7 +2165,7 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
             comp_q = debconf_vars.get(comp)
             if comp_q and "$" not in comp_q and comp not in dyn_assigned:
                 dyn_lines.append(
-                    f'{comp}="${{{_env_name(comp_q)}:-{defaults.get(comp_q, "")}}}"'
+                    f'{comp}="${{{_env_name(comp_q)}:-{_shell_escape_default(defaults.get(comp_q, ""))}}}"'
                 )
                 dyn_assigned.add(comp)
         # Build runtime env-var name expression, e.g. OMNI_DEBCONF_FOO_ZONES_${AREA^^}
@@ -2101,7 +2184,7 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
         dyn_lines.append(f'{q_var}="OMNI_DEBCONF_' + "_".join(expr_parts) + '"')
         static_q = _static_question(question_template)
         default = (defaults.get(static_q, "") if static_q else "") or literal_vars.get(var, "")
-        dyn_lines.append(f'{var}="${{{"!" + q_var}:-{default}}}"')
+        dyn_lines.append(f'{var}="${{{"!" + q_var}:-{_shell_escape_default(default)}}}"')
 
     def _env_subst(text: str) -> str:
         """Replace debconf-answer variables with env-var expansions."""
@@ -2116,7 +2199,7 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
             if "$" in question:
                 _register_dynamic(var, question)
                 return "$" + var
-            return "${" + _env_name(question) + ":-" + defaults.get(question, "") + "}"
+            return "${" + _env_name(question) + ":-" + _shell_escape_default(defaults.get(question, "")) + "}"
 
         return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _repl, text)
 
@@ -2180,7 +2263,7 @@ def _debconf_config_script(body: str, defaults: Optional[Dict[str, str]] = None)
                         default = "true" if cond_op == "!=" else "false"
                     else:
                         default = ""
-                    expr = "${" + _env_name(question) + ":-" + default + "}"
+                    expr = "${" + _env_name(question) + ":-" + _shell_escape_default(default) + "}"
                     cond_stack.append((expr, default, cond_op, cond_rhs, []))
             else:
                 cond_stack.append(None)
@@ -2546,7 +2629,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
             comp_q = debconf_vars.get(comp)
             if comp_q and "$" not in comp_q and comp not in dyn_assigned:
                 dyn_lines.append(
-                    f'{comp}="${{{_env_name(comp_q)}:-{defaults.get(comp_q, "")}}}"'
+                    f'{comp}="${{{_env_name(comp_q)}:-{_shell_escape_default(defaults.get(comp_q, ""))}}}"'
                 )
                 dyn_assigned.add(comp)
         # Build runtime env-var name expression, e.g. OMNI_DEBCONF_TZDATA_ZONES_${AREA}
@@ -2569,7 +2652,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
         # falling back to the variable's last literal assignment.
         static_q = _static_question(question_template)
         default = (defaults.get(static_q, "") if static_q else "") or literal_vars.get(var, "")
-        dyn_lines.append(f'{var}="${{{"!" + q_var}:-{default}}}"')
+        dyn_lines.append(f'{var}="${{{"!" + q_var}:-{_shell_escape_default(default)}}}"')
 
     def _subst_text(text: str, *, keep_composite: bool = False) -> Optional[str]:
         if "$(" in text:
@@ -2584,7 +2667,7 @@ def _generated_config_script(body: str, defaults: Optional[Dict[str, str]] = Non
                 _register_dynamic(var, question)
                 return "$" + var
             if question is not None:
-                return "${" + _env_name(question) + ":-" + defaults.get(question, "") + "}"
+                return "${" + _env_name(question) + ":-" + _shell_escape_default(defaults.get(question, "")) + "}"
             if var in variables:
                 return variables[var]
             if keep_composite and var in composite_vars:
@@ -3009,9 +3092,8 @@ def _translate_maintainer_scripts(
                         current_template = tline.split(":", 1)[1].strip()
                     elif tline.startswith("Default:") and current_template:
                         debconf_defaults.setdefault(
-                            current_template, tline.split(":", 1)[1].strip().split()[0]
-                            if tline.split(":", 1)[1].strip()
-                            else "true"
+                            current_template,
+                            tline.split(":", 1)[1].strip() or "true",
                         )
         except Exception:
             debconf_defaults = {}
@@ -3026,13 +3108,13 @@ def _translate_maintainer_scripts(
             trivial.append(name)
             continue
         if name in ("postinst", "postrm") and "update-ca-certificates" in body:
-            kept[name] = _CA_CERTIFICATES_SCRIPT
+            kept[name] = ("# dropped: unrecognised remainder of " + name + " after update-ca-certificates port\n" + _CA_CERTIFICATES_SCRIPT)
             continue
         if name == "postinst" and "locales_to_be_generated" in body and "locale.gen" in body:
-            kept[name] = _LOCALES_SCRIPT
+            kept[name] = ("# dropped: unrecognised remainder of " + name + " after locales port\n" + _LOCALES_SCRIPT)
             continue
         if name == "postinst" and "configure_version" in body and "maintscripts-functions" in body:
-            kept[name] = _postgresql_init_script(pkgname)
+            kept[name] = ("# dropped: unrecognised remainder of " + name + " after postgresql port\n" + _postgresql_init_script(pkgname))
             continue
         if name == "postinst":
             alt_script = _alternatives_install_script(body)
@@ -3113,7 +3195,7 @@ def _translate_maintainer_scripts(
                 if p
             )
             if combined:
-                kept[name] = combined
+                kept[name] = "# dropped: unrecognised remainder of " + name + " (fragment ports only; other postinst actions not ported)\n" + combined
                 continue
         if name == "preinst":
             mv_script = _mv_conffile_script(body)
@@ -3121,7 +3203,7 @@ def _translate_maintainer_scripts(
             stop_script = _systemd_stop_script(body)
             combined_pre = "".join(p for p in (mv_script, ug_script, stop_script) if p)
             if combined_pre:
-                kept[name] = combined_pre
+                kept[name] = "# dropped: unrecognised remainder of " + name + " (fragment ports only)\n" + combined_pre
                 continue
         if name in ("prerm", "postrm"):
             stop_script = _systemd_stop_script(body)
@@ -3233,6 +3315,11 @@ def _translate_maintainer_scripts(
         parts.append(fn("post_remove", *post_remove_bodies))
 
     text = "\n".join(parts).strip() + "\n"
+    if not _bash_syntax_ok(text):
+        # Block 6: never ship an unparseable root scriptlet. Surface as
+        # skipped (caller notes it) rather than a broken .INSTALL.
+        skipped.append("postinst-syntax")
+        return None, [], skipped, trivial
     kept_names = set(kept.keys())
     if extra_post_remove or extra_pre_remove:
         kept_names.add("prerm")
@@ -3416,6 +3503,26 @@ def _sha256_file(path: str) -> str:
 
 # Expected SHA256 values registered by find_* lookups, keyed by download URL.
 _EXPECTED_SHA256: Dict[str, str] = {}
+# Block 6: provenance of each pinned digest. "signed" = digest came from a
+# cryptographically verified index (Debian InRelease); "tls-index" = digest
+# came from an unsigned index over TLS only (Fedora/Arch/CachyOS/Void).
+_INDEX_TRUST: Dict[str, str] = {}
+_LAST_DOWNLOAD_TRUST: Dict[str, str] = {"label": ""}
+_DEBIAN_INDEX_VERIFIED: Dict[tuple, bool] = {}
+
+
+def index_trust_label(url: str) -> str:
+    return _INDEX_TRUST.get(url or "", "unknown")
+
+
+def download_trust_label(url: str) -> str:
+    """Human-readable authenticity label for a by-name download."""
+    if url in _EXPECTED_SHA256:
+        if _INDEX_TRUST.get(url) == "signed":
+            return "signed-index"
+        return "tls-only-index (unsigned index; digest guards corruption, not a compromised mirror)"
+    return "unverified (no digest)"
+
 
 
 def _verify_sha256(path: str, expected: Optional[str], label: Optional[str] = None) -> None:
@@ -3530,13 +3637,21 @@ def _debian_verify_packages_index(suite: str, arch: str, packages_gz_path: str) 
             kr_files += [os.path.join(d, f) for f in os.listdir(d) if f.endswith((".gpg", ".asc"))]
         except OSError:
             pass
+    _allow_unverified = os.environ.get("OMNI_ALLOW_UNVERIFIED_DEBIAN_INDEX", "").strip().lower() in ("1", "true", "yes")
     if not gpgv or not kr_files:
-        print(
-            "[omni] Warning: cannot verify Debian index signature "
-            "(no gpgv/keyrings); trusting TLS + per-package SHA256.",
-            file=sys.stderr,
+        if _allow_unverified:
+            print(
+                "[omni] Warning: OMNI_ALLOW_UNVERIFIED_DEBIAN_INDEX set; "
+                "trusting Debian index over TLS without signature verification.",
+                file=sys.stderr,
+            )
+            _DEBIAN_INDEX_VERIFIED[(suite, arch)] = False
+            return
+        raise RuntimeError(
+            "cannot verify Debian index signature (no gpgv/keyrings); refusing. "
+            "Install gpgv + Debian apt keyrings, or set "
+            "OMNI_ALLOW_UNVERIFIED_DEBIAN_INDEX=1 to explicitly opt in to TLS-only trust."
         )
-        return
     import tempfile as _tf
     tmpdir = _tf.mkdtemp(prefix="omni-deb-verify-")
     try:
@@ -3589,6 +3704,7 @@ def _debian_verify_packages_index(suite: str, arch: str, packages_gz_path: str) 
             raise RuntimeError(
                 f"Debian Packages.gz SHA256 mismatch for {suite}/{arch}; refusing."
             )
+        _DEBIAN_INDEX_VERIFIED[(suite, arch)] = True
     finally:
         import shutil as _sh2
         _sh2.rmtree(tmpdir, ignore_errors=True)
@@ -3600,14 +3716,38 @@ def _debian_index_text(suite: str, arch: str) -> str:
     cache_path = os.path.join(cache_dir, f"{suite}-{arch}.Packages.gz")
     fresh = os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path) < 86400)
     if fresh:
+        # Block 6: a fresh cache is verified too -- freshness alone never
+        # skips verification (a poisoned cache planted within 24h must not
+        # be trusted). A cache that fails verification is deleted and
+        # refetched once; a second failure propagates.
         try:
+            _debian_verify_packages_index(suite, arch, cache_path)
             with open(cache_path, "rb") as f:
                 return gzip.decompress(f.read()).decode("utf-8", "ignore")
+        except RuntimeError:
+            try:
+                os.remove(cache_path)
+            except OSError:
+                pass
+            # fall through to refetch below (which verifies before caching)
         except Exception:
-            pass  # corrupt or partial cache: refetch below
+            pass  # corrupt/unreadable cache: refetch below
     url = f"https://deb.debian.org/debian/dists/{suite}/main/binary-{arch}/Packages.gz"
-    _http_download_to_file(url, cache_path, 256 * 1024 * 1024, timeout=60)
-    _debian_verify_packages_index(suite, arch, cache_path)
+    # Verify-before-cache: stage to a temp file, verify, only then move
+    # into the cache. A failed verification leaves NO cache entry behind.
+    fd, stage_path = tempfile.mkstemp(prefix=f"{suite}-{arch}.", suffix=".Packages.gz.part", dir=cache_dir)
+    os.close(fd)
+    try:
+        _http_download_to_file(url, stage_path, 256 * 1024 * 1024, timeout=60)
+        _debian_verify_packages_index(suite, arch, stage_path)
+        os.replace(stage_path, cache_path)
+        stage_path = None
+    finally:
+        if stage_path is not None:
+            try:
+                os.remove(stage_path)
+            except OSError:
+                pass
     with open(cache_path, "rb") as f:
         return gzip.decompress(f.read()).decode("utf-8", "ignore")
 
@@ -3654,6 +3794,7 @@ def find_debian_package(
                 sha = (chosen.get("SHA256") or "").strip()
                 if sha:
                     _EXPECTED_SHA256[url] = sha
+                    _INDEX_TRUST[url] = "signed" if _DEBIAN_INDEX_VERIFIED.get((suite, arch)) else "tls-index"
                 return url, version, binary_name.strip().lower()
     return None
 
@@ -3906,6 +4047,7 @@ def find_fedora_package(
             sha = str(entry.get("checksum") or "").strip()
             if sha:
                 _EXPECTED_SHA256[url] = sha
+                _INDEX_TRUST[url] = "tls-index"
             return url, version_release, binary_name.strip().lower(), release
     return None
 
@@ -3997,8 +4139,10 @@ def _arch_repo_search_order(arch: str) -> List[str]:
 
     CachyOS optimized repos come first only for CPU levels the host supports
     (v4, then v3); the generic CachyOS repo is last among CachyOS repos.
-    Official Arch repos come last. CachyOS is searched before official Arch
-    because downloaded packages are now checksum-verified.
+    Official Arch repos come last. NOTE (Block 6): every repo db here is an
+    UNSIGNED index fetched over TLS, so its per-package SHA256 only guards
+    against corruption -- a compromised mirror could serve a db+package
+    pair that agree. Search order is a performance choice, not trust.
     """
     repos: List[str] = []
     if (arch or "").strip().lower() == "x86_64":
@@ -4189,6 +4333,7 @@ def fetch_arch_package_by_name(
     url, _version, used, _filename, sha256 = found
     if sha256:
         _EXPECTED_SHA256[url] = sha256
+        _INDEX_TRUST[url] = "tls-index"
     return (
         _download_file(
             url,
@@ -4301,6 +4446,7 @@ def find_xbps_package(
     sha = str(entry.get("checksum") or "").strip()
     if sha:
         _EXPECTED_SHA256[url] = sha
+        _INDEX_TRUST[url] = "tls-index"
     return url, version_field, used
 
 
@@ -4344,6 +4490,7 @@ def _download_file(
     ):
         name += ".pkg"
     expected = expected_sha256 or _EXPECTED_SHA256.get(url)
+    _LAST_DOWNLOAD_TRUST["label"] = download_trust_label(url) if expected else "unverified (no digest; direct URL/local download)"
     if not expected:
         if require_sha256:
             raise RuntimeError(
@@ -4352,7 +4499,7 @@ def _download_file(
             )
         print(
             f"[omni] Warning: no SHA256 digest available for {name}; "
-            "proceeding with an unverified download.",
+            "proceeding with an UNVERIFIED download (no authenticity check).",
             file=sys.stderr,
         )
     dest = os.path.join(out_dir, name)
@@ -4364,7 +4511,7 @@ def _download_file(
             prefix=name + ".", suffix=".part", dir=out_dir
         )
         os.close(fd)
-        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as f:
+        with _https_urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as f:
             total = 0
             while True:
                 chunk = resp.read(1024 * 1024)
@@ -4549,6 +4696,7 @@ def _convert_local_deb(deb_path: str, out_dir: str, source_label: Optional[str] 
         res.scripts = kept_scripts
         res.install_text = install_text or ""
         if install_text:
+            res.scan_texts["deb-INSTALL"] = install_text
             with open(os.path.join(pkgroot, ".INSTALL"), "w", encoding="utf-8") as f:
                 f.write(install_text)
             res.notes.append(f"Translated maintainer scripts to .INSTALL: {', '.join(kept_scripts)}")
@@ -5211,6 +5359,7 @@ def _convert_local_rpm(rpm_path: str, out_dir: str, source_label: Optional[str] 
         res.scripts = kept_scripts
         res.install_text = install_text or ""
         if install_text:
+            res.scan_texts["rpm-INSTALL"] = install_text
             with open(os.path.join(pkgroot, ".INSTALL"), "w", encoding="utf-8") as f:
                 f.write(install_text)
             res.notes.append(f"Translated RPM scriptlets to .INSTALL: {', '.join(kept_scripts)}")
@@ -6224,7 +6373,11 @@ def _convert_local_arch(pkg_path: str, out_dir: str, source_label: Optional[str]
             with open(install_script, "r", encoding="utf-8", errors="ignore") as fh:
                 install_bodies = _parse_arch_install_script(fh.read())
             deb_scripts, skipped_funcs = _arch_install_to_deb_scripts(install_bodies, version)
+            # Block 6: bash -n gate + scan coverage for arch->deb.
+            deb_scripts = {k: v for k, v in deb_scripts.items() if _bash_syntax_ok(v)}
+            res.scan_texts.update({f"deb-{k}": v for k, v in deb_scripts.items()})
             if deb_scripts:
+                res.install_text = "\n".join(deb_scripts.values())
                 res.notes.append(
                     f"Translated Arch .INSTALL functions to Debian scripts: {', '.join(sorted(deb_scripts))}"
                 )
@@ -6857,7 +7010,10 @@ def _convert_local_arch_to_rpm(pkg_path: str, out_dir: str, source_label: Option
             rpm_scriptlets, skipped_funcs = _arch_install_to_rpm_scriptlets(
                 install_bodies, f"{version}-{release}"
             )
+            rpm_scriptlets = {k: v for k, v in rpm_scriptlets.items() if _bash_syntax_ok(v)}
+            res.scan_texts.update({f"rpm-scriptlet-{k}": v for k, v in rpm_scriptlets.items()})
             if rpm_scriptlets:
+                res.install_text = "\n".join(rpm_scriptlets.values())
                 res.notes.append("Translated Arch .INSTALL functions to RPM scriptlets.")
                 for _tag, _script in sorted(rpm_scriptlets.items()):
                     res.notes.extend(_partial_port_notes(_script, f"RPM tag {_tag}"))
@@ -7178,6 +7334,14 @@ def convert_package(source: str, target: str, out_dir: Optional[str] = None) -> 
         else:
             final = convert_arch_to_xbps_package(intermediate.target_package, out_dir=out_dir)
         final.source_kind = kind
+        # Block 6: pivot conversions carry BOTH legs' scripts to the scan gate.
+        merged_scan = dict(getattr(intermediate, "scan_texts", {}) or {})
+        if getattr(intermediate, "install_text", ""):
+            merged_scan.setdefault("pivot-intermediate", intermediate.install_text)
+        merged_scan.update(getattr(final, "scan_texts", {}) or {})
+        final.scan_texts = merged_scan
+        if merged_scan and not getattr(final, "install_text", ""):
+            final.install_text = "\n".join(merged_scan.values())
         final.notes = [f"Converted via Arch package pivot ({kind} -> arch -> {target})."] + intermediate.notes + final.notes
         return final
 
@@ -7318,6 +7482,7 @@ def convert_to_omni(source: str, out_dir: Optional[str] = None) -> ConvertResult
     notes.append(
         f"Built Omni-native package {os.path.basename(target_pkg)} (format {native.FORMAT_NAME} v{native.FORMAT_VERSION})."
     )
+    _scan = {f"omni-{k}": v for k, v in scriptlets.items() if v and v.strip()}
     return ConvertResult(
         ok=True,
         source=source,
@@ -7329,6 +7494,8 @@ def convert_to_omni(source: str, out_dir: Optional[str] = None) -> ConvertResult
         depends=deps,
         provides=provides,
         notes=notes,
+        install_text="\n".join(_scan.values()),
+        scan_texts=_scan,
     )
 
 
@@ -7635,6 +7802,12 @@ def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResu
             [str(p) for p in (pkginfo.get("provides") or [])]
         )
         install_script = _arch_install_to_omnios_script(scriptlets)
+        _omnios_scan = {}
+        if install_script:
+            _omnios_scan["omnios-INSTALL"] = install_script
+        for _k, _v in (scriptlets or {}).items():
+            if _v and str(_v).strip():
+                _omnios_scan.setdefault(f"omnios-{_k}", str(_v))
         try:
             target_pkg = omnios.build_omnios_package(
                 Path(extract),
@@ -7667,6 +7840,8 @@ def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResu
         depends=deps,
         provides=provides,
         notes=notes,
+        install_text=install_script or "",
+        scan_texts=_omnios_scan,
     )
 
 
@@ -8314,6 +8489,10 @@ def _convert_local_xbps_to_arch(xbps_path: str, out_dir: str, source_label: Opti
             if os.path.exists(sp) and os.path.getsize(sp) > 0:
                 with open(sp, "r", encoding="utf-8", errors="ignore") as fh:
                     body = fh.read()
+                # Block 6: dropped scripts are still scanned (they were
+                # authored to run as root on the source distro).
+                if body.strip():
+                    res.scan_texts[f"xbps-{script_name}"] = body
                 if not _script_body_is_trivial(body):
                     first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
                     detail = f" (starts with: {first[:80]})" if first else ""
@@ -9044,6 +9223,11 @@ def _convert_local_arch_to_xbps(pkg_path: str, out_dir: str, source_label: Optio
         with open(os.path.join(extract, "files.plist"), "wb") as f:
             plistlib.dump(files_plist, f)
         res.install_text = install_text or ""
+        if remove_text:
+            res.scan_texts["xbps-REMOVE"] = remove_text
+            res.install_text = (res.install_text + "\n" + remove_text).strip()
+        if install_text:
+            res.scan_texts.setdefault("xbps-INSTALL", install_text)
         script_entries: List[str] = []
         if install_text:
             with open(os.path.join(extract, "INSTALL"), "w", encoding="utf-8") as f:

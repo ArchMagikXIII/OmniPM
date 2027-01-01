@@ -797,6 +797,7 @@ def verify_and_repair_package(
             for soname in target_missing:
                 if soname not in missing:
                     missing.append(soname)
+    root_path = Path(str(root or "/"))
     try:
         skew_files: List[object] = []
         if files is not None:

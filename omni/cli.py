@@ -801,6 +801,24 @@ def _confirm(prompt: str) -> bool:
     return ans in ("y", "yes")
 
 
+def _convert_scan_input(out) -> object:
+    """Scan payload for a conversion result: all named texts if present,
+    else the legacy single install_text (Block 6)."""
+    texts = getattr(out, "scan_texts", None) or {}
+    clean = {k: v for k, v in texts.items() if v and str(v).strip()}
+    if clean:
+        return clean
+    return getattr(out, "install_text", "") or ""
+
+
+def _convert_payload_extra(out) -> dict:
+    return {
+        "trust": getattr(out, "trust", "") or "",
+        "scan_texts": sorted((getattr(out, "scan_texts", {}) or {}).keys()),
+        "has_install_text": bool(getattr(out, "install_text", "")),
+    }
+
+
 def _scan_gate(target: str, text_or_files, *, yes: bool) -> bool:
     """Scan outside-source scripts before they run.
 
@@ -4486,6 +4504,7 @@ def _convert_to_omnios_and_maybe_install(
         "notes": out.notes,
         "installed": False,
     }
+    payload.update(_convert_payload_extra(out))
     if not out.ok:
         if json_out:
             _emit_json(payload)
@@ -4506,7 +4525,7 @@ def _convert_to_omnios_and_maybe_install(
     for n in out.notes:
         print(f"- {n}")
     if not _scan_gate(
-        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+        out.pkgname or src, _convert_scan_input(out), yes=yes
     ):
         return 0
     if not yes:
@@ -4574,6 +4593,7 @@ def _convert_to_omni_and_maybe_install(
         "notes": out.notes,
         "installed": False,
     }
+    payload.update(_convert_payload_extra(out))
     if not out.ok:
         if json_out:
             _emit_json(payload)
@@ -4594,7 +4614,7 @@ def _convert_to_omni_and_maybe_install(
     for n in out.notes:
         print(f"- {n}")
     if not _scan_gate(
-        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+        out.pkgname or src, _convert_scan_input(out), yes=yes
     ):
         return 0
     if not yes:
@@ -4665,6 +4685,7 @@ def _convert_and_maybe_install(
         "notes": out.notes,
         "installed": False,
     }
+    payload.update(_convert_payload_extra(out))
     if not out.ok:
         if json_out:
             _emit_json(payload)
@@ -4693,7 +4714,7 @@ def _convert_and_maybe_install(
     print()
     print("Install command:", shlex.join(cmd))
     if not _scan_gate(
-        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+        out.pkgname or src, _convert_scan_input(out), yes=yes
     ):
         return 0
     if not yes:
@@ -5072,6 +5093,7 @@ def _convert_arch_input(
         "notes": out.notes,
         "installed": False,
     }
+    payload.update(_convert_payload_extra(out))
     if not out.ok:
         if json_out:
             _emit_json(payload)
@@ -5100,7 +5122,7 @@ def _convert_arch_input(
     print()
     print("Install command:", shlex.join(cmd))
     if not _scan_gate(
-        out.pkgname or src, getattr(out, "install_text", "") or "", yes=yes
+        out.pkgname or src, _convert_scan_input(out), yes=yes
     ):
         return 0
     if not yes:
@@ -5340,7 +5362,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
             print("Install command:", shlex.join(cmd))
             if not _scan_gate(
                 out.pkgname or src,
-                getattr(out, "install_text", "") or "",
+                _convert_scan_input(out),
                 yes=bool(getattr(args, "yes", False)),
             ):
                 return 0

@@ -49,7 +49,7 @@ _BIN_REL_PREFIXES = (
 def _safe_file_mode(rel: str, mode: object) -> int:
     """Return a usable file mode; fall back when metadata mode is zero/broken."""
     try:
-        value = int(mode) & 0o7777
+        value = int(mode) & 0o777  # Block 6: strip setuid/setgid/sticky
     except (TypeError, ValueError):
         value = 0
     if not value or not (value & 0o444):
@@ -380,9 +380,8 @@ def _db_lock(path: str) -> Iterator[None]:
     try:
         os.makedirs(os.path.dirname(lock_file) or ".", exist_ok=True)
         fh = open(lock_file, "a+")
-    except OSError:
-        yield
-        return
+    except OSError as _e:
+        raise RuntimeError(f"omni: cannot open package DB lock {lock_file}: {_e}; refusing to proceed unlocked (Block 6)") from _e
     try:
         deadline = time.monotonic() + _lock_timeout_seconds()
         while True:
@@ -1170,6 +1169,16 @@ def _install_omni_package_unlocked(
             + ", ".join(missing_deps),
             file=sys.stderr,
         )
+    _meta_arch = str(meta.get("arch") or "").strip().lower()
+    if _meta_arch and _meta_arch not in ("any", "all", "noarch") and not force:
+        import platform as _plat
+        _host = (_plat.machine() or "").lower()
+        _aliases = {"x86_64": {"x86_64", "amd64"}, "aarch64": {"aarch64", "arm64"}, "arm64": {"aarch64", "arm64"}}
+        _ok_arch = _aliases.get(_host, {_host})
+        if _host and _meta_arch not in _ok_arch:
+            raise RuntimeError(
+                f"Refusing to install Omni package: architecture {_meta_arch!r} does not match host {_host!r} (use --force to override)"
+            )
     entries = list(meta.get("files") or [])
     packages = data.setdefault("packages", {})
     old_record = packages.get(name)
@@ -1221,7 +1230,7 @@ def _install_omni_package_unlocked(
                 else:
                     os.mkdir(dst)
                     created_dirs.append(dst)
-                    os.chmod(dst, int(entry.get("mode") or 0o755))
+                    os.chmod(dst, int(entry.get("mode") or 0o755) & 0o777)
             for entry in other_entries:
                 rel = str(entry.get("path") or "").lstrip("/")
                 dst = _prepare_destination(os.path.join(root_real, rel), root_real, created_dirs)
@@ -1331,6 +1340,25 @@ def _remove_omni_package_unlocked(
     record = (data.get("packages") or {}).get(name)
     if record is None:
         return []
+    _provided_by_others: set = set()
+    for _other, _orec in (data.get("packages") or {}).items():
+        if _other == name or not isinstance(_orec, dict):
+            continue
+        _provided_by_others.add(_other)
+        for _prov in _orec.get("provides") or []:
+            _provided_by_others.add(_provide_name(_prov))
+    _stranded: List[str] = []
+    for _other, _orec in (data.get("packages") or {}).items():
+        if _other == name or not isinstance(_orec, dict):
+            continue
+        for _dep in _orec.get("deps") or _orec.get("depends") or []:
+            if _dep_name(str(_dep)) == name and name not in _provided_by_others:
+                _stranded.append(f"{_other} depends on {name}")
+    if _stranded:
+        raise RuntimeError(
+            "Refusing to remove Omni package (reverse dependencies): " + "; ".join(sorted(set(_stranded)))
+            + " (remove those packages first)"
+        )
     if root is None:
         root = str(record.get("root") or "/")
     root_real = os.path.realpath(os.path.abspath(root))

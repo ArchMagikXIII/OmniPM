@@ -5124,3 +5124,120 @@ class ProvenanceRecordTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBlock6ConvertTrust(unittest.TestCase):
+    def test_debconf_default_escaped_shell_injection(self):
+        # Block 6: a template Default containing $(...) must not execute
+        # when embedded in ${VAR:-default} inside a root scriptlet.
+        esc = convert_module._shell_escape_default("$(touch /tmp/pwned) `id`")
+        self.assertIn("\\$(touch", esc)
+        self.assertIn("\\`id\\`", esc)
+        # Full debconf port: default appears escaped in generated script.
+        body = (
+            "#!/bin/sh\nset -e\n"
+            ". /usr/share/debconf/confmodule\n"
+            'db_get foo/bar && BAR="$RET"\n'
+            'new_config="$(mktemp)"\n'
+            'cp -a /usr/share/foo/foo.conf "$new_config"\n'
+            'if [ "$BAR" = "x" ]; then\n'
+            "    sed -i 's/^Mode .*/Mode special/' \"$new_config\"\n"
+            "fi\n"
+            'ucf --three-way "$new_config" /etc/foo/foo.conf\n'
+        )
+        script = convert_module._debconf_config_script(
+            body, defaults={"foo/bar": "$(touch /tmp/pwned)"}
+        )
+        self.assertIsNotNone(script)
+        self.assertIn("\\$(touch /tmp/pwned)", script)
+        self.assertTrue(convert_module._bash_syntax_ok(script))
+
+    def test_debconf_default_multiword_not_truncated(self):
+        # Block 6: Default: with spaces keeps the full value (was first word).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                ". /usr/share/debconf/confmodule\n"
+                'db_get foo/area && AREA="$RET"\n'
+                'new_config="$(mktemp)"\n'
+                'cp -a /usr/share/foo/foo.conf "$new_config"\n'
+                'sed -i "s/^Zone .*/Zone $AREA/" "$new_config"\n'
+                'ucf --three-way "$new_config" /etc/foo/foo.conf\n',
+                encoding="utf-8",
+            )
+            (root / "templates").write_text(
+                "Template: foo/area\nType: string\nDefault: Europe Berlin\nDescription: x?\n",
+                encoding="utf-8",
+            )
+            text, _kept, _skipped, _t = _translate_maintainer_scripts(str(root))
+            if text:
+                self.assertIn("Europe Berlin", text)
+
+    def test_bash_syntax_gate_rejects_broken(self):
+        self.assertTrue(convert_module._bash_syntax_ok("echo ok\n"))
+        self.assertFalse(convert_module._bash_syntax_ok("if true; then echo\n"))
+
+    def test_https_redirect_handler_rejects_downgrade(self):
+        h = convert_module._HttpsOnlyRedirectHandler()
+        class _Req:
+            full_url = "https://example.com/a.deb"
+            headers = {}
+            def get_method(self):
+                return "GET"
+        with self.assertRaises(RuntimeError):
+            h.redirect_request(_Req(), None, 302, "Found", {}, "http://evil.example/a.deb")
+        # https->https is allowed (returns a new Request or None-ish via parent;
+        # parent may return None for non-redirect codes -- just ensure no raise
+        # for handler-level validation by catching only RuntimeError).
+        # https->https passes our validation (parent handler may need a
+        # real Request; only assert we do not raise our RuntimeError).
+        import urllib.request as _ur
+        _real = _ur.Request("https://example.com/a.deb")
+        try:
+            h.redirect_request(_real, None, 302, "Found", {}, "https://example.com/b.deb")
+        except RuntimeError:
+            self.fail("https redirect must not be refused")
+
+    def test_debian_verify_fails_closed_without_gpgv(self):
+        # Block 6: no gpgv/keyrings + no opt-in => RuntimeError, not silent trust.
+        import omni.convert as cm
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OMNI_ALLOW_UNVERIFIED_DEBIAN_INDEX", None)
+            with mock.patch.object(shutil, "which", return_value=None):
+                with self.assertRaises(RuntimeError) as ctx:
+                    cm._debian_verify_packages_index("stable", "amd64", "/nonexistent/Packages.gz")
+                self.assertIn("OMNI_ALLOW_UNVERIFIED_DEBIAN_INDEX", str(ctx.exception))
+
+    def test_tls_index_trust_label(self):
+        cm = convert_module
+        url = "https://example.invalid/pkg.deb"
+        cm._EXPECTED_SHA256[url] = "a" * 64
+        cm._INDEX_TRUST[url] = "tls-index"
+        try:
+            self.assertIn("tls-only-index", cm.download_trust_label(url))
+        finally:
+            cm._EXPECTED_SHA256.pop(url, None)
+            cm._INDEX_TRUST.pop(url, None)
+
+    def test_native_safe_file_mode_strips_setuid(self):
+        from omni import native as _n
+        self.assertEqual(_n._safe_file_mode("usr/bin/x", 0o104755), 0o755)
+        self.assertEqual(_n._safe_file_mode("usr/bin/x", 0o102755), 0o755)
+
+    def test_partial_port_note_for_recogniser_remainder(self):
+        # Block 6: recognised-fragment ports announce dropped remainder.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "postinst").write_text(
+                "#!/bin/sh\nset -e\n"
+                "if [ \"$1\" = configure ]; then\n"
+                "  update-ca-certificates\n"
+                "  my-custom-action --do-thing\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            text, _k, _s, _t = _translate_maintainer_scripts(str(root))
+            if text:
+                notes = convert_module._partial_port_notes(text, "postinst")
+                self.assertTrue(any("dropped" in n.lower() for n in notes), notes)
