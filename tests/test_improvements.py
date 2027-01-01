@@ -257,7 +257,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             return types.SimpleNamespace(returncode=0)
 
         buf = io.StringIO()
-        with mock.patch("omni.cli._source_checkout", return_value="/fake/repo"), mock.patch(
+        with mock.patch("omni.cli._is_omnios_system_install", return_value=False), mock.patch("omni.cli._checkout_dirty_files", return_value=[]), mock.patch("omni.cli._source_checkout", return_value="/fake/repo"), mock.patch(
             "omni.cli._pipx_manages_omnipkg", return_value=False
         ), mock.patch("omni.cli.subprocess.run", side_effect=fake_run), contextlib.redirect_stdout(
             buf
@@ -312,35 +312,40 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("up to date", buf.getvalue())
 
-    def test_self_update_falls_back_to_github_main(self):
-        # (guard mocked off below via _is_omnios_system_install)
-        calls = []
-
+    def test_self_update_refuses_without_verified_release(self):
+        # Block 4: no release wheel -> refuse, never fall back to unpinned
+        # git+https@main installs. _remote_main_version is diagnostics only.
         def fake_run(cmd, **_kwargs):
-            calls.append(cmd)
-            return types.SimpleNamespace(returncode=0)
+            raise AssertionError(f"must not run installer command: {cmd}")
 
-        buf = io.StringIO()
+        out = io.StringIO()
+        err = io.StringIO()
         with mock.patch("omni.cli._is_omnios_system_install", return_value=False), mock.patch("omni.cli._source_checkout", return_value=None), mock.patch(
             "omni.cli._pipx_manages_omnipkg", return_value=True
         ), mock.patch(
-            "omni.cli._latest_github_release",
-            return_value=("0.0.1", "https://github.com/x/old.whl", "c" * 64),
+            "omni.cli._latest_github_release", return_value=None,
         ), mock.patch("omni.cli._remote_main_version", return_value="99.0.0"), mock.patch(
-            "omni.cli.shutil.which", return_value="/usr/bin/git"
-        ), mock.patch(
             "omni.cli.subprocess.run", side_effect=fake_run
-        ), contextlib.redirect_stdout(
-            buf
-        ):
+        ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cmd_self_update(types.SimpleNamespace())
-        self.assertEqual(rc, 0)
-        self.assertEqual(
-            calls,
-            [["pipx", "install",
-              "git+https://github.com/ArchMagikXIII/OmniPM.git@main", "--force"]],
-        )
-        self.assertIn("Updating from main", buf.getvalue())
+        self.assertEqual(rc, 1)
+        self.assertIn("refusing unverified self-update", err.getvalue())
+
+    def test_self_update_dirty_checkout_refused(self):
+        # Block 4: dirty checkout must be refused before any git pull.
+        def fake_run(cmd, **_kwargs):
+            raise AssertionError(f"must not run before dirty check passes: {cmd}")
+
+        err = io.StringIO()
+        with mock.patch("omni.cli._is_omnios_system_install", return_value=False), mock.patch(
+            "omni.cli._source_checkout", return_value="/fake/repo",
+        ), mock.patch(
+            "omni.cli._checkout_dirty_files", return_value=["omni/cli.py"],
+        ), mock.patch("omni.cli.subprocess.run", side_effect=fake_run), contextlib.redirect_stderr(err):
+            rc = cmd_self_update(types.SimpleNamespace())
+        self.assertEqual(rc, 1)
+        self.assertIn("uncommitted changes", err.getvalue())
+        self.assertIn("omni/cli.py", err.getvalue())
 
     def test_remote_main_version_parsing(self):
         with mock.patch(
@@ -402,7 +407,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             return types.SimpleNamespace(returncode=0)
 
         buf = io.StringIO()
-        with mock.patch("omni.cli._source_checkout", return_value="/fake/repo"), mock.patch(
+        with mock.patch("omni.cli._is_omnios_system_install", return_value=False), mock.patch("omni.cli._checkout_dirty_files", return_value=[]), mock.patch("omni.cli._source_checkout", return_value="/fake/repo"), mock.patch(
             "omni.cli._pipx_manages_omnipkg", return_value=True
         ), mock.patch(
             "omni.cli._pipx_editable_repo", return_value="/fake/repo"
@@ -425,7 +430,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             return types.SimpleNamespace(returncode=next(returncodes))
 
         buf = io.StringIO()
-        with mock.patch("omni.cli._source_checkout", return_value="/fake/repo"), mock.patch(
+        with mock.patch("omni.cli._is_omnios_system_install", return_value=False), mock.patch("omni.cli._checkout_dirty_files", return_value=[]), mock.patch("omni.cli._source_checkout", return_value="/fake/repo"), mock.patch(
             "omni.cli._pipx_manages_omnipkg", return_value=True
         ), mock.patch(
             "omni.cli._pipx_editable_repo", return_value=None
@@ -450,9 +455,18 @@ class TestCliSafetyAndParsing(unittest.TestCase):
             (dest / "__init__.py").write_text("old", encoding="utf-8")
             calls = []
 
+            real_run = cli_module.subprocess.run
+
             def fake_run(cmd, **_kwargs):
+                # Really perform cp/mv/rm so the staged digest verifiably
+                # matches the checkout (Block 4 atomic swap); chown/chmod
+                # are no-ops in the test (not root-owned environment).
+                real_cmd = list(cmd)
+                if real_cmd and real_cmd[0] in ("chown", "chmod"):
+                    calls.append(cmd)
+                    return types.SimpleNamespace(returncode=0)
                 calls.append(cmd)
-                return types.SimpleNamespace(returncode=0)
+                return real_run(cmd, check=False)
 
             buf = io.StringIO()
             with mock.patch("omni.cli.os.geteuid", return_value=0), mock.patch(
@@ -462,8 +476,15 @@ class TestCliSafetyAndParsing(unittest.TestCase):
                     str(repo), dests=[str(dest)]
                 )
             self.assertEqual(rc, 0)
-            self.assertEqual(calls[0], ["rm", "-rf", str(dest)])
-            self.assertEqual(calls[1], ["cp", "-a", str(src), str(dest)])
+            self.assertEqual(calls[0], ["cp", "-a", str(src), calls[0][3]])
+            self.assertTrue(calls[0][3].startswith(str(dest) + ".omni-new-"))
+            kinds = [c[0] for c in calls]
+            self.assertEqual(kinds, ["cp", "chown", "chmod", "mv", "mv", "rm"])
+            self.assertEqual(calls[3], ["mv", str(dest), calls[3][2]])
+            self.assertTrue(calls[3][2].startswith(str(dest) + ".omni-old-"))
+            self.assertEqual(calls[4], ["mv", calls[0][3], str(dest)])
+            self.assertEqual(calls[5], ["rm", "-rf", calls[3][2]])
+            self.assertEqual((dest / "__init__.py").read_text(encoding="utf-8"), "new")
             self.assertIn("Updating system-wide omni copy", buf.getvalue())
 
             # Up-to-date copies do not invoke sudo or copy commands.

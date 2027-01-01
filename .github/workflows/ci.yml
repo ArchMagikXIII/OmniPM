@@ -33,8 +33,25 @@ jobs:
           fi
       - name: CLI smoke test
         run: python -m omni --help
+      - name: Version sync (pyproject must match omni.__version__)
+        run: |
+          python - <<PYEOF
+          import pathlib, re, sys
+          init_v = re.search(r'__version__\s*=\s*"([^"]+)"', pathlib.Path("omni/__init__.py").read_text()).group(1)
+          proj_v = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("pyproject.toml").read_text(), re.M).group(1)
+          print(f"pyproject={proj_v} __init__={init_v}")
+          sys.exit(0 if proj_v == init_v else 1)
+          PYEOF
       - name: Build wheel (verifies packaged data)
-        run: python -m pip wheel . --no-deps -w dist
+        run: |
+          python -m pip wheel . --no-deps -w dist
+          python - <<PYEOF
+          import glob, zipfile, re
+          whl = sorted(glob.glob("dist/*.whl"))[-1]
+          meta = zipfile.ZipFile(whl).read([n for n in zipfile.ZipFile(whl).namelist() if n.endswith("METADATA")][0]).decode()
+          print("wheel:", whl)
+          assert re.search(r"^Version: ", meta, re.M), "no Version in wheel METADATA"
+          PYEOF
 
   lint:
     runs-on: ubuntu-latest

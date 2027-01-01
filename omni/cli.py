@@ -2114,8 +2114,13 @@ _SELF_UPDATE_REPO = "ArchMagikXIII/OmniPM"
 _MAX_RELEASE_WHEEL_BYTES = 2 * 1024 * 1024 * 1024
 
 
+def _env_truthy(name: str) -> bool:
+    """True when env *name* is a truthy value (1/true/yes/on)."""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _remote_main_version() -> Optional[str]:
-    """__version__ published on the GitHub main branch, or None."""
+    """__version__ on GitHub main (diagnostics only; never an install source)."""
     url = (
         f"https://raw.githubusercontent.com/{_SELF_UPDATE_REPO}/main/omni/__init__.py"
     )
@@ -2267,6 +2272,20 @@ def _system_omni_copy_dirs(repo: str) -> List[str]:
     return sorted(found)
 
 
+def _checkout_dirty_files(repo: str) -> List[str]:
+    """Uncommitted paths in *repo* (empty when clean or not a git tree)."""
+    try:
+        p = subprocess.run(
+            ["git", "-C", repo, "status", "--porcelain"],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if p.returncode != 0:
+        return []
+    return [ln[3:] for ln in (p.stdout or "").splitlines() if len(ln) > 3]
+
+
 def _sync_system_omni_copy(
     repo: str, dests: Optional[Sequence[str]] = None
 ) -> int:
@@ -2299,11 +2318,15 @@ def _sync_system_omni_copy(
             failed = True
             continue
         print(f"[omni] Updating system-wide omni copy: {dest}")
+        # Atomic swap (audit Block 4): stage beside the target, verify the
+        # staged tree digest matches the checkout, then rename. The old
+        # copy survives until the new one is proven; never rm -rf first.
+        stage = dest + ".omni-new-" + str(os.getpid())
+        backup = dest + ".omni-old-" + str(os.getpid())
         commands = [
-            [*prefix, "rm", "-rf", dest],
-            [*prefix, "cp", "-a", src, dest],
-            [*prefix, "chown", "-R", "root:root", dest],
-            [*prefix, "chmod", "-R", "go-w", dest],
+            [*prefix, "cp", "-a", src, stage],
+            [*prefix, "chown", "-R", "root:root", stage],
+            [*prefix, "chmod", "-R", "go-w", stage],
         ]
         ok = True
         for cmd in commands:
@@ -2323,32 +2346,54 @@ def _sync_system_omni_copy(
                 )
                 ok = False
                 break
+        if ok:
+            # Verify staged content (root can read it; fall back to the
+            # cp/chown/chmod exit success when the digest cannot be read).
+            try:
+                if _tree_digest(stage) != src_digest:
+                    print(
+                        f"[omni] staged system copy {stage} does not match "
+                        "the checkout digest; aborting swap",
+                        file=sys.stderr,
+                    )
+                    ok = False
+            except OSError:
+                pass
+        if ok:
+            swap = [
+                [*prefix, "mv", dest, backup],
+                [*prefix, "mv", stage, dest],
+            ]
+            for cmd in swap:
+                try:
+                    p = subprocess.run(cmd, check=False, timeout=300)
+                except OSError as e:
+                    print(f"[omni] system copy swap failed: {e}", file=sys.stderr)
+                    ok = False
+                    break
+                if p.returncode != 0:
+                    print(
+                        f"[omni] system copy swap failed: {shlex.join(cmd)}",
+                        file=sys.stderr,
+                    )
+                    ok = False
+                    break
+            if ok:
+                subprocess.run([*prefix, "rm", "-rf", backup],
+                               check=False, timeout=300)
         if not ok:
             failed = True
+            # Clean staging; try to restore backup if the swap half-applied.
+            subprocess.run([*prefix, "rm", "-rf", stage], check=False, timeout=300)
+            try:
+                if os.path.isdir(backup) and not os.path.isdir(dest):
+                    subprocess.run([*prefix, "mv", backup, dest],
+                                   check=False, timeout=300)
+            except OSError:
+                pass
         else:
             print(f"[omni] Updated system-wide omni copy: {dest}")
     return 1 if failed else 0
-
-
-def _install_from_github_main(version: str) -> int:
-    """Install the current GitHub main branch with pipx or pip."""
-    pipx_managed = _pipx_manages_omnipkg()
-    if shutil.which("git"):
-        target = f"git+https://github.com/{_SELF_UPDATE_REPO}.git@main"
-    else:
-        target = (
-            f"https://codeload.github.com/{_SELF_UPDATE_REPO}/tar.gz/refs/heads/main"
-        )
-    if pipx_managed:
-        p = _self_update_run(["pipx", "install", target, "--force"])
-    else:
-        p = _self_update_run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", target]
-        )
-    if p is None or p.returncode != 0:
-        return p.returncode if p is not None else 1
-    print(f"Omni updated to {version} (GitHub main).")
-    return 0
 
 
 def _latest_github_release() -> Optional[Tuple[str, str, str]]:
@@ -3270,6 +3315,17 @@ def cmd_self_update(args: argparse.Namespace) -> int:
         return _cmd_self_update_omnios(args)
     repo = _source_checkout()
     if repo is not None:
+        dirty = _checkout_dirty_files(repo)
+        if dirty:
+            lines = "\n  ".join(dirty[:20])
+            print(
+                "[omni] refusing self-update: checkout has uncommitted changes:\n  "
+                + lines
+                + "\nCommit or stash them first; `omni self-update` never "
+                "installs a dirty checkout into the system copy.",
+                file=sys.stderr,
+            )
+            return 1
         print("[omni] Updating source repo (git pull)...")
         p = _self_update_run(["git", "-C", repo, "pull", "--ff-only"], timeout=300, env=_git_pull_env(repo))
         if p is None or p.returncode != 0:
@@ -3311,19 +3367,25 @@ def cmd_self_update(args: argparse.Namespace) -> int:
 
     latest = _latest_github_release()
     version, wheel_url, wheel_sha = latest if latest else (None, None, None)
-    if latest is None or not _is_newer_version(version or "", __version__):
-        # The release channel can lag behind the repository; fall back to the
-        # main branch so an installed copy can still update from GitHub.
-        main_version = _remote_main_version()
-        if main_version and _is_newer_version(main_version, __version__):
+    if latest is None:
+        # No verified release wheel: refuse rather than install unpinned
+        # branch code (audit Block 4). The signed-release channel is the
+        # only self-update source for non-checkout installs.
+        if _env_truthy("OMNI_SELF_UPDATE_ALLOW_UNPINNED"):
             print(
-                f"[omni] Release channel has {version or 'no release'}; "
-                f"GitHub main has {main_version}. Updating from main..."
+                "[omni] no verified GitHub release; OMNI_SELF_UPDATE_ALLOW_"
+                "UNPINNED is set but main-branch installs are no longer "
+                "supported — publish a signed release wheel instead.",
+                file=sys.stderr,
             )
-            return _install_from_github_main(main_version)
-        if latest is None and main_version is None:
-            print("Could not check for the latest Omni release on GitHub.")
-            return 1
+        else:
+            print(
+                "Could not check for the latest Omni release on GitHub; "
+                "refusing unverified self-update.",
+                file=sys.stderr,
+            )
+        return 1
+    if not _is_newer_version(version or "", __version__):
         print(f"Omni is up to date ({__version__}).")
         return 0
     if not wheel_sha:
