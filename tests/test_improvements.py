@@ -822,6 +822,15 @@ class AURHelpersTests(unittest.TestCase):
         self.assertIn("differs from the reviewed PKGBUILD", buf.getvalue())
         self.assertFalse(any(c[0] == "makepkg" for c in calls))
 
+    def test_aur_package_runs_from_srcdir(self):
+        # cliamp regression: package() does `cd "${pkgname}-${pkgver}"`
+        # relative to $srcdir (makepkg semantics). Our driver ran from
+        # the clone dir -> "cd: cliamp-3.1.0: No such file".
+        text = (pathlib.Path(__file__).resolve().parents[1] / "omni" / "cli.py").read_text(encoding="utf-8")
+        self.assertIn('cd {srcdir}', text)
+        self.assertIn("$startdir", text)
+        self.assertIn("/PKGBUILD", text)
+
     def test_aur_native_autoinstalls_build_prereqs(self):
         # cliamp regression: native AUR build needs flac.pc/libmpg123.pc
         # (runtime depends with -dev files). The builder must resolve
@@ -832,7 +841,8 @@ class AURHelpersTests(unittest.TestCase):
         self.assertIn("Installing build prerequisites", text)
         self.assertIn("fetch_arch_package_by_name", text)
         self.assertIn("convert_to_omnios", text)
-        self.assertIn("_omnios_install_local_files_command([str(_res.target_package)]", text)
+        self.assertIn("list(_dep_pkgs)", text)
+        self.assertIn("_omnios_install_local_files_command(list(_dep_pkgs)", text)
 
     def test_aur_source_rename_syntax(self):
         # makepkg: "cliamp-3.1.0.tar.gz::https://..." must download the

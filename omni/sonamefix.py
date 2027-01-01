@@ -410,6 +410,24 @@ _OPTIONAL_PLUGIN_SONAMES = {
     "libpq.so.5", "libsqlite3.so.0",
 }
 
+# Optional output backends of converted libraries (mpg123 ships
+# output_jack/output_sdl/output_oss plugins loaded on demand by audio
+# backend selection). Their deps (libjack/libSDL2/libcelt) cascade:
+# jack -> celt + db-5.3 + samplerate. Installing all of JACK just so
+# an optional mpg123 output plugin resolves is wrong -- cliamp uses
+# alsa-lib/ffmpeg, not mpg123's jack output. Treat these sonames as
+# optional so repair/skew skip them (same class as sqldrivers).
+_OPTIONAL_PLUGIN_SONAMES.update({
+    "libjack.so.0", "libjackserver.so.0", "libcelt0.so.2",
+    "libSDL2-2.0.so.0", "libSDL-1.2.so.0", "libopus.so.0",
+    "libsamplerate.so.0", "libdb-5.3.so",
+})
+
+_OPTIONAL_PLUGIN_PATH_HINTS = (
+    "sqldrivers", "output_jack", "output_sdl", "output_oss",
+    "output_pulse", "/mpg123/output_",
+)
+
 
 _SONAME_PROVIDER_MAP = {
     "libva-drm": "libva",
@@ -977,7 +995,7 @@ def verify_and_repair_package(
         # Symlinked launchers (/usr/bin/fdm -> /opt/.../fdm) were
         # skew-checked via their link dir, missing $ORIGIN/lib RUNPATH
         # resolution -- elf_targets_from_paths resolves symlinks.
-        skew_files = [f for f in skew_files if "sqldrivers" not in str(f)]
+        skew_files = [f for f in skew_files if not any(h in str(f) for h in _OPTIONAL_PLUGIN_PATH_HINTS)]
         for _w in symbol_skew_warnings(skew_files, root, provided=local_names):
             log(_w)
     except Exception:

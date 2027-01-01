@@ -410,7 +410,20 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
                             _res = _c2o(str(_srcpath), out_dir=_dl)
                             if _res.ok and _res.target_package:
                                 print(f"[omni] Installing {_w} (converted from Arch) for {base}...")
-                                if _omnios_install_local_files_command([str(_res.target_package)], root="/", force=False) == 0:
+                                # Convert the package's OWN missing deps
+                                # too (yt-dlp -> yt-dlp-ejs -> deno):
+                                # installing it bare fails resolution.
+                                _dep_pkgs = []
+                                try:
+                                    from .cli import _prepare_omnios_converted_deps as _prep
+                                except Exception:
+                                    _prep = None
+                                if _prep is not None:
+                                    try:
+                                        _dep_pkgs, _miss = _prep(str(_res.target_package), out_dir=_dl, root=_P("/"))
+                                    except Exception:
+                                        _dep_pkgs = []
+                                if _omnios_install_local_files_command(list(_dep_pkgs) + [str(_res.target_package)], root="/", force=False) == 0:
                                     continue
                                 print(f"[omni] Note: converted {_w} installed but rc!=0; continuing.")
                             else:
@@ -511,9 +524,15 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
         pkg_env = dict(env)
         pkg_env.update({"pkgdir": pkgdir, "pkgname": name})
         fn = f"package_{name}"
+        # makepkg runs package() from $srcdir; PKGBUILDs do relative
+        # `cd "${pkgname}-${pkgver}"` at function start. Our driver
+        # runs from the clone dir, so cd to $srcdir first (cliamp
+        # regression: "cd: cliamp-3.1.0: No such file or directory"
+        # even though build() had succeeded in $srcdir).
         script = (
             "set -e\n"
-            "source ./PKGBUILD\n"
+            f"cd {srcdir}\n"
+            'source "$startdir"/PKGBUILD\n'
             f"pkgname={name}\n"
             f"pkgdir={pkgdir}\n"
             f"srcdir={srcdir}\n"
@@ -527,7 +546,8 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
             print(f"AUR package() failed for {name} (exit {r.returncode}).")
             return r.returncode or 1
         dep_script = (
-            "source ./PKGBUILD\n"
+            f"cd {srcdir}\n"
+            'source "$startdir"/PKGBUILD\n'
             f"pkgname={name}\n"
             f"fn=package_{name}\n"
             "declare -F $fn >/dev/null && $fn >/dev/null 2>&1 || true\n"
