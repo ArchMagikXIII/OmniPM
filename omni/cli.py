@@ -5939,7 +5939,9 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     "install the converted package on the matching system."
                 )
                 return 1
-            tool, install_cmd = _converted_install_command(target, out.target_package, yes=yes)
+            tool, install_cmd = _converted_install_command(
+                target, out.target_package, yes=bool(getattr(args, "yes", False))
+            )
             if shutil.which(tool) is None:
                 print(
                     f"Note: {tool} not found on this host; install the converted package "

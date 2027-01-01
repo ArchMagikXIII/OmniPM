@@ -1225,16 +1225,18 @@ class ToolchainVersionTests(unittest.TestCase):
                 return 0, "", ""
             return 0, "", ""
 
-        cargo_bin = os.path.join(os.path.expanduser("~"), ".cargo", "bin")
-        with (
-            mock.patch.object(bridge_module, "_which", side_effect=fake_which),
-            mock.patch.object(bridge_module, "_run", side_effect=fake_run),
-            mock.patch.object(bridge_module, "_detect_manager", return_value=None),
-            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "OMNI_ALLOW_RUSTUP_INSTALL": "1"}),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            ok, msg = bridge_module._ensure_tool("cargo")
-            self.assertIn(cargo_bin, os.environ["PATH"].split(os.pathsep))
+        with tempfile.TemporaryDirectory() as td:
+            cargo_bin = os.path.join(td, ".cargo", "bin")
+            with (
+                mock.patch.object(bridge_module, "_which", side_effect=fake_which),
+                mock.patch.object(bridge_module, "_run", side_effect=fake_run),
+                mock.patch.object(bridge_module, "_detect_manager", return_value=None),
+                mock.patch.object(bridge_module, "_cargo_bin_dir", return_value=cargo_bin),
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "OMNI_ALLOW_RUSTUP_INSTALL": "1"}),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                ok, msg = bridge_module._ensure_tool("cargo")
+                self.assertIn(cargo_bin, os.environ["PATH"].split(os.pathsep))
         self.assertTrue(ok)
         self.assertIn("1.101", msg)
         self.assertTrue(
