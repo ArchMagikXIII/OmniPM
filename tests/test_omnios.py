@@ -2171,6 +2171,79 @@ class TestBlock1CacheTamper(unittest.TestCase):
                 result = omnios._fetch_repo(self.root, url, refresh=False)
         self.assertEqual(Path(result), cache)
 
+    def test_verify_cached_repo_heals_unbound_meta(self):
+        # Half-updated cache: signed index valid, .meta.json still bound
+        # to the previous index. Verification must heal the binding
+        # from hash-verified files instead of rejecting the cache
+        # forever (live self-update failure, gen 24 -> 25).
+        seeded = self._signed_index_test()
+        if seeded is None:
+            self.skipTest("openssl required")
+        url, cache, pkg, _priv = seeded
+        meta_path = cache / omnios._META_NAME
+        payload = json.loads(meta_path.read_text())
+        payload["index_sha256"] = "0" * 64
+        meta_path.write_text(json.dumps(payload))
+        omnios._INDEX_META_CACHE.clear()
+        ok, reason = omnios._verify_cached_repo(self.root, cache, url)
+        self.assertTrue(ok, reason)
+        healed = omnios._load_repo_meta(cache)
+        self.assertTrue(omnios._meta_bound_to_index(cache, healed))
+
+    def test_refresh_eager_path_binds_meta_to_new_index(self):
+        # Refresh to a new signed index whose new package is not yet
+        # cached (eager path): after the run, .meta.json must be bound
+        # to the NEW index and the cache must verify.
+        seeded = self._signed_index_test()
+        if seeded is None:
+            self.skipTest("openssl required")
+        url, cache, _pkg1, priv = seeded
+        dl = self.tmp / "dl"
+        dl.mkdir()
+        pkg2 = _make_pkg(dl, "app", "2.0", files={"usr/bin/app": b"v2"})
+        payload2 = pkg2.read_bytes()
+        idx2 = (omnios._sha256_file(pkg2) + "  app-2.0.omni\n").encode()
+        idx_file = self.tmp / "idx2.txt"
+        idx_file.write_bytes(idx2)
+        sig_file = self.tmp / "idx2.sig"
+        subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(priv),
+                            "-out", str(sig_file), str(idx_file)],
+                       check=True, capture_output=True)
+        sig2 = sig_file.read_bytes()
+
+        class FakeResp:
+            def __init__(self, data):
+                self._buf = io.BytesIO(data)
+            def read(self, size=-1):
+                return self._buf.read(size)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            u = getattr(req, "full_url", str(req))
+            if u.endswith("/index.txt"):
+                return FakeResp(idx2)
+            if u.endswith("/index.txt.sig"):
+                return FakeResp(sig2)
+            if u.endswith("/app-2.0.omni"):
+                return FakeResp(payload2)
+            raise FileNotFoundError(u)
+
+        with mock.patch.dict(os.environ, {"OMNI_DOWNLOAD_JOBS": "1"}), \
+                mock.patch.object(omnios.urllib.request, "urlopen",
+                                  side_effect=fake_urlopen):
+            with contextlib.redirect_stderr(io.StringIO()):
+                got = omnios._fetch_repo(self.root, url, refresh=True)
+        self.assertIsNotNone(got)
+        self.assertTrue((cache / "app-2.0.omni").is_file())
+        omnios._INDEX_META_CACHE.clear()
+        ok, reason = omnios._verify_cached_repo(self.root, cache, url)
+        self.assertTrue(ok, reason)
+        meta = omnios._load_repo_meta(cache)
+        self.assertTrue(meta and omnios._meta_bound_to_index(cache, meta))
+
     def test_materialize_tampered_lazy_file_redownloads(self):
         # Tampered lazy payload with repo_url: must be refetched, not trusted.
         cache = self.tmp / "cache"

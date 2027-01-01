@@ -1133,29 +1133,32 @@ def _verify_repo_index(
     with tempfile.TemporaryDirectory(prefix="omni-sig-") as td:
         idx_path = Path(td) / "index.txt"
         idx_path.write_bytes(index_bytes)
-        saw_sig = False
         sig_names = list(_SIG_NAMES)
         if prefer and prefer in sig_names:
             # Try the flavour this repo used last time first, so a sync does not
             # spend a round trip on every other flavour's 404.
             sig_names.remove(prefer)
             sig_names.insert(0, prefer)
-        for sig_name in sig_names:
-            try:
-                req = urllib.request.Request(
-                    f"{base_url}/{sig_name}", headers={"User-Agent": "OmniPM"}
-                )
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    sig_bytes = _read_limited(r, _MAX_INDEX_BYTES, sig_name)
-            except Exception:
-                continue
-            saw_sig = True
-            sig_path = Path(td) / sig_name
-            sig_path.write_bytes(sig_bytes)
-            if _verify_sig_with_keys(idx_path, sig_path, sig_name, keys):
-                return True, f"verified ({sig_name})", sig_name, sig_bytes
-        if not saw_sig:
-            return False, "missing detached signature for index.txt", None, None
+        for _attempt in range(2):
+            saw_sig = False
+            for sig_name in sig_names:
+                try:
+                    req = urllib.request.Request(
+                        f"{base_url}/{sig_name}", headers={"User-Agent": "OmniPM"}
+                    )
+                    with urllib.request.urlopen(req, timeout=15) as r:
+                        sig_bytes = _read_limited(r, _MAX_INDEX_BYTES, sig_name)
+                except Exception:
+                    continue
+                saw_sig = True
+                sig_path = Path(td) / sig_name
+                sig_path.write_bytes(sig_bytes)
+                if _verify_sig_with_keys(idx_path, sig_path, sig_name, keys):
+                    return True, f"verified ({sig_name})", sig_name, sig_bytes
+            if not saw_sig:
+                return False, "missing detached signature for index.txt", None, None
+            # Signature bytes arrived but did not verify: retry once
+            # (truncated fetch / racing publish) before refusing.
         return False, "signature verification failed for index.txt", None, None
 
 
@@ -1362,7 +1365,25 @@ def _verify_cached_repo(root: Path, cache: Path, url: str) -> Tuple[bool, str]:
     pkgs = sorted(cache.glob("*.omni"))
     meta = _load_repo_meta(cache)
     if meta and not _meta_bound_to_index(cache, meta):
-        return False, "cached metadata is not bound to the signed index"
+        # The signed index itself verified above, but the saved metadata
+        # belongs to a previous index (half-updated cache). Rebuild it
+        # from cache files whose digests match THIS signed index; when
+        # the rebuild covers every listed package, persist the healed
+        # metadata. A partial (lazy) rebuild cannot rebind, so drop the
+        # stale metadata instead: consumers ignore unbound metadata, and
+        # every cached package is still digest-checked below.
+        try:
+            rebuilt = _build_meta_from_cache(cache, url, dict(expected))
+        except Exception:
+            rebuilt = {}
+        if rebuilt and all(base in rebuilt for base in expected):
+            try:
+                _save_repo_meta(cache, rebuilt, url)
+                meta = _load_repo_meta(cache)
+            except OSError:
+                meta = None
+        else:
+            meta = None
     meta_pkgs = dict(meta.get("packages") or {}) if meta else {}
     if not pkgs and expected and not meta_pkgs:
         return False, "cached repo has no packages"
@@ -1679,6 +1700,21 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                 "or set OMNI_ALLOW_UNSIGNED_REPOS=1 for an unsigned/local repo.",
                 file=sys.stderr,
             )
+            # One failed signature fetch (truncated download, racing
+            # publish) must not discard a cache that fully verifies
+            # against the trusted keys.
+            for cand_cache in candidates:
+                if not _cache_dir_safe(cand_cache):
+                    continue
+                ok, _reason = _verify_cached_repo(root, cand_cache, url)
+                if ok:
+                    print(
+                        f"omni: warning: refresh of {url} failed signature "
+                        "verification; using verified cached repo",
+                        file=sys.stderr,
+                    )
+                    _LAST_REPO_ERRORS.pop(url, None)
+                    return cand_cache
             return None
         parsed = _parse_index_lines(index_bytes.decode("utf-8", "replace"), url)
         missing_hashes = [base for base, sha in parsed if sha is None]
@@ -1789,6 +1825,24 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                         _record_repo_error(url, msg)
                         print(f"omni: refusing repo {url}: {msg}", file=sys.stderr)
                         return None
+            # Keep .meta.json bound to the NEW index. This path used to
+            # save only the index, leaving the previous generation's
+            # metadata in place, so _verify_cached_repo rejected the
+            # cache on every later read even though the signed index
+            # and all packages verified. Rebuild from the just-fetched
+            # digest-verified files when the fetched metadata is
+            # incomplete; an empty save clears stale metadata.
+            try:
+                if not index_meta or any(
+                        base not in index_meta for base, _sha in parsed):
+                    built = _build_meta_from_cache(
+                        cache, base_url,
+                        {b: (sha or "") for b, _fb, sha in listed})
+                    if built and all(base in built for base, _sha in parsed):
+                        index_meta = built
+                _save_repo_meta(cache, index_meta, base_url)
+            except OSError:
+                pass
             # Drop cached packages that the repo index no longer lists.
             keep = {dest.name for _base, dest, _sha in listed}
             if keep:
