@@ -2087,3 +2087,171 @@ class TestOmniOSDeepAuditFixes(unittest.TestCase):
         self.assertIn("lib", db)
         self.assertNotIn("appfail", db)
 
+
+
+class TestBlock1CacheTamper(unittest.TestCase):
+    """Block 1 (third-party audit): a tampered repo cache must never reach
+    the installer as verified."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.tmp = Path(self._td.name)
+        self.root = self.tmp / "root"
+        self.repo = self.tmp / "repo"
+        (self.root / "etc/omni").mkdir(parents=True)
+        self.repo.mkdir()
+        (self.root / "etc/omni/repos.conf").write_text(f"{self.repo}\n")
+
+    def _signed_index_test(self):
+        """Seed a *verified* cache (signed index + package + meta bound to
+        it). Returns (url, cache, pkg, priv) or None if openssl is absent."""
+        import hashlib
+        if not shutil.which("openssl"):
+            return None
+        key_dir = self.root / "etc/omni/keys"
+        key_dir.mkdir(parents=True, exist_ok=True)
+        priv = self.tmp / "repo-priv.pem"
+        pub = key_dir / "repo.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt",
+                            "rsa_keygen_bits:2048", "-out", str(priv)],
+                       check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+                       check=True, capture_output=True)
+        url = "https://example.invalid/block1"
+        cache = omnios._remote_cache_dirs(self.root, url)[0]
+        cache.mkdir(parents=True, exist_ok=True)
+        pkg = _make_pkg(cache, "app", "1.0", files={"usr/bin/app": b"good"})
+        digest = omnios._sha256_file(pkg)
+        index_bytes = f"{digest}  app-1.0.omni\n".encode()
+        idx = self.tmp / "idx.txt"
+        idx.write_bytes(index_bytes)
+        subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(priv),
+                            "-out", str(cache / ".index.txt.sig"), str(idx)],
+                       check=True, capture_output=True)
+        (cache / ".index.txt").write_bytes(index_bytes)
+        omnios._INDEX_META_CACHE.clear()
+        # Build meta the way _fetch_repo would (signed-SHA bound, built-meta path)
+        meta_pkgs = omnios._build_meta_from_cache(cache, url, {"app-1.0.omni": digest})
+        self.assertIn("app-1.0.omni", meta_pkgs)
+        omnios._save_repo_meta(cache, meta_pkgs, url)
+        return url, cache, pkg, priv
+
+    def test_stale_tampered_cache_not_served(self):
+        seeded = self._signed_index_test()
+        if seeded is None:
+            self.skipTest("openssl required")
+        url, cache, pkg, _priv = seeded
+        # Tamper payload + age the cache beyond the TTL.
+        pkg.write_bytes(b"tampered")
+        old = 10000000
+        for p in (cache, cache / ".index.txt", pkg):
+            os.utime(p, (old, old))
+        # Offline: _fetch_repo(refresh=False) must not hand back the tampered
+        # cache; no reachable network here either way.
+        def boom(req, timeout=None):
+            raise OSError("offline")
+        with mock.patch.object(omnios.urllib.request, "urlopen", side_effect=boom):
+            with contextlib.redirect_stderr(io.StringIO()):
+                result = omnios._fetch_repo(self.root, url, refresh=False)
+        self.assertIsNone(result)
+        self.assertIn(url, omnios.last_repo_errors())
+
+    def test_stale_verified_cache_served(self):
+        seeded = self._signed_index_test()
+        if seeded is None:
+            self.skipTest("openssl required")
+        url, cache, pkg, _priv = seeded
+        old = 10000000
+        for p in (cache, cache / ".index.txt", pkg):
+            os.utime(p, (old, old))
+        def boom(req, timeout=None):
+            raise OSError("offline")
+        with mock.patch.object(omnios.urllib.request, "urlopen", side_effect=boom):
+            with contextlib.redirect_stderr(io.StringIO()):
+                result = omnios._fetch_repo(self.root, url, refresh=False)
+        self.assertEqual(Path(result), cache)
+
+    def test_materialize_tampered_lazy_file_redownloads(self):
+        # Tampered lazy payload with repo_url: must be refetched, not trusted.
+        cache = self.tmp / "cache"
+        cache.mkdir()
+        pkg = _make_pkg(cache, "app", "1.0", files={"usr/bin/app": b"good"})
+        good = pkg.read_bytes()
+        want = omnios._sha256_file(pkg)
+        pkg.write_bytes(b"tampered")
+        plan = [{"lazy": True, "file": str(pkg), "sha256": want,
+                 "repo_url": "https://example.invalid/r", "pkgname": "app", "pkgver": "1.0"}]
+        downloads = []
+        def fake_download(base_url, items):
+            for _name, dest, _sha, _h in items:
+                downloads.append(dest)
+                dest.write_bytes(good)
+            return []
+        with mock.patch.object(omnios, "_download_packages", side_effect=fake_download):
+            self.assertEqual(omnios._materialize_plan(plan, self.root), 0)
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual(pkg.read_bytes(), good)
+
+    def test_materialize_tampered_lazy_without_url_fails(self):
+        cache = self.tmp / "cache2"
+        cache.mkdir()
+        pkg = _make_pkg(cache, "app", "1.0", files={"usr/bin/app": b"good"})
+        want = omnios._sha256_file(pkg)
+        pkg.write_bytes(b"tampered")
+        plan = [{"lazy": True, "file": str(pkg), "sha256": want,
+                 "pkgname": "app", "pkgver": "1.0"}]
+        self.assertEqual(omnios._materialize_plan(plan, self.root), 1)
+
+    def test_built_meta_sha_mismatch_rejected(self):
+        # Attacker writes meta with bogus sha/deps, valid index_sha256 binding.
+        cache = self.tmp / "cache3"
+        cache.mkdir()
+        pkg = _make_pkg(cache, "app", "1.0", files={"usr/bin/app": b"good"})
+        digest = omnios._sha256_file(pkg)
+        (cache / ".index.txt").write_text(f"{digest}  app-1.0.omni\n")
+        omnios._INDEX_META_CACHE.clear()
+        idx_sha = omnios._meta_index_sha256(cache)
+        self.assertTrue(idx_sha)
+        evil_meta = {"url": "https://example.invalid/x", "index_sha256": idx_sha,
+                     "packages": {"app-1.0.omni": {
+                         "file": "app-1.0.omni", "pkgname": "app", "pkgver": "1.0",
+                         "depends": ["evil-dep"], "provides": [],
+                         "description": "", "sha256": "0" * 64}}}
+        self.assertFalse(omnios._meta_bound_to_index(cache, evil_meta))
+        # Correct digest binds.
+        good_meta = {"url": "https://example.invalid/x", "index_sha256": idx_sha,
+                     "packages": {"app-1.0.omni": {
+                         "file": "app-1.0.omni", "pkgname": "app", "pkgver": "1.0",
+                         "depends": [], "provides": [],
+                         "description": "", "sha256": digest}}}
+        self.assertTrue(omnios._meta_bound_to_index(cache, good_meta))
+
+    def test_build_meta_from_cache_skips_substituted_file(self):
+        cache = self.tmp / "cache4"
+        cache.mkdir()
+        pkg = _make_pkg(cache, "app", "1.0", depends=["legit"],
+                        files={"usr/bin/app": b"good"})
+        digest = omnios._sha256_file(pkg)
+        # Substitute same name/version with evil deps.
+        _make_pkg(cache, "app", "1.0", depends=["evil-dep"],
+                  files={"usr/bin/app": b"evil"})
+        built = omnios._build_meta_from_cache(cache, "https://x", {"app-1.0.omni": digest})
+        self.assertNotIn("app-1.0.omni", built)
+
+    def test_symlinked_cache_dir_refused(self):
+        url = "https://example.invalid/linked"
+        candidates = omnios._remote_cache_dirs(self.root, url)
+        target = self.tmp / "elsewhere"
+        target.mkdir()
+        # First candidate's parent chain via symlink at the cache dir itself.
+        cache = candidates[0]
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        link = cache
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(target, target_is_directory=True)
+        self.assertFalse(omnios._cache_dir_safe(cache))
+        self.assertIsNone(omnios._existing_remote_cache(self.root, url))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(omnios._fetch_repo(self.root, url, refresh=False))

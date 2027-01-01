@@ -508,6 +508,28 @@ def _remote_cache_dirs(root: Path, url: str) -> List[Path]:
     return dirs
 
 
+def _cache_dir_safe(cache: Path) -> bool:
+    """True when no existing component of the cache path is a symlink.
+
+    A pre-planted symlink under a root-writable base (e.g. the system
+    cache dir) would let root write `.part` downloads and metadata into
+    an attacker-chosen directory. Refuse symlinked components outright.
+    Missing components are fine (they will be created by us).
+    """
+    probe = Path(cache)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    chain = []
+    p = Path(cache)
+    parts = list(reversed(list(p.parents))) + [p]
+    for comp in parts:
+        if comp.exists() or comp.is_symlink():
+            if comp.is_symlink():
+                return False
+        chain.append(comp)
+    return True
+
+
 def _cache_has_readable_pkg(cache: Path) -> bool:
     """True when the cache dir has at least one .omni file this user can read."""
     if not cache.is_dir():
@@ -519,7 +541,7 @@ def _cache_has_readable_pkg(cache: Path) -> bool:
 
 
 def _existing_remote_cache(root: Path, url: str) -> Optional[Path]:
-    candidates = _remote_cache_dirs(root, url)
+    candidates = [c for c in _remote_cache_dirs(root, url) if _cache_dir_safe(c)]
     for cache in candidates:
         if _cache_has_readable_pkg(cache):
             return cache
@@ -1164,8 +1186,26 @@ def _meta_bound_to_index(cache: Path, meta: Optional[Dict[str, object]]) -> bool
             if not isinstance(other, dict) or other != entry:
                 return False
         return True
-    # Cache-built metadata (signed index without JSON lines) is bound by
-    # the index digest stored at save time; accept it as-is.
+    # Cache-built metadata (signed index without JSON lines): still bind
+    # every entry's sha256 to the signed index's inline digest. The index
+    # digest alone proves only that *some* metadata was saved; the inline
+    # SHAs are what enumerate exactly which packages may be trusted.
+    try:
+        index_text = (Path(cache) / ".index.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    want = {}
+    for base, sha in _parse_index_lines(index_text, ""):
+        if sha is None:
+            return False
+        want[base] = sha.lower()
+    stored = meta.get("packages")
+    if not isinstance(stored, dict) or set(stored) != set(want):
+        return False
+    for fname, wsha in want.items():
+        entry = stored.get(fname)
+        if not isinstance(entry, dict) or str(entry.get("sha256") or "").lower() != wsha:
+            return False
     return True
 
 
@@ -1390,15 +1430,32 @@ def _revalidate_repo_background(root: Path, url: str) -> None:
         pass
 
 
-def _build_meta_from_cache(cache: Path, url: str) -> Dict[str, Dict[str, object]]:
+def _build_meta_from_cache(cache: Path, url: str,
+                           expected_shas: Optional[Dict[str, str]] = None) -> Dict[str, Dict[str, object]]:
     """Build lazy metadata from .omni files already in the cache.
 
     Used when the signed index carries no JSON metadata lines: read each
     cached package's .PKGINFO (pkginfo cache makes repeats cheap) so the
     repo can switch to lazy mode and download only what an install needs.
+
+    Trust rule: only files whose strong SHA256 matches the signed index
+    line may contribute metadata, and the stored sha256 is the signed one.
+    A substituted same-name/version file therefore cannot launder its
+    metadata (deps!) or its digest into the lazy catalog.
     """
     meta: Dict[str, Dict[str, object]] = {}
     for pkg in sorted(cache.glob("*.omni")):
+        want = (expected_shas or {}).get(pkg.name, "")
+        if want:
+            try:
+                if _sha256_file(pkg) != want.lower():
+                    continue
+            except OSError:
+                continue
+        elif expected_shas is not None:
+            # Caller supplied the signed catalog; a file not in it (or
+            # without an inline SHA) must not contribute trust.
+            continue
         info = read_pkginfo(pkg)
         if not info or not info.get("pkgname"):
             continue
@@ -1409,7 +1466,7 @@ def _build_meta_from_cache(cache: Path, url: str) -> Dict[str, Dict[str, object]
             "depends": [str(d) for d in (info.get("depends") or [])],
             "provides": [str(d) for d in (info.get("provides") or [])],
             "description": str(info.get("description") or ""),
-            "sha256": _cached_sha256(pkg),
+            "sha256": want.lower() if want else _sha256_file(pkg),
         }
         if info.get("arch"):
             entry["arch"] = info["arch"]
@@ -1431,6 +1488,9 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
     if not refresh:
         ttl = _remote_cache_ttl()
         for cache in candidates:
+            if not _cache_dir_safe(cache):
+                _record_repo_error(url, f"refusing symlinked repo cache: {cache}")
+                continue
             if not cache.is_dir():
                 continue
             has_pkgs = _cache_has_readable_pkg(cache)
@@ -1455,25 +1515,45 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
                     _LAST_REPO_ERRORS.pop(url, None)
                     return cache
             else:
-                # Stale but present: serve now, revalidate in background
-                # so the next command sees fresh metadata.
-                if url not in _REPO_REVALIDATE_STARTED:
-                    _REPO_REVALIDATE_STARTED.add(url)
-                    t = threading.Thread(
-                        target=_revalidate_repo_background, args=(root, url),
-                        daemon=True, name=f"omni-revalidate-{url[:40]}",
-                    )
-                    t.start()
-                _LAST_REPO_ERRORS.pop(url, None)
-                return cache
+                # Stale but present: serve only after full verification
+                # (signature + metadata binding + every cached package
+                # digest). An unverified cache is never handed to the
+                # resolver; background revalidation still refreshes it.
+                if allow_unsigned:
+                    if url not in _REPO_REVALIDATE_STARTED:
+                        _REPO_REVALIDATE_STARTED.add(url)
+                        t = threading.Thread(
+                            target=_revalidate_repo_background, args=(root, url),
+                            daemon=True, name=f"omni-revalidate-{url[:40]}",
+                        )
+                        t.start()
+                    _LAST_REPO_ERRORS.pop(url, None)
+                    return cache
+                ok, _reason = _verify_cached_repo(root, cache, url)
+                if ok:
+                    if url not in _REPO_REVALIDATE_STARTED:
+                        _REPO_REVALIDATE_STARTED.add(url)
+                        t = threading.Thread(
+                            target=_revalidate_repo_background, args=(root, url),
+                            daemon=True, name=f"omni-revalidate-{url[:40]}",
+                        )
+                        t.start()
+                    _LAST_REPO_ERRORS.pop(url, None)
+                    return cache
+                _record_repo_error(url, f"stale cache failed verification: {_reason}")
+                continue
     # Try writable cache dirs in order (root uses system cache only).
     base_url = url.rstrip("/")
     fallback: Optional[Path] = None
     last_error: Optional[Exception] = None
     fetched_index = False
     for cache in candidates:
+        if not _cache_dir_safe(cache):
+            continue
         try:
             cache.mkdir(parents=True, exist_ok=True)
+            if not _cache_dir_safe(cache):
+                continue
             probe = cache / ".write-test"
             probe.write_text("", encoding="utf-8")
             probe.unlink()
@@ -1549,7 +1629,7 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
             # Signed index without JSON metadata: derive it from the
             # packages already cached (first sync downloads them, later
             # syncs stay lazy). Covers every index entry?
-            built = _build_meta_from_cache(cache, base_url)
+            built = _build_meta_from_cache(cache, base_url, {b: (sha or "") for b, _d, sha in listed})
             if built and all(base in built for base, _dest, _sha in listed):
                 index_meta = built
                 lazy = True
@@ -1583,7 +1663,9 @@ def _fetch_repo(root: Path, url: str, refresh: bool = False) -> Optional[Path]:
             if dest.is_file():
                 if expected_sha is not None:
                     try:
-                        if _cached_sha256(dest) == expected_sha:
+                        # Strong hash: a size+mtime memo must never bless
+                        # a substituted cache file as the signed package.
+                        if _sha256_file(dest) == expected_sha:
                             need_download = False
                     except OSError:
                         pass
@@ -2728,6 +2810,29 @@ def _materialize_plan(plan: List[Dict[str, object]], root: Path) -> int:
             continue
         pkg = Path(str(info.get("file") or ""))
         if pkg.is_file():
+            # Already-present lazy payload: verify the strong digest
+            # against the signed index before trusting it. A substituted
+            # same-name/version file must trigger a re-download (or fail),
+            # never install.
+            want = str(info.get("sha256") or "").lower()
+            if want:
+                try:
+                    actual = _sha256_file(pkg)
+                except OSError as e:
+                    print(f"omni: cannot verify cached package {pkg.name}: {e}")
+                    return 1
+                if actual != want:
+                    url = str(info.get("repo_url") or "").rstrip("/")
+                    if not url:
+                        print(f"omni: cached package {pkg.name} failed SHA256 check and no repo URL to refetch it")
+                        return 1
+                    try:
+                        pkg.unlink()
+                    except OSError:
+                        pass
+                    groups.setdefault(url, []).append(
+                        (pkg.name, pkg, want, {"User-Agent": "OmniPM"})
+                    )
             continue
         url = str(info.get("repo_url") or "").rstrip("/")
         sha = str(info.get("sha256") or "")
