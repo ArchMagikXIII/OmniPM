@@ -7547,6 +7547,8 @@ ARCH_TO_OMNIOS_DEP = {
     "util-linux-libs": "util-linux",
     "sh": "busybox",
     "libcrypt": "libxcrypt",
+    "rustup": "cargo",
+    "rust": "cargo",
 }
 
 

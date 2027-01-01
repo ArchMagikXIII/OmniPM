@@ -844,6 +844,91 @@ class AURHelpersTests(unittest.TestCase):
         self.assertIn("list(_dep_pkgs)", text)
         self.assertIn("_omnios_install_local_files_command(list(_dep_pkgs)", text)
 
+    def test_aur_native_rustup_prereq_satisfied_by_cargo(self):
+        def fake_which(name):
+            return f"/usr/bin/{name}" if name in ("cargo", "rustc") else None
+
+        with mock.patch("omni.cli.shutil.which", side_effect=fake_which):
+            self.assertTrue(cli_module._aur_native_prereq_available("rustup"))
+            self.assertTrue(cli_module._aur_native_prereq_available("rust"))
+            self.assertTrue(cli_module._aur_native_prereq_available("cargo"))
+            self.assertFalse(cli_module._aur_native_prereq_available("rustup-x"))
+        # An installed OmniOS cargo package satisfies rustup even without PATH hits.
+        ok, pkg = cli_module._aur_native_prereq_provider(
+            "rustup", {"cargo": {"version": "1", "files": ["usr/bin/cargo"]}}, {}
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(pkg)
+        # A repo cargo package is chosen instead of converting Arch rustup.
+        ok, pkg = cli_module._aur_native_prereq_provider(
+            "rustup", {}, {"cargo": {"pkgname": "cargo"}}
+        )
+        self.assertFalse(ok)
+        self.assertEqual(pkg, "cargo")
+
+    def test_aur_native_skips_converted_rustup_when_cargo_installed(self):
+        with tempfile.TemporaryDirectory() as td:
+            build_dir = os.path.join(td, "build")
+            os.makedirs(build_dir)
+            args_obj = types.SimpleNamespace(dry_run=False, yes=True, force=False, json=False)
+
+            def fake_run(cmd, **kw):
+                if len(cmd) >= 2 and str(cmd[1]).endswith(".omni-aur-harvest.sh"):
+                    return mock.Mock(returncode=0, stderr="", stdout=(
+                        "pkgbase=foo\npkgname=foo\narch=x86_64\n"
+                        "depends=\nmakedepends=rustup\nsource=\nsha256sums=\n"
+                        "pkgver=1\npkgrel=1\npkgdesc=foo\n"
+                    ))
+                return mock.Mock(returncode=0, stderr="", stdout="")
+
+            with (
+                mock.patch("omni.cli.shutil.which", return_value=None),
+                mock.patch("omni.cli.subprocess.run", side_effect=fake_run),
+                mock.patch("omni.omnios.load_db", return_value={"cargo": {"version": "1", "files": ["usr/bin/cargo", "usr/bin/rustc"]}}),
+                mock.patch("omni.omnios._repo_package_index", return_value={}),
+                mock.patch("omni.omnios.build_omnios_package", return_value=os.path.join(td, "foo.omni")),
+                mock.patch("omni.cli._omnios_install_local_files_command", return_value=0) as install_local,
+                mock.patch("omni.convert.fetch_arch_package_by_name") as fetch_arch,
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                rc = cli_module._aur_native_build(args_obj, build_dir, "foo", "pkgname=foo\n")
+            self.assertEqual(rc, 0, out.getvalue())
+            fetch_arch.assert_not_called()
+            self.assertNotIn("converted from Arch", out.getvalue())
+            self.assertNotIn("rustup", str(install_local.call_args_list))
+
+    def test_converted_package_file_conflict_detected(self):
+        import json
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            db_dir = root / "var/lib/omni"
+            db_dir.mkdir(parents=True)
+            (db_dir / "installed.json").write_text(
+                json.dumps({"cargo": {"version": "1", "files": ["usr/bin/cargo", "usr/bin/rustc"]}}),
+                encoding="utf-8",
+            )
+            pkg = root / "rustup-1.29.4-1-x86_64.omni"
+            with tarfile.open(pkg, "w:gz") as tf:
+                data = b"pkgname=rustup\npkgver=1.29.4-1\narch=x86_64\n"
+                ti = tarfile.TarInfo(".PKGINFO")
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+                for rel in ("usr/bin/cargo", "usr/bin/rustup"):
+                    ti = tarfile.TarInfo(rel)
+                    ti.size = 4
+                    tf.addfile(ti, io.BytesIO(b"foo\n"))
+            self.assertEqual(
+                cli_module._omnios_package_file_conflict(str(pkg), root=str(root)),
+                ("usr/bin/cargo", "cargo"),
+            )
+
+    def test_arch_rustup_dependency_maps_to_omnios_cargo(self):
+        from omni.convert import _map_arch_deps_to_omnios
+
+        self.assertEqual(_map_arch_deps_to_omnios(["rustup", "rust"], {}), ["cargo"])
+
     def test_aur_source_rename_syntax(self):
         # makepkg: "cliamp-3.1.0.tar.gz::https://..." must download the
         # URL and save under the local name, not pass the whole string
