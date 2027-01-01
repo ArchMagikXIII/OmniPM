@@ -364,6 +364,35 @@ def _compat_name(soname: str) -> str:
     return name or "soname-compat"
 
 
+# Sonames shipped inside a differently-named provider package. Arch's
+# libva package ships libva/libva-drm/libva-x11/libva-wayland/libva-glx;
+# Debian's libva2 does the same. Without this, libva-drm.so.2 only ever
+# tried nonexistent libva-drm/va-drm packages and repair gave up.
+_SONAME_PROVIDER_MAP = {
+    "libva-drm": "libva",
+    "libva-x11": "libva",
+    "libva-wayland": "libva",
+    "libva-glx": "libva",
+    "libva-egl": "libva",
+    "libva": "libva",
+    "libdrm": "libdrm",
+    "libgbm": "libgbm",
+    "libegl": "libglvnd",
+    "libglesv2": "libglvnd",
+    "libopengl": "libglvnd",
+    "libwayland-egl": "wayland",
+    "libxcb-cursor": "xcb-util-cursor",
+    "libxcb-image": "xcb-util-image",
+    "libxcb-keysyms": "xcb-util-keysyms",
+    "libxcb-icccm": "xcb-util-wm",
+    "libxcb-util": "xcb-util",
+    "libxcb-render-util": "xcb-util-renderutil",
+    "libxcb-ewmh": "xcb-util-wm",
+    "libxkbcommon": "libxkbcommon",
+    "libinput": "libinput",
+}
+
+
 def _provider_candidates(soname: str) -> List[str]:
     libbase = soname.split(".so", 1)[0].strip()
     candidates: List[str] = []
@@ -373,11 +402,23 @@ def _provider_candidates(soname: str) -> List[str]:
         if text and text not in candidates:
             candidates.append(text)
 
+    mapped = _SONAME_PROVIDER_MAP.get(libbase.lower())
+    if mapped:
+        add(mapped)
     add(libbase)
     if libbase.startswith("lib") and len(libbase) > 3:
         add(libbase[3:])
     if libbase.startswith("libicu"):
         add("icu")
+    # Parent-prefix families: libva-drm -> libva, libQt6Core -> (none),
+    # libfoo-bar-baz -> libfoo-bar -> libfoo. Many distros ship several
+    # sonames from one source package named after the parent.
+    _parts = libbase.rsplit("-", 1)
+    while len(_parts) == 2 and _parts[0]:
+        add(_parts[0])
+        if _parts[0].startswith("lib") and len(_parts[0]) > 3:
+            add(_parts[0][3:])
+        _parts = _parts[0].rsplit("-", 1)
     majors = re.findall(r"\.so\.(\d+)", soname)
     if majors:
         add(f"{libbase}{majors[0]}")
@@ -402,8 +443,23 @@ def _provider_candidates(soname: str) -> List[str]:
     return candidates
 
 
+def _package_ships_soname(pkg_path: str, soname: str) -> bool:
+    """True when the archive has a lib dir entry for soname (raw check)."""
+    try:
+        members = _library_family_members(pkg_path, soname)
+    except Exception:
+        return False
+    return bool(members)
+
+
 def _fetch_provider(soname: str, dl_dir: str) -> Optional[str]:
-    """Fetch a foreign package whose name likely provides soname."""
+    """Fetch a foreign package that actually ships soname.
+
+    Candidates are tried in order, but a downloaded package is only
+    accepted when its archive really contains the library -- guessing
+    the package name (e.g. `va` for libva-drm.so.2 resolving to an
+    unrelated package) used to poison repair with the wrong payload.
+    """
     from .convert import (
         fetch_arch_package_by_name,
         fetch_debian_package_by_name,
@@ -426,7 +482,7 @@ def _fetch_provider(soname: str, dl_dir: str) -> Optional[str]:
                 fetched = None
             if fetched:
                 path = fetched[0] if isinstance(fetched, (tuple, list)) else fetched
-                if path:
+                if path and _package_ships_soname(str(path), soname):
                     return str(path)
     return None
 
@@ -614,6 +670,29 @@ def repair_missing_sonames(
         else:
             log(f"[omni] Warning: installed provider, but {soname} is still missing.")
             unresolved.append(soname)
+    # Second pass: a freshly installed compat lib can itself need
+    # sonames that were not in the original missing list (its provider
+    # package's deps). Re-queue anything still unresolved once.
+    if unresolved and len(fixed) < len(sonames):
+        retry = [x for x in unresolved if not soname_present(x, root)]
+        still = []
+        for soname in retry:
+            log(f"[omni] Retrying provider lookup for {soname}...")
+            source = _fetch_provider(soname, cache_dir)
+            if not source:
+                still.append(soname)
+                continue
+            compat = build_compat_package(source, soname, work_dir, package_format=package_format)
+            if not compat or install_fn([compat]) != 0:
+                still.append(soname)
+                continue
+            globals()["_LDCONFIG_CACHE"] = None
+            if soname_present(soname, root):
+                fixed.append(soname)
+                log(f"[omni] Installed missing library {soname} ({os.path.basename(compat)}).")
+            else:
+                still.append(soname)
+        unresolved = still
     return fixed, unresolved
 
 
@@ -665,7 +744,7 @@ def _resolve_soname_file(soname: str, root: object = "/") -> Optional[Path]:
     return None
 
 
-def symbol_skew_warnings(files, root="/", provided=None, limit=10):
+def symbol_skew_warnings(files, root="/", provided=None, limit=10, runpaths=None):
     from .convert import _elf_dynamic
     warnings = []
     cache = {}
@@ -679,6 +758,23 @@ def symbol_skew_warnings(files, root="/", provided=None, limit=10):
             shlibs, _own, _runpaths = _elf_dynamic(path)
         except Exception:
             continue
+        # Bundled-app trees (e.g. Free Download Manager ships its own
+        # Qt in /opt/.../lib via $ORIGIN/lib RUNPATH): the loader binds
+        # against the sibling copies, NOT /usr/lib. Checking symbols
+        # against system providers produces a wall of false warnings
+        # for every bundled lib. Resolve providers through the file's
+        # own RUNPATH first (already how missing_sonames works).
+        origin_dir = os.path.dirname(os.path.abspath(path))
+        search_dirs = _expand_runpath_dirs(_runpaths, origin_dir, Path(os.path.abspath(str(root or "/"))))
+        search_dirs.append(Path(origin_dir))
+        sibling_names = set()
+        for _d in search_dirs:
+            try:
+                for _e in os.listdir(str(_d)):
+                    if _e.endswith(".so") or ".so." in _e:
+                        sibling_names.add(_e)
+            except OSError:
+                pass
         if not shlibs:
             continue
         needed = _elf_undefined_symbols(path)
@@ -690,7 +786,17 @@ def symbol_skew_warnings(files, root="/", provided=None, limit=10):
         available = set()
         providers = []
         for soname in shlibs:
-            provider = _resolve_soname_file(soname, root)
+            # Prefer the bundled copy the loader would actually bind.
+            provider = None
+            for _d in search_dirs:
+                cand = _d / soname
+                if cand.is_file():
+                    provider = cand
+                    break
+            if provider is None and soname in sibling_names:
+                continue  # bundled but unreadable here; not skew we can judge
+            if provider is None:
+                provider = _resolve_soname_file(soname, root)
             if provider is None:
                 continue
             providers.append(soname)
@@ -700,8 +806,19 @@ def symbol_skew_warnings(files, root="/", provided=None, limit=10):
             available |= cache[key]
         if not providers or not available:
             continue
+        # Self-contained bundled tree: every NEEDED lib resolved to a
+        # sibling in this file's RUNPATH/origin dirs. Symbol diffs
+        # against those copies are the app vendor's own business
+        # (they ship matched sets); warning per-file is pure noise.
+        _bundled = [soname for soname in shlibs if soname in sibling_names]
+        # App-local libs (Qt etc. bundled under $ORIGIN/lib) dominate:
+        # the vendor ships a matched set, and skew vs system copies of
+        # libc/libstdc++/libcrypto is not actionable at install time.
+        _local = [x for x in _bundled if not x.startswith(("libc.", "libm.", "libdl.", "libpthread", "librt.", "libutil"))]
+        if shlibs and len(_local) >= max(1, len(shlibs) // 2):
+            continue
         missing = sorted(needed - available)
-        missing = [m for m in missing if not m.startswith('_ITM_') and m != '__gmon_start__' and not m.startswith('__cxa_finalize')]
+        missing = [m for m in missing if not m.startswith('_ITM_') and m != '__gmon_start__' and not m.startswith('__cxa_finalize') and not m.startswith('__interceptor_')]
         if missing:
             examples = chr(44).join(missing[:3])
             prov = chr(44).join(providers[:3])

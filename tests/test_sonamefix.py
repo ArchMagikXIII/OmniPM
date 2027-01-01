@@ -71,3 +71,33 @@ class TestSymbolSkew(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestProviderLookup(unittest.TestCase):
+    def test_libva_drm_maps_to_libva(self):
+        from omni.sonamefix import _provider_candidates
+        c = _provider_candidates("libva-drm.so.2")
+        self.assertEqual(c[0], "libva")
+        self.assertIn("libva", c)
+
+    def test_xcb_util_mappings(self):
+        from omni.sonamefix import _provider_candidates
+        self.assertIn("xcb-util-cursor", _provider_candidates("libxcb-cursor.so.0"))
+        self.assertIn("xcb-util-image", _provider_candidates("libxcb-image.so.0"))
+        self.assertIn("xcb-util-keysyms", _provider_candidates("libxcb-keysyms.so.1"))
+
+    def test_fetch_provider_rejects_package_without_soname(self):
+        # Guessing must not poison repair: a fetched package that does
+        # not ship the library is rejected and the next candidate tried.
+        from unittest import mock
+        from omni import sonamefix
+        def fake_fetch(name, out_dir=None):
+            return (f"/tmp/{name}.pkg.tar.zst", "url", name)
+        with mock.patch("omni.convert.fetch_arch_package_by_name", side_effect=fake_fetch), \
+             mock.patch("omni.convert.fetch_debian_package_by_name", return_value=None), \
+             mock.patch("omni.convert.fetch_fedora_package_by_name", return_value=None), \
+             mock.patch("omni.convert.fetch_xbps_package_by_name", return_value=None), \
+             mock.patch.object(sonamefix, "_package_ships_soname", side_effect=lambda p, s: "libva" in p):
+            got = sonamefix._fetch_provider("libva-drm.so.2", "/tmp")
+        self.assertEqual(got, "/tmp/libva.pkg.tar.zst")
+
