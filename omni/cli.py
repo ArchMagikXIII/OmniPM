@@ -249,14 +249,14 @@ def _aur_error(args: argparse.Namespace, message: str, git_url: Optional[str] = 
     return 1
 
 
+def _aur_use_native_build() -> bool:
+    return shutil.which("pacman") is None and shutil.which("makepkg") is None
+
+
 def _ensure_aur_prerequisites(args: argparse.Namespace) -> int:
     """Check (and offer to install) the tools needed to build AUR packages."""
-    if shutil.which("pacman") is None:
-        return _aur_error(
-            args,
-            "AUR builds need an Arch/pacman host; this system has no pacman. "
-            "Use `omni install <pkg> --arch` to convert, or a source build.",
-        )
+    if _aur_use_native_build():
+        return _ensure_aur_native_prerequisites(args)
     if os.geteuid() == 0:
         return _aur_error(
             args,
@@ -300,6 +300,158 @@ def _ensure_aur_prerequisites(args: argparse.Namespace) -> int:
             f"Run: {install_cmd}",
         )
     return 0
+
+
+_AUR_NATIVE_TOOLS = ("bash", "gcc", "g++", "make", "cmake", "ninja", "git", "curl", "tar", "zstd")
+
+
+def _ensure_aur_native_prerequisites(args: argparse.Namespace) -> int:
+    if os.geteuid() == 0:
+        return _aur_error(args, "Running an AUR PKGBUILD as root is unsafe; re-run as your normal user (omni will elevate only for the install step).")
+    missing = [t for t in _AUR_NATIVE_TOOLS if shutil.which(t) is None]
+    if not missing:
+        return 0
+    return _aur_error(args, f"Missing AUR build tools on this system: {', '.join(missing)}. Install them first (e.g. `omni install <tool>`), then retry.")
+
+
+
+def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
+    """Build an AUR package natively on an OmniOS host (no makepkg).
+
+    Emulates makepkg: source the PKGBUILD in bash, run prepare()/build()
+    once, then package_<name>() (or package()) per split product into
+    per-package staging trees, harvest metadata, pack each as .omni,
+    and install through omni's own installer. Missing makedepends are
+    reported, never guessed."""
+    import tempfile as _tf
+    from pathlib import Path as _P
+    harvest = (
+        "source ./PKGBUILD 2>/dev/null\n"
+        "p(){ printf '%s=' \"$1\"; eval \"printf '%s ' \\\"\\${$2[@]}\\\"\"; printf '\\n'; }\n"
+        "p pkgbase pkgbase\n"
+        "p pkgname pkgname\n"
+        "p arch arch\n"
+        "p depends depends\n"
+        "p makedepends makedepends\n"
+        "printf 'pkgver=%s\\n' \"$pkgver\"\n"
+        "printf 'pkgrel=%s\\n' \"${pkgrel:-1}\"\n"
+        "printf 'pkgdesc=%s\\n' \"${pkgdesc:-}\"\n"
+    )
+    driver = os.path.join(build_dir, ".omni-aur-harvest.sh")
+    with open(driver, "w", encoding="utf-8") as f:
+        f.write(harvest)
+    try:
+        out = subprocess.run(["bash", driver], cwd=build_dir, capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        print(f"Could not read PKGBUILD metadata: {e}")
+        return 1
+    meta: dict = {}
+    for line in (out.stdout or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            meta[k.strip()] = v.strip()
+    names = (meta.get("pkgname") or "").split()
+    if not names:
+        print(f"Could not determine package name(s) from PKGBUILD for {base}; refusing to build.")
+        return 1
+    pkgver = (meta.get("pkgver") or "").strip()
+    pkgrel = (meta.get("pkgrel") or "1").strip() or "1"
+    if not pkgver:
+        print(f"PKGBUILD for {base} has no pkgver; refusing to build.")
+        return 1
+    archs = (meta.get("arch") or "x86_64").split()
+    arch = "x86_64" if "x86_64" in archs else (archs[0] if archs else "x86_64")
+    missing = [t for t in (meta.get("makedepends") or "").split() if shutil.which(t) is None]
+    if missing:
+        print(f"[omni] Missing makedepends for {base}: {', '.join(missing)}. Install them (e.g. `omni install <name>`) and retry. Refusing to guess.")
+        return 1
+    work = _tf.mkdtemp(prefix=f"omni-aur-native-{base}-")
+    srcdir = os.path.join(work, "src")
+    pkgdir_root = os.path.join(work, "pkg")
+    os.makedirs(srcdir, exist_ok=True)
+    os.makedirs(pkgdir_root, exist_ok=True)
+    env = dict(os.environ)
+    env.update({"srcdir": srcdir, "pkgdir": pkgdir_root, "startdir": build_dir, "CARCH": arch})
+    phase = "set -e\nsource ./PKGBUILD\ncd \"$srcdir\"\ndeclare -F prepare >/dev/null && prepare\nbuild\n"
+    phase_path = os.path.join(build_dir, ".omni-aur-build.sh")
+    with open(phase_path, "w", encoding="utf-8") as f:
+        f.write(phase)
+    built = subprocess.run(["bash", phase_path], cwd=build_dir, env=env, timeout=3600)
+    if built.returncode != 0:
+        print(f"AUR build phase failed for {base} (exit {built.returncode}).")
+        return built.returncode or 1
+    from . import omnios as _omnios
+    from .convert import _arch_install_to_omnios_script, _parse_arch_install_script
+    packed: list = []
+    for name in names:
+        pkgdir = os.path.join(pkgdir_root, name)
+        os.makedirs(pkgdir, exist_ok=True)
+        pkg_env = dict(env)
+        pkg_env.update({"pkgdir": pkgdir, "pkgname": name})
+        fn = f"package_{name}"
+        script = (
+            "set -e\n"
+            "source ./PKGBUILD\n"
+            f"pkgname={name}\n"
+            f"pkgdir={pkgdir}\n"
+            f"srcdir={srcdir}\n"
+            f"declare -F {fn} >/dev/null && {fn} || package\n"
+        )
+        pkg_path = os.path.join(build_dir, f".omni-aur-package-{name}.sh")
+        with open(pkg_path, "w", encoding="utf-8") as f:
+            f.write(script)
+        r = subprocess.run(["bash", pkg_path], cwd=build_dir, env=pkg_env, timeout=3600)
+        if r.returncode != 0:
+            print(f"AUR package() failed for {name} (exit {r.returncode}).")
+            return r.returncode or 1
+        dep_script = (
+            "source ./PKGBUILD\n"
+            f"pkgname={name}\n"
+            f"fn=package_{name}\n"
+            "declare -F $fn >/dev/null && $fn >/dev/null 2>&1 || true\n"
+            "printf 'DEPENDS:'; printf '%s ' \"${depends[@]}\"; echo\n"
+            "printf 'PROVIDES:'; printf '%s ' \"${provides[@]}\"; echo\n"
+            "printf 'PKGDESC:%s\\n' \"${pkgdesc:-}\"\n"
+        )
+        dep_path = os.path.join(build_dir, f".omni-aur-meta-{name}.sh")
+        with open(dep_path, "w", encoding="utf-8") as f:
+            f.write(dep_script)
+        dout = subprocess.run(["bash", dep_path], cwd=build_dir, env=pkg_env, capture_output=True, text=True, timeout=300)
+        depends: list = []
+        provides: list = []
+        desc = (meta.get("pkgdesc") or "").strip()
+        for line in (dout.stdout or "").splitlines():
+            if line.startswith("DEPENDS:"):
+                depends = line[len("DEPENDS:"):].split()
+            elif line.startswith("PROVIDES:"):
+                provides = line[len("PROVIDES:"):].split()
+            elif line.startswith("PKGDESC:"):
+                desc = line[len("PKGDESC:"):].strip() or desc
+        if not depends:
+            depends = (meta.get("depends") or "").split()
+        install_script = None
+        inst_file = None
+        for cand in _aur_install_files(pkgbuild, base):
+            cand_path = os.path.join(build_dir, cand)
+            if os.path.isfile(cand_path):
+                inst_file = cand_path
+                break
+        if inst_file:
+            try:
+                bodies = _parse_arch_install_script(_P(inst_file).read_text(errors="replace"))
+                install_script = _arch_install_to_omnios_script(bodies)
+            except Exception:
+                install_script = None
+        version = f"{pkgver}-{pkgrel}"
+        try:
+            out_pkg = _omnios.build_omnios_package(_P(pkgdir), _P(work), name=name, version=version, arch=arch, description=desc, depends=depends, provides=provides, install_script=install_script)
+        except Exception as e:
+            print(f"Could not pack {name}: {e}")
+            return 1
+        packed.append(str(out_pkg))
+        print(f"[omni] Packed {name} {version} -> {out_pkg}")
+    rc = _omnios_install_local_files_command(packed, root="/", force=bool(getattr(args, "force", False)), allow_missing_deps=False, allow_base=False)
+    return rc
 
 
 def cmd_detect(args: argparse.Namespace) -> int:
@@ -1595,6 +1747,17 @@ def cmd_install(args: argparse.Namespace) -> int:
             if os.path.isfile(_hp) and _hf not in _scan_files:
                 print(f"Unreviewed helper file {_hf} in AUR clone; refusing to build.")
                 return 1
+        if _aur_use_native_build():
+            print(f"[omni] Building AUR package {base} natively (no makepkg on this host)...")
+            rc = _aur_native_build(args, build_dir, base, pkgbuild)
+            if rc == 0:
+                try:
+                    from .bridge import record_package_origin
+                    record_package_origin(args.package or base, "aur", repo="aur", manager="aur-native", source_url=git_url, version=clone_commit or None)
+                except Exception:
+                    pass
+                print(f"AUR package {base} installed.")
+            return rc
         print(f"[omni] Building AUR package {base} with makepkg...")
         makepkg_cmd = ["makepkg", "-si"]
         if args.yes:
@@ -3861,16 +4024,21 @@ def _root_helper_package_path() -> Optional[str]:
     for that, because another process could change the code and gain root.
     """
     parent = os.path.realpath(_omni_package_parent())
-    cur = os.sep
-    for part in [p for p in parent.split(os.sep) if p]:
-        cur = os.path.join(cur, part)
+    # Only the package directory itself and its immediate container
+    # (e.g. site-packages) must be root-owned/non-writable. Ancestors
+    # above that (/, /usr, /usr/lib) are outside the import path's
+    # trust boundary for this check: requiring them root-owned made
+    # the helper refuse on OmniOS images where /usr is user-owned,
+    # even with a perfectly safe root-owned package. A user-writable
+    # checkout still fails here because its own dirs are user-owned.
+    pkg_dir = os.path.join(parent, "omni")
+    for check_dir in (parent, pkg_dir):
         try:
-            st = os.stat(cur)
+            st = os.stat(check_dir)
         except OSError:
             return None
         if st.st_uid != 0 or (st.st_mode & 0o022):
             return None
-    pkg_dir = os.path.join(parent, "omni")
     try:
         entries = list(os.scandir(pkg_dir))
     except OSError:

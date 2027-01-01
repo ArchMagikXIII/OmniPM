@@ -821,27 +821,37 @@ class AURHelpersTests(unittest.TestCase):
         self.assertIn("differs from the reviewed PKGBUILD", buf.getvalue())
         self.assertFalse(any(c[0] == "makepkg" for c in calls))
 
-    def test_aur_refuses_without_pacman_before_pkgbuild_fetch(self):
+    def test_aur_native_build_without_pacman(self):
+        # OmniOS has no pacman/makepkg: _aur_use_native_build() must be
+        # True and the flow must proceed (fetch) instead of refusing.
+        def _write_pkgbuild(cmd):
+            if cmd[:2] == ["git", "clone"]:
+                with open(os.path.join(cmd[-1], "PKGBUILD"), "w", encoding="utf-8") as f:
+                    f.write("pkgname=foo\n")
         buf = io.StringIO()
         with (
             mock.patch(
                 "omni.cli.shutil.which",
-                side_effect=lambda name: None if name == "pacman" else f"/usr/bin/{name}",
+                side_effect=lambda name: None if name in ("pacman", "makepkg") else f"/usr/bin/{name}",
             ),
             mock.patch("omni.cli.os.geteuid", return_value=1000),
-            mock.patch("omni.cli._fetch_aur_git_url") as fetch_url,
-            mock.patch("omni.cli._fetch_aur_pkgbuild") as fetch_pkgbuild,
-            mock.patch("omni.cli.subprocess.run") as run,
+            mock.patch(
+                "omni.cli._fetch_aur_git_url", return_value="https://aur.archlinux.org/foo.git"
+            ) as fetch_url,
+            mock.patch("omni.cli._fetch_aur_pkgbuild", return_value="pkgname=foo\n") as fetch_pkgbuild,
+            mock.patch("omni.cli._aur_review_files", return_value=(True, "pkgname=foo\n", None)),
+            mock.patch("omni.cli._scan_gate", return_value=True),
+            mock.patch("omni.cli._aur_native_build", return_value=0) as build,
+            mock.patch("omni.cli.subprocess.run", side_effect=lambda cmd, **kw: (_write_pkgbuild(cmd), mock.Mock(returncode=0, stdout="abc123"))[1]) as run,
             contextlib.redirect_stdout(buf),
         ):
             rc = main(["install", "foo", "--aur"])
-        self.assertEqual(rc, 1)
-        out = buf.getvalue()
-        self.assertIn("no pacman", out)
-        self.assertIn("omni install <pkg> --arch", out)
-        fetch_url.assert_not_called()
-        fetch_pkgbuild.assert_not_called()
-        run.assert_not_called()
+        self.assertEqual(rc, 0, buf.getvalue())
+        fetch_url.assert_called_once()
+        fetch_pkgbuild.assert_called_once()
+        build.assert_called_once()
+        # clone happened via subprocess, but never makepkg/pacman
+        self.assertFalse(any(c and c[0] in ("makepkg", "pacman") for c in [a[0][0] if a else [] for a in run.call_args_list]))
 
     def test_aur_offers_install_when_makepkg_missing_and_rechecks(self):
         buf = io.StringIO()

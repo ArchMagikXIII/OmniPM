@@ -4175,7 +4175,7 @@ def _arch_repo_db_url(repo: str, arch: str) -> Optional[str]:
 _ARCH_INDEX_MEMO: Dict[tuple, Dict[str, object]] = {}
 
 
-def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
+def _load_arch_repo_index(repo: str, arch: str, force_refresh: bool = False) -> Dict[str, object]:
     """Load (and cache for 24h) an Arch repo index.
 
     Maps pkgname to {"filename": ..., "sha256": ...} (older caches may map
@@ -4191,12 +4191,12 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
         st = os.stat(cache_path)
     except OSError:
         st = None
-    if st is not None:
+    if st is not None and not force_refresh:
         memo_key = (cache_path, st.st_mtime_ns, st.st_size)
         memo = _ARCH_INDEX_MEMO.get(memo_key)
         if memo is not None:
             return memo
-        if time.time() - st.st_mtime < 86400:
+        if time.time() - st.st_mtime < 86400 and not force_refresh:
             try:
                 with open(cache_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -4206,6 +4206,9 @@ def _load_arch_repo_index(repo: str, arch: str) -> Dict[str, object]:
             except Exception:
                 pass  # corrupt or partial cache: refetch below
 
+    if force_refresh:
+        for _k in [k for k in _ARCH_INDEX_MEMO if k[0] == cache_path]:
+            del _ARCH_INDEX_MEMO[_k]
     db_url = _arch_repo_db_url(repo, arch)
     if db_url is None:
         return {}
@@ -4285,6 +4288,7 @@ def _arch_package_version_from_filename(filename: str, used_name: str) -> str:
 def find_arch_package_by_name(
     name: str,
     host_arch: Optional[str] = None,
+    force_refresh: bool = False,
 ) -> Optional[Tuple[str, str, str, str, str]]:
     """Find (url, version, used_name, filename, sha256) without downloading."""
     import platform
@@ -4295,7 +4299,10 @@ def find_arch_package_by_name(
         return None
     for repo in _arch_repo_search_order(arch):
         try:
-            index = _load_arch_repo_index(repo, arch)
+            try:
+                index = _load_arch_repo_index(repo, arch, force_refresh=force_refresh)
+            except TypeError:
+                index = _load_arch_repo_index(repo, arch)
         except Exception as e:
             if repo in _CACHYOS_REPOS:
                 print(f"[omni] Warning: could not load CachyOS repo {repo}: {e}", file=sys.stderr)
@@ -4334,16 +4341,42 @@ def fetch_arch_package_by_name(
     if sha256:
         _EXPECTED_SHA256[url] = sha256
         _INDEX_TRUST[url] = "tls-index"
-    return (
-        _download_file(
+    try:
+        return (
+            _download_file(
+                url,
+                out_dir,
+                require_sha256=True,
+                label=f"Arch package {name}",
+            ),
             url,
-            out_dir,
-            require_sha256=True,
-            label=f"Arch package {name}",
-        ),
-        url,
-        used,
-    )
+            used,
+        )
+    except RuntimeError as e:
+        # Stale cached index (24h TTL) pointing at a superseded file is
+        # the common cause: the mirror now serves a newer build under/
+        # instead of the indexed filename. Refresh every Arch index
+        # once and retry with the fresh digest/filename before failing.
+        if "Checksum mismatch" not in str(e):
+            raise
+        print(f"[omni] Checksum mismatch for {name} (stale index?); refreshing Arch repo indexes and retrying...", file=sys.stderr)
+        fresh = find_arch_package_by_name(name, host_arch=host_arch, force_refresh=True)
+        if not fresh:
+            raise
+        url2, _v2, _u2, _f2, sha2 = fresh
+        if sha2:
+            _EXPECTED_SHA256[url2] = sha2
+            _INDEX_TRUST[url2] = "tls-index"
+        return (
+            _download_file(
+                url2,
+                out_dir,
+                require_sha256=True,
+                label=f"Arch package {name}",
+            ),
+            url2,
+            used,
+        )
 
 
 def _void_index_filename(entry: object) -> Optional[str]:

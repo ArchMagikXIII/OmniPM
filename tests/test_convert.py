@@ -3144,7 +3144,7 @@ class TestConvertArchToRpm(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             calls = []
 
-            def fake_index(repo, arch):
+            def fake_index(repo, arch, **_kw):
                 calls.append((repo, arch))
                 if repo == "extra":
                     return {"sl": "sl-5.05-6-x86_64.pkg.tar.zst"}
@@ -3183,7 +3183,7 @@ class TestConvertArchToRpm(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             calls = []
 
-            def fake_index(repo, arch):
+            def fake_index(repo, arch, **_kw):
                 calls.append((repo, arch))
                 if repo == "cachyos":
                     return {"cachyos-tool": "cachyos-tool-1.0-1-x86_64.pkg.tar.zst"}
@@ -4592,7 +4592,7 @@ class DownloadVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             convert_module._EXPECTED_SHA256.clear()
 
-            def fake_index(repo, arch):
+            def fake_index(repo, arch, **_kw):
                 if repo == "extra":
                     return {"sl": {"filename": "sl-5.05-6-x86_64.pkg.tar.zst", "sha256": ""}}
                 return {}
@@ -4644,7 +4644,7 @@ class DownloadVerificationTests(unittest.TestCase):
         payload = b"arch-package-bytes"
         good_sha = hashlib.sha256(payload).hexdigest()
         with tempfile.TemporaryDirectory() as td:
-            def fake_index(repo, arch):
+            def fake_index(repo, arch, **_kw):
                 if repo == "extra":
                     return {"sl": {"filename": "sl-5.05-6-x86_64.pkg.tar.zst", "sha256": "0" * 64}}
                 return {}
