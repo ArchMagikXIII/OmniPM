@@ -3423,6 +3423,33 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         raise ValueError(
                             f"omni: install check failed: /{rel} was not created"
                         )
+                if upgrading:
+                    # Prune files the old version owned that the new one no
+                    # longer ships BEFORE the post scriptlet runs: a stale
+                    # copy in an earlier-searched libdir (e.g.
+                    # /usr/lib64/libfontconfig.so.1 after a move to
+                    # /usr/lib) would otherwise shadow the new library and
+                    # break the scriptlet. Conffiles keep their existing
+                    # handling below; every prune is backed up so a failing
+                    # scriptlet still rolls back cleanly.
+                    _new_set = set(installed_files)
+                    for _old_rel in sorted(old_files - _new_set):
+                        if _is_conffile(_old_rel):
+                            continue
+                        _target = _safe_remove_target(root.resolve(), _old_rel)
+                        if _target is None or _is_protected_path(_old_rel, name):
+                            continue
+                        # Never prune a path another package now owns.
+                        _owners = file_owners.get(_old_rel)
+                        if _owners and any(o != name for o in _owners):
+                            continue
+                        if os.path.lexists(_target):
+                            backup_dest(_old_rel, _target)
+                            try:
+                                _target.unlink()
+                            except OSError:
+                                pass
+                    _refresh_ldcache(root)
                 if install_script is not None:
                     post_rc = _run_scriptlet_text(
                         install_script, post_func, version, root,
@@ -3492,6 +3519,18 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
             raise
         finally:
             shutil.rmtree(backup_dir, ignore_errors=True)
+    _refresh_ldcache(root)
+    return 0
+
+
+def _refresh_ldcache(root: Path) -> None:
+    """Refresh the dynamic-linker cache for *root* (best-effort).
+
+    Used after each package is extracted (not just at the end of a plan)
+    so a package that moved its library directory (e.g. /usr/lib64 ->
+    /usr/lib) has its new libraries visible to its own post scriptlet.
+    """
+    root = Path(root)
     if root.resolve() == Path("/").resolve():
         ldconfig_bin = _find_ldconfig()
         if ldconfig_bin:
@@ -3510,7 +3549,6 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                 except (OSError, subprocess.SubprocessError):
                     pass
                 break
-    return 0
 
 
 def _find_ldconfig() -> Optional[str]:

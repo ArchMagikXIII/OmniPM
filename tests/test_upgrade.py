@@ -79,6 +79,64 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         self.assertEqual(omnios.remove_packages(["cfgpkg"], root=self.root), 0)
         self.assertEqual((self.root / "etc/app.conf").read_bytes(), b"v1=custom\n")
 
+
+    def test_upgrade_prunes_dropped_files_before_post_scriptlet(self):
+        # Regression (fontconfig gen 42 live): the new version moved its
+        # library from /usr/lib64 to /usr/lib. The stale /usr/lib64 copy
+        # must be pruned BEFORE post_upgrade runs, and _refresh_ldcache
+        # must be called before the scriptlet too, or the new binary
+        # keeps loading the old library. A failing scriptlet must roll
+        # the pruned file back.
+        seen = {}
+        pkg_fails = [False]
+
+        def fake_scriptlet(script, func, version, root):
+            seen.setdefault("calls", []).append(func)
+            seen["lib64_present"] = (Path(root) / "usr/lib64/libx.so.1").exists()
+            seen["lib_present"] = (Path(root) / "usr/lib/libx.so.1").exists()
+            return 3 if func == "post_upgrade" and pkg_fails[0] else 0
+
+        def make_pkg(version, files, script=None):
+            path = self.repo / f"libdirpkg-{version}.omni"
+            with tarfile.open(path, "w:gz") as tf:
+                info = f"pkgname=libdirpkg\npkgver={version}\narch=x86_64\n".encode()
+                ti = tarfile.TarInfo(".PKGINFO"); ti.size = len(info); ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(info))
+                if script is not None:
+                    ti = tarfile.TarInfo(".INSTALL"); ti.size = len(script); ti.mode = 0o644
+                    tf.addfile(ti, io.BytesIO(script))
+                for rel, content in files.items():
+                    ti = tarfile.TarInfo(rel); ti.size = len(content); ti.mode = 0o644
+                    tf.addfile(ti, io.BytesIO(content))
+            return path
+
+        self._make_pkg("libdirpkg", "1.0", {"usr/lib64/libx.so.1": b"OLD", "usr/lib64/libx.so": b"OLDL"})
+        self.assertEqual(omnios.install_packages(["libdirpkg"], root=self.root), 0)
+        self.assertTrue((self.root / "usr/lib64/libx.so.1").exists())
+
+        make_pkg("2.0", {"usr/lib/libx.so.1": b"NEW"}, script=b"post_upgrade() { return 0; }\n")
+        with mock.patch.object(omnios, "_run_scriptlet_text", side_effect=fake_scriptlet), mock.patch.object(omnios, "_refresh_ldcache") as refresh:
+            self.assertEqual(omnios.install_packages(["libdirpkg"], root=self.root), 0)
+        self.assertIn("post_upgrade", seen["calls"])
+        self.assertFalse(seen["lib64_present"])
+        self.assertTrue(seen["lib_present"])
+        self.assertGreaterEqual(refresh.call_count, 1)
+        self.assertFalse((self.root / "usr/lib64/libx.so.1").exists())
+        self.assertTrue((self.root / "usr/lib/libx.so.1").exists())
+        self.assertEqual(omnios.load_db(self.root)["libdirpkg"]["version"], "2.0")
+
+        # Failing scriptlet rolls the pruned file back: 2.0 -> 2.1 drops
+        # nothing new, but a 2.1 that drops usr/lib/libx.so.1 and fails must
+        # restore it.
+        make_pkg("2.1", {"usr/lib/liby.so.1": b"Y"}, script=b"post_upgrade() { return 3; }\n")
+        pkg_fails[0] = True
+        with mock.patch.object(omnios, "_run_scriptlet_text", side_effect=fake_scriptlet), mock.patch.object(omnios, "_refresh_ldcache"):
+            with self.assertRaises(RuntimeError):
+                omnios.install_packages(["libdirpkg"], root=self.root)
+        self.assertEqual(omnios.load_db(self.root)["libdirpkg"]["version"], "2.0")
+        self.assertTrue((self.root / "usr/lib/libx.so.1").exists())
+        self.assertEqual((self.root / "usr/lib/libx.so.1").read_bytes(), b"NEW")
+
     def test_adopt_and_validate_manifest(self):
         state = upgrade.adopt_current_generation(self.root)
         self.assertEqual(state["generation"], 0)
