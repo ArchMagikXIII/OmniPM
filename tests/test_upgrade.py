@@ -1061,3 +1061,190 @@ class TestConffilesAndUpgrade(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             upgrade.validate_manifest(badver)
         self.assertIn("min_omnipm_version is not a numeric version", str(ctx.exception))
+
+
+class TestBlock5GenerationHardening(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.tmp = Path(self._td.name)
+        self.root = self.tmp / "root"
+        (self.root / "etc/omni").mkdir(parents=True)
+
+    def _manifest(self, **kw):
+        m = {
+            "generation": 2,
+            "previous_generation": 1,
+            "omnios_commit": "abc1234",
+            "packages": [
+                {"name": "app", "version": "2.0", "file": "app-2.0.omni", "sha256": "a" * 64},
+            ],
+        }
+        m.update(kw)
+        return m
+
+    def test_absent_previous_generation_refused_with_lineage(self):
+        # Block 5: absent previous_generation must not skip chain (1->99).
+        m = self._manifest()
+        del m["previous_generation"]
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.validate_manifest(m, current_generation=1, current_commit="lineage-1")
+        self.assertIn("missing 'previous_generation'", str(ctx.exception))
+
+    def test_absent_previous_generation_allowed_from_adopted_gen0(self):
+        m = self._manifest(generation=99)
+        del m["previous_generation"]
+        parsed = upgrade.validate_manifest(m, current_generation=0, current_commit="adopted")
+        self.assertEqual(parsed["generation"], 99)
+
+    def test_format_plan_never_truncates(self):
+        plan = upgrade.UpgradePlan(
+            current_generation=1, target_generation=2,
+            current_commit="old", target_commit="new",
+            manifest_sha256="x" * 64, repo_url="https://example.invalid/r",
+            upgrades=[(f"pkg{i}" , "1.0", "2.0", f"pkg{i}-2.0.omni", "a" * 64) for i in range(45)],
+            installs=[], removals=[f"old{i}" for i in range(35)],
+            kernel_change=None, reboot_reasons=[],
+            min_omnipm_version=None, omnipm_pin="", download_count=45,
+        )
+        lines = upgrade.format_upgrade_plan(plan)
+        joined = "\n".join(lines)
+        self.assertIn("pkg44", joined)
+        self.assertIn("old34", joined)
+        self.assertNotIn("more", joined)
+
+    def test_execute_upgrade_refuses_stale_plan(self):
+        # Plan built from gen1, system meanwhile at gen2 -> apply refuses.
+        upgrade.save_generation(self.root, {
+            "generation": 2, "omnios_commit": "lineage-2", "omnipm_version": "1.0",
+            "manifest_sha256": "c" * 64, "installed_at": "2026-12-26T00:00:00Z",
+            "kernel": "", "previous_generation": 1, "backup": None,
+        })
+        manifest = self._manifest()
+        plan = upgrade.UpgradePlan(
+            current_generation=1, target_generation=2,
+            current_commit="lineage-1", target_commit="abc1234",
+            manifest_sha256="d" * 64, repo_url="https://example.invalid/r",
+            upgrades=[], installs=[], removals=[],
+            kernel_change=None, reboot_reasons=[],
+            min_omnipm_version=None, omnipm_pin="", download_count=0,
+        )
+        with self.assertRaises(ValueError) as ctx:
+            upgrade.execute_upgrade(self.root, plan, manifest, manifest_bytes=None)
+        self.assertIn("stale generation plan", str(ctx.exception))
+
+    def test_preflight_rejects_pkginfo_identity_mismatch(self):
+        # Downloaded payload whose .PKGINFO name/version != manifest entry.
+        import tarfile, io as _io
+        def make_pkg(path, name, ver):
+            data = f"pkgname={name}\npkgver={ver}\narch=x86_64\n".encode()
+            with tarfile.open(path, "w") as tf:
+                ti = tarfile.TarInfo(".PKGINFO"); ti.size = len(data); ti.mode = 0o644
+                tf.addfile(ti, _io.BytesIO(data))
+                body = b"x"
+                ti2 = tarfile.TarInfo("usr/bin/app"); ti2.size = len(body); ti2.mode = 0o755
+                tf.addfile(ti2, _io.BytesIO(body))
+            return path
+        pkg = make_pkg(self.tmp / "app-2.0.omni", "evilpkg", "9.9")
+        sha = omnios._sha256_file(pkg)
+        manifest_pkgs = {"app": {"name": "app", "version": "2.0", "file": "app-2.0.omni", "sha256": sha}}
+        with self.assertRaises(ValueError) as ctx:
+            upgrade._preflight_upgrade_apply(
+                self.root, [("app", "2.0", "app-2.0.omni", sha)],
+                {"app": pkg}, manifest_pkgs, [],
+            )
+        self.assertIn("does not match signed manifest", str(ctx.exception))
+
+    def test_preflight_strict_dep_constraint_in_plan(self):
+        # app depends foo>=99; planned foo is 1.0 -> preflight refuses.
+        import tarfile, io as _io
+        def make_pkg(path, name, ver, depends=()) -> str:
+            lines = [f"pkgname={name}", f"pkgver={ver}", "arch=x86_64"]
+            if depends:
+                lines.append("depends=" + ",".join(depends))
+            data = ("\n".join(lines) + "\n").encode()
+            with tarfile.open(path, "w") as tf:
+                ti = tarfile.TarInfo(".PKGINFO"); ti.size = len(data); ti.mode = 0o644
+                tf.addfile(ti, _io.BytesIO(data))
+                body = b"x"
+                ti2 = tarfile.TarInfo(f"usr/bin/{name}"); ti2.size = len(body); ti2.mode = 0o755
+                tf.addfile(ti2, _io.BytesIO(body))
+            return omnios._sha256_file(path)
+        sha_foo = make_pkg(self.tmp / "foo-1.0.omni", "foo", "1.0")
+        sha_app = make_pkg(self.tmp / "app-2.0.omni", "app", "2.0", depends=["foo>=99"])
+        manifest_pkgs = {
+            "foo": {"name": "foo", "version": "1.0", "file": "foo-1.0.omni", "sha256": sha_foo},
+            "app": {"name": "app", "version": "2.0", "file": "app-2.0.omni", "sha256": sha_app},
+        }
+        with self.assertRaises(ValueError) as ctx:
+            upgrade._preflight_upgrade_apply(
+                self.root,
+                [("foo", "1.0", "foo-1.0.omni", sha_foo), ("app", "2.0", "app-2.0.omni", sha_app)],
+                {"foo": self.tmp / "foo-1.0.omni", "app": self.tmp / "app-2.0.omni"},
+                manifest_pkgs, [],
+            )
+        self.assertIn("foo>=99", str(ctx.exception))
+
+    def test_preflight_removal_stranding_uses_new_deps(self):
+        # Upgraded app's NEW depends brings in soledep, which manifest removes.
+        import tarfile, io as _io
+        def make_pkg(path, name, ver, depends=()) -> str:
+            lines = [f"pkgname={name}", f"pkgver={ver}", "arch=x86_64"]
+            if depends:
+                lines.append("depends=" + ",".join(depends))
+            data = ("\n".join(lines) + "\n").encode()
+            with tarfile.open(path, "w") as tf:
+                ti = tarfile.TarInfo(".PKGINFO"); ti.size = len(data); ti.mode = 0o644
+                tf.addfile(ti, _io.BytesIO(data))
+                body = b"x"
+                ti2 = tarfile.TarInfo(f"usr/bin/{name}"); ti2.size = len(body); ti2.mode = 0o755
+                tf.addfile(ti2, _io.BytesIO(body))
+            return omnios._sha256_file(path)
+        # DB: app 1.0 (no deps), soledep 1.0 installed.
+        upgrade.save_generation(self.root, {
+            "generation": 1, "omnios_commit": "c1", "omnipm_version": "1.0",
+            "manifest_sha256": "c" * 64, "installed_at": "t", "kernel": "",
+            "previous_generation": 0, "backup": None,
+        })
+        db = {
+            "app": {"version": "1.0", "files": ["usr/bin/app"], "depends": []},
+            "soledep": {"version": "1.0", "files": ["usr/bin/soledep"], "depends": []},
+        }
+        (self.root / "var/lib/omni").mkdir(parents=True, exist_ok=True)
+        (self.root / "var/lib/omni/installed.json").write_text(json.dumps(db))
+        sha_app = make_pkg(self.tmp / "app-2.0.omni", "app", "2.0", depends=["soledep"])
+        manifest_pkgs = {"app": {"name": "app", "version": "2.0", "file": "app-2.0.omni", "sha256": sha_app}}
+        with self.assertRaises(ValueError) as ctx:
+            upgrade._preflight_upgrade_apply(
+                self.root, [("app", "2.0", "app-2.0.omni", sha_app)],
+                {"app": self.tmp / "app-2.0.omni"}, manifest_pkgs, ["soledep"],
+            )
+        self.assertIn("would strand", str(ctx.exception))
+
+    def test_resolve_seen_cache_stricter_constraint(self):
+        # foo (satisfied by installed 1.0 loosely) then bar needs foo>=99:
+        # stricter later constraint must not be ignored via seen cache.
+        repo = self.tmp / "repo"; repo.mkdir()
+        (self.root / "etc/omni/repos.conf").write_text(str(repo) + "\n")
+        def mk(name, ver, depends=()):
+            lines = [f"pkgname={name}", f"pkgver={ver}", "arch=x86_64"]
+            # _make_pkg-style: use tarfile directly with depends line
+            if depends:
+                for _d in depends:
+                    lines.append("depends=" + _d)
+            data = ("\n".join(lines) + "\n").encode()
+            import tarfile as _tf, io as _io2
+            p = repo / f"{name}-{ver}.omni"
+            with _tf.open(p, "w:gz") as tf:
+                ti = _tf.TarInfo(".PKGINFO"); ti.size = len(data); ti.mode = 0o644
+                tf.addfile(ti, _io2.BytesIO(data))
+                body = b"x"
+                ti2 = _tf.TarInfo(f"usr/bin/{name}"); ti2.size = len(body); ti2.mode = 0o755
+                tf.addfile(ti2, _io2.BytesIO(body))
+            return p
+        mk("foo", "1.0")
+        mk("bar", "1.0", depends=["foo>=99"])
+        mk("app", "1.0", depends=["foo", "bar"])
+        with self.assertRaises(KeyError) as ctx:
+            omnios.resolve(["app"], root=self.root)
+        self.assertIn("foo>=99", str(ctx.exception))

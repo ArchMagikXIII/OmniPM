@@ -198,6 +198,21 @@ def validate_manifest(
     prev_gen_raw = data.get("previous_generation")
     if (
         current_generation is not None
+        and prev_gen_raw is None
+        and not force
+        and current_commit != "adopted"
+        and current_generation > 0
+    ):
+        # Block 5: an absent previous_generation must not skip the chain
+        # check (1->99 was allowed). A lineage generation (>=1) requires
+        # the manifest to name its predecessor; adopted gen-0 baselines
+        # have no manifest lineage and may adopt any first generation.
+        raise ValueError(
+            "omni: refusing generation upgrade: manifest is missing "
+            "'previous_generation' (broken generation chain; use --force to override)"
+        )
+    if (
+        current_generation is not None
         and prev_gen_raw is not None
         and not force
         and current_commit != "adopted"
@@ -767,21 +782,19 @@ def format_upgrade_plan(plan: UpgradePlan) -> List[str]:
         lines.append(
             f"OmniPM pin: {plan.omnipm_pin[:12]} (this generation expects that OmniPM commit)"
         )
+    # Block 5: dry-run/plan output never silently truncates. Every
+    # upgrade/install/removal is listed (counts in headers, full rows).
     if plan.upgrades:
         lines.append(f"Package upgrades ({len(plan.upgrades)}):")
-        for name, old_ver, new_ver, _f, _s in plan.upgrades[:30]:
+        for name, old_ver, new_ver, _f, _s in plan.upgrades:
             lines.append(f"  {name}: {old_ver} -> {new_ver}")
-        if len(plan.upgrades) > 30:
-            lines.append(f"  ... and {len(plan.upgrades) - 30} more")
     if plan.installs:
         lines.append(f"New packages ({len(plan.installs)}):")
-        for name, new_ver, _f, _s in plan.installs[:30]:
+        for name, new_ver, _f, _s in plan.installs:
             lines.append(f"  {name}: {new_ver}")
-        if len(plan.installs) > 30:
-            lines.append(f"  ... and {len(plan.installs) - 30} more")
     if plan.removals:
         lines.append(f"Removed packages ({len(plan.removals)}):")
-        for name in plan.removals[:30]:
+        for name in plan.removals:
             lines.append(f"  {name}")
     if plan.kernel_change:
         lines.append(f"Kernel: {plan.kernel_change[0]} -> {plan.kernel_change[1]}")
@@ -1101,15 +1114,47 @@ def _preflight_upgrade_apply(
         if not info or not info.get("pkgname"):
             errors.append(f"{name}: unreadable .PKGINFO in downloaded package")
             continue
+        # Block 5: .PKGINFO identity must match the signed manifest entry
+        # (name, version, arch from the payload itself checked at apply).
+        _mpkg = manifest_pkgs.get(name) or {}
+        if str(info.get("pkgname")) != name or (
+            _mpkg.get("version") and str(info.get("pkgver") or "") != str(_mpkg.get("version"))
+        ):
+            errors.append(
+                f"{name}: .PKGINFO identity {info.get('pkgname')}-{info.get('pkgver')} "
+                f"does not match signed manifest {name}-{_mpkg.get('version') or '?'}; refusing"
+            )
+            continue
         infos[name] = info
         for dep in info.get("depends") or []:
-            base = omnios._dep_base(dep)
-            if not base or base in planned or dep_satisfied(base):
+            base, dep_op, dep_ver = omnios._parse_dep_constraint(dep)
+            if not base:
+                continue
+            if base in planned:
+                # Versioned dep inside the plan: the planned manifest
+                # version (or its provides) must satisfy the constraint.
+                _target = manifest_pkgs.get(base) or {}
+                _tentry = {"pkgver": _target.get("version"),
+                           "provides": (infos.get(base) or {}).get("provides") or []}
+                if dep_op and dep_ver and not omnios._provides_satisfies(_tentry, dep_op, dep_ver):
+                    errors.append(
+                        f"{name}: dependency {dep} is not satisfied by planned "
+                        f"{base}-{_target.get('version') or '?'}"
+                    )
+                continue
+            if base in omnios.BASE_PACKAGES:
+                continue
+            _db_entry = db.get(base)
+            if isinstance(_db_entry, dict) and (
+                not (dep_op and dep_ver) or omnios._provides_satisfies(_db_entry, dep_op, dep_ver)
+            ):
+                continue
+            if dep_satisfied(base) and not (dep_op and dep_ver):
                 continue
             errors.append(
-                f"{name}: dependency {base} is neither in the signed manifest "
-                "set nor already installed; refusing to fetch it from an "
-                "unpinned repo during a generation upgrade"
+                f"{name}: dependency {dep} is neither in the signed manifest "
+                "set nor already installed at a satisfying version; refusing "
+                "to fetch it from an unpinned repo during a generation upgrade"
             )
 
     try:
@@ -1191,25 +1236,37 @@ def _preflight_upgrade_apply(
                 if name not in lst:
                     lst.append(name)
 
-    # Removals must not strand a remaining installed package.
+    # Removals must not strand a remaining installed package. Block 5:
+    # check dependents by their POST-upgrade depends (infos for planned
+    # packages) as well as the old DB depends, and never count a
+    # removal-slated name as satisfying anything.
     if removals:
+        removing = set(removals)
         remaining_provides: set = set()
         for other, oentry in db.items():
             if other in removing or not isinstance(oentry, dict):
                 continue
-            remaining_provides.add(omnios._dep_base(other))
-            for prov in oentry.get("provides") or []:
-                remaining_provides.add(omnios._dep_base(prov))
-        remaining_provides.update(planned)
+            if other in infos:
+                # Upgraded this run: its post-upgrade provides are what stays.
+                remaining_provides.add(omnios._dep_base(other))
+                for prov in infos[other].get("provides") or []:
+                    remaining_provides.add(omnios._dep_base(prov))
+            else:
+                remaining_provides.add(omnios._dep_base(other))
+                for prov in oentry.get("provides") or []:
+                    remaining_provides.add(omnios._dep_base(prov))
+        remaining_provides.update(planned - removing)
         for other, oentry in db.items():
             if other in removing or not isinstance(oentry, dict):
                 continue
-            for dep in oentry.get("depends") or []:
+            deps_to_check = (infos.get(other) or oentry).get("depends") or []
+            for dep in deps_to_check:
                 base = omnios._dep_base(dep)
                 if base in removing and base not in remaining_provides:
+                    who = "upgraded package " if other in infos else ""
                     errors.append(
-                        f"removing {base} would strand installed package {other}, "
-                        "which depends on it"
+                        f"removing {base} would strand {who}installed package {other}, "
+                        "which depends on it (post-upgrade state)"
                     )
 
     if errors:
@@ -1274,6 +1331,55 @@ def execute_upgrade(
         raise ValueError(
             f"omni: manifest requires OmniPM >= {plan.min_omnipm_version} (running {__version__})"
         )
+    # Block 5: never replay a stale plan. Re-check the CURRENT generation
+    # (and its chain) at apply time, not just at plan time: the system may
+    # have moved (or a concurrent upgrade landed) since the user reviewed.
+    _now = load_generation(root)
+    _now_gen = None
+    if _now is not None and _now.get("generation") is not None:
+        try:
+            _now_gen = int(_now["generation"])
+        except (TypeError, ValueError):
+            _now_gen = None
+    if _now_gen is not None and plan.current_generation is not None and _now_gen != plan.current_generation and not force:
+        raise ValueError(
+            f"omni: refusing stale generation plan: system is now at generation {_now_gen}, "
+            f"but the reviewed plan started from generation {plan.current_generation}; "
+            "re-run `omni upgrade` to re-plan (use --force to override)"
+        )
+    if _now_gen is not None and plan.target_generation is not None and plan.target_generation <= _now_gen and not force:
+        raise ValueError(
+            f"omni: refusing generation replay/downgrade at apply time: target {plan.target_generation} "
+            f"<= current {_now_gen} (use --force to override)"
+        )
+    # Block 5: kernel identity — the manifest kernel package must be in
+    # the planned set (upgraded/installed) or already installed at the
+    # manifest version; never record a kernel that is not installed.
+    _mk = validated.get("kernel")
+    if _mk:
+        _kname = _mk["package"]
+        _kval = _mk["version"]
+        _planned_names = {n for n, _v, _f, _s in planned_pkgs}
+        _db_now = omnios.load_db(root)
+        _kinstalled = _db_now.get(_kname)
+        _kupgrading = _kname in _planned_names
+        if not _kupgrading and not isinstance(_kinstalled, dict):
+            raise ValueError(
+                f"omni: manifest kernel package {_kname} is not installed and not "
+                "in the upgrade set; refusing to record an uninstalled kernel"
+            )
+        if isinstance(_kinstalled, dict) and not _kupgrading:
+            _have = str(_kinstalled.get("version") or "")
+            if _have and _have != _kval and not force:
+                raise ValueError(
+                    f"omni: manifest kernel version {_kval} != installed {_kname} {_have}; "
+                    "upgrade the kernel package first (use --force to override)"
+                )
+        _old_k = str((_now or {}).get("kernel") or "")
+        if _old_k and _kval and omnios._ver_key(_kval) < omnios._ver_key(_old_k) and not force:
+            raise ValueError(
+                f"omni: refusing kernel downgrade {_old_k} -> {_kval} (use --force to override)"
+            )
     planned_items: List[Tuple[str, str, str, str]] = [
         (name, new, fname, sha) for name, _old, new, fname, sha in plan.upgrades
     ] + [

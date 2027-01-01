@@ -2360,10 +2360,27 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
     seen: set = set()
     missing: List[Tuple[str, List[str]]] = []
 
+    # Block 5: seen-cache must not ignore a later stricter constraint.
+    # Track the strictest constraint seen per name; a repeat visit with a
+    # constraint the earlier visit did not satisfy re-checks (and reports
+    # missing when neither installed nor repo version satisfies it).
+    strictest: Dict[str, Tuple[str, str]] = {}
+
     def visit(raw_name: str, chain: List[str], top: bool = False) -> None:
         name = _dep_base(raw_name)
-        if not name or name in seen:
+        if not name:
             return
+        _cb, _cop0, _cver0 = _parse_dep_constraint(raw_name)
+        _prev_op, _prev_ver = strictest.get(name, ("", ""))
+        if name in seen:
+            if not (_cop0 and _cver0):
+                return
+            have = _ver_key(_prev_ver) if _prev_ver else None
+            if have is not None and _version_satisfies(_prev_ver, _cop0, _cver0):
+                return
+            # Stricter constraint arrived after the loose visit: fall
+            # through and re-evaluate against db/repo below.
+            seen.discard(name)
         if name in BASE_PACKAGES:
             if not top:
                 # Always skip base packages as dependencies (even if a repo
@@ -2423,6 +2440,10 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
             missing.append((name, list(chain)))
             seen.add(name)
             return
+        if _cop and _cver:
+            # Record the strictest constraint for the seen-cache re-check.
+            if not _prev_ver or _ver_key(_cver) > _ver_key(_prev_ver):
+                strictest[name] = (_cop, _cver)
         if _cop and _cver and not _provides_satisfies(info, _cop, _cver):
             avail_ver = str(info.get("pkgver") or "")
             missing.append((f"{name}{_cop}{_cver} (repo has {avail_ver or 'unknown'})", list(chain)))
@@ -3538,25 +3559,36 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
                 f"to {version}; use --force"
             )
             return 1
+    # Keep version constraints (Block 5): resolve() honors foo>=99;
+    # install_local_package previously stripped them to bare names so
+    # foo-1 escaped a foo>=99 requirement in generation mode.
     deps: List[str] = []
     for dep in info.get("depends") or []:
-        base = _dep_base(dep)
-        if base and base not in deps:
-            deps.append(base)
+        text = str(dep or "").strip()
+        if text and text not in deps and _dep_base(text):
+            deps.append(text)
     if only_local_deps and deps:
         # Generation-upgrade mode: every dependency must already be
         # installed (or be a base package) by the time this package applies;
-        # deps are applied earlier in manifest topo order.
+        # deps are applied earlier in manifest topo order. Block 5:
+        # version constraints are honored, not stripped to bare names.
         db_now = load_db(root)
-        missing = [
-            d for d in deps
-            if d not in BASE_PACKAGES
-            and d not in db_now
-            and not any(
-                d in {_dep_base(p) for p in (e.get("provides") or [])}
-                for e in db_now.values() if isinstance(e, dict)
+        def _dep_ok(raw_dep: str) -> bool:
+            d, dop, dver = _parse_dep_constraint(raw_dep)
+            if d in BASE_PACKAGES:
+                return True
+            entry = db_now.get(d)
+            if isinstance(entry, dict) and (
+                not (dop and dver) or _provides_satisfies(entry, dop, dver)
+            ):
+                return True
+            return any(
+                isinstance(e, dict)
+                and (not (dop and dver) or _provides_satisfies(e, dop, dver))
+                and d in {_dep_base(p) for p in (e.get("provides") or [])}
+                for e in db_now.values()
             )
-        ]
+        missing = [d for d in info.get("depends") or [] if not _dep_ok(str(d))]
         if missing:
             print(
                 f"omni: refusing {name}: dependencies not satisfied by the "
