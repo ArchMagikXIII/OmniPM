@@ -677,6 +677,11 @@ def cmd_translate(args: argparse.Namespace) -> int:
         suggested = install_command(manager, install_names) if (install_names and manager) else None
     except ValueError:
         suggested = None
+    if not suggested and not res.target_names and target_family == "omnios" and getattr(info, "distro_family", None) == "omnios":
+        # Not in OmniOS repos, but `omni install` will convert it from
+        # another distro repo. Say so instead of dead-ending.
+        res.notes.append(f"Not in OmniOS repos; `omni install {res.query}` will convert it from another distro.")
+        suggested = f"omni install {res.query}"
 
     status = []
     if target_family == info.distro_family and res.target_names:
