@@ -282,6 +282,30 @@ def _ensure_tool(tool: str) -> tuple[bool, str]:
             return True, f"{tool} already present"
         ver = _tool_version(tool)
         if ver is None:
+            # A rustup proxy `/usr/bin/{cargo,rustc} -> rustup` with no
+            # toolchain installed prints an error instead of a version
+            # (Ladybird regression: system rustup shim, empty
+            # ~/.rustup). That is not an old tool -- it is no tool.
+            # Try to install the stable toolchain (which sets a usable
+            # default only when none exists) and re-check; still fail
+            # closed if unreadable afterwards, with an actionable hint.
+            if tool in ("rustc", "cargo"):
+                ok, msg = _install_rustup_stable(_detect_manager())
+                if ok:
+                    new_ver = _tool_version(tool)
+                    if new_ver and new_ver >= (min_ver[0], min_ver[1], 0):
+                        return True, f"{tool} version could not be read (rustup shim?); {msg} ({_format_tool_version(new_ver)})"
+                    return False, (
+                        f"{tool} present but version could not be read; {msg}, but `{tool}` is still "
+                        f"{_format_tool_version(new_ver) if new_ver else 'unreadable'}. "
+                        "If `cargo` is a rustup shim, run `rustup toolchain install stable && rustup default stable`, "
+                        "or put a real cargo (e.g. ~/.cargo/bin) first in PATH."
+                    )
+                return False, (
+                    f"{tool} present but version could not be read; cannot verify >="
+                    f"{_format_tool_version((min_ver[0], min_ver[1], 0))}; rustup stable install failed: {msg}. "
+                    "If `cargo` is a rustup shim with no toolchain, run `rustup toolchain install stable && rustup default stable`."
+                )
             return False, f"{tool} present but version could not be read; cannot verify >={_format_tool_version((min_ver[0], min_ver[1], 0))} (Block 7: fail closed)"
         if ver >= (min_ver[0], min_ver[1], 0):
             return True, f"{tool} already present ({_format_tool_version(ver)})"

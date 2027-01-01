@@ -1417,13 +1417,33 @@ class TestBlock7CliHonesty(unittest.TestCase):
         self.assertEqual(rc, 1)
 
     def test_toolchain_unparseable_version_fails_closed(self):
+        # Unreadable version: try rustup stable (shim case); if that
+        # fails, still fail closed with an actionable hint.
         with (
             mock.patch.object(bridge_module, "_which", return_value=True),
             mock.patch.object(bridge_module, "_tool_version", return_value=None),
+            mock.patch.object(bridge_module, "_install_rustup_stable", return_value=(False, "no rustup")),
+            mock.patch.object(bridge_module, "_detect_manager", return_value=None),
         ):
             ok, msg = bridge_module._ensure_tool("cargo")
         self.assertFalse(ok)
         self.assertIn("could not be read", msg)
+        self.assertIn("rustup toolchain install stable", msg)
+
+    def test_toolchain_rustup_shim_recovers_via_stable_install(self):
+        # Ladybird regression: /usr/bin/cargo -> rustup shim with no
+        # toolchain: `cargo --version` errors, version unreadable.
+        # _ensure_tool must install stable and re-check, not just fail.
+        versions = [None, (1, 101, 0)]
+        with (
+            mock.patch.object(bridge_module, "_which", return_value=True),
+            mock.patch.object(bridge_module, "_tool_version", side_effect=lambda t: versions.pop(0) if versions else (1, 101, 0)),
+            mock.patch.object(bridge_module, "_install_rustup_stable", return_value=(True, "rustup stable toolchain ready")),
+            mock.patch.object(bridge_module, "_detect_manager", return_value="omni"),
+        ):
+            ok, msg = bridge_module._ensure_tool("cargo")
+        self.assertTrue(ok)
+        self.assertIn("1.101", msg)
 
     def test_rustup_curl_sh_refused_without_consent(self):
         self.assertFalse(bridge_module._rustup_auto_allowed())
