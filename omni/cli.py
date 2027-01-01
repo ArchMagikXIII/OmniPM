@@ -1098,7 +1098,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             if _bad_omni:
                 print(
                     f"omni: warning: {_bad_omni} package file(s) in the OmniOS repos "
-                    "could not be read (check read permissions and that zstd is installed)",
+                    "could not be read (if they are owned by root with mode 0600, run: sudo chmod 0644 <repo>/*.omni; zstd is also required)",
                     file=sys.stderr,
                 )
         except Exception:
@@ -5299,6 +5299,15 @@ def cmd_remove(args: argparse.Namespace) -> int:
                     dry_run=bool(getattr(args, "dry_run", False)),
                     force=bool(getattr(args, "force", False)),
                 )
+            if not getattr(args, "dry_run", False):
+                # Not OmniOS-installed: still give the honest OmniOS answer
+                # shadowed by source-install fallback below only when a
+                # converted/source record actually exists. Fall through so
+                # converted packages tracked by the bridge can be removed.
+                pass
+            else:
+                print(f"omni: {target}: not installed")
+                return 1
         except Exception:
             pass
 
@@ -5365,6 +5374,15 @@ def cmd_remove(args: argparse.Namespace) -> int:
         if msg and not msg.startswith("No tracked"):
             print(msg)
         return native_rc
+    if msg and msg.startswith("No tracked"):
+        # On an OmniOS host with no bridge record, the honest answer is
+        # simply "not installed" rather than a source-tracker message.
+        try:
+            if _is_omnios_host() or remove_root:
+                print(f"omni: {target}: not installed")
+                return 1
+        except Exception:
+            pass
     print(msg)
     return 1
 

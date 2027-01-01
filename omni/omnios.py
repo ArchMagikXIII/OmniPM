@@ -1755,6 +1755,58 @@ def _dep_base(name: object) -> str:
     return _VIRTUAL_DEP_ALIASES.get(base.lower(), base)
 
 
+_DEP_CONSTRAINT_RE = re.compile(r"^([^<>=!~\s]+)\s*(>=|<=|==|=|>|<|!=)?\s*([^\s]+)?$")
+
+
+def _parse_dep_constraint(raw: object) -> tuple:
+    """Split a dependency/provides string into (base, operator, version).
+
+    Handles ``name``, ``name>=1.0``, ``name=1.0``, ``name>1.0``,
+    ``name<=2.0``, ``name<2.0``, ``name!=1.5``. Returns op="" / ver=""
+    for a bare name.
+    """
+    text = str(raw or "").strip()
+    m = _DEP_CONSTRAINT_RE.match(text)
+    if not m:
+        return _dep_base(text), "", ""
+    base, op, ver = m.group(1), (m.group(2) or ""), (m.group(3) or "")
+    return _VIRTUAL_DEP_ALIASES.get(base.lower(), base), op, ver
+
+
+def _version_satisfies(candidate_version: object, op: str, want_version: str) -> bool:
+    """True when candidate_version satisfies ``op want_version`` (bare = any)."""
+    if not op or not want_version:
+        return True
+    have = _ver_key(candidate_version)
+    want = _ver_key(want_version)
+    if op == ">=":
+        return have >= want
+    if op == "<=":
+        return have <= want
+    if op == ">":
+        return have > want
+    if op == "<":
+        return have < want
+    if op in ("=", "=="):
+        return have == want
+    if op == "!=":
+        return have != want
+    return True
+
+
+def _provides_satisfies(entry: object, op: str, want_version: str) -> bool:
+    """True when a package entry satisfies a constraint via pkgname/provides."""
+    if not isinstance(entry, dict):
+        return False
+    if _version_satisfies(entry.get("pkgver") or entry.get("version"), op, want_version):
+        return True
+    for prov in entry.get("provides") or []:
+        _pbase, pop, pver = _parse_dep_constraint(prov)
+        if pver and _version_satisfies(pver, op, want_version):
+            return True
+    return False
+
+
 def available_package_names(root: Path = Path("/"), fetch_remote: bool = True) -> set:
     """Return installed and repo package names (including provides)."""
     _db = load_db(root)
@@ -2152,7 +2204,11 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
                     "base system and is not managed by omni (use --allow-base to replace it)"
                 )
         info = by_name.get(name)
-        if name in installed_provides and name not in chain:
+        _cbase, _cop, _cver = _parse_dep_constraint(raw_name)
+        if name in installed_provides and name not in chain and not (
+            _cop and _cver
+            and not _provides_satisfies(db.get(installed_provides[name]), _cop, _cver)
+        ):
             # Satisfied by an installed package's provides (e.g. the base
             # gcc package provides libstdc++). Unless the user explicitly
             # requested this virtual name on the command line, treat it as
@@ -2161,7 +2217,9 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
             if not top:
                 seen.add(name)
                 return
-        if name in db and name not in chain:
+        if name in db and name not in chain and not (
+            _cop and _cver and not _provides_satisfies(db[name], _cop, _cver)
+        ):
             # Already installed: skip when no repo version exists (base
             # package like openssl/systemd, satisfied by the base system)
             # or when versions match. Base seeds use version "base", so a
@@ -2191,6 +2249,11 @@ def resolve(names: List[str], root: Path = Path("/"), force: bool = False,
                 seen.add(name)
                 return
             missing.append((name, list(chain)))
+            seen.add(name)
+            return
+        if _cop and _cver and not _provides_satisfies(info, _cop, _cver):
+            avail_ver = str(info.get("pkgver") or "")
+            missing.append((f"{name}{_cop}{_cver} (repo has {avail_ver or 'unknown'})", list(chain)))
             seen.add(name)
             return
         if name in chain:
@@ -2766,6 +2829,7 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
         if isinstance(entry, dict):
             add_owner(owner, entry.get("files") or [])
 
+    completed_plans: List[str] = []
     for info in plan:
         pkg = Path(str(info["file"]))
         name = str(info["pkgname"])
@@ -3104,8 +3168,16 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
             for notice in conffile_notices:
                 print(notice)
             print(f"omni: installed {name} {version}")
+            completed_plans.append(name)
         except Exception:
             rollback()
+            if completed_plans:
+                print(
+                    "omni: note: these packages were installed before the failure "
+                    f"and remain in place: {', '.join(completed_plans)} "
+                    "(remove with `omni remove <name>` if unwanted)",
+                    file=sys.stderr,
+                )
             raise
         finally:
             shutil.rmtree(backup_dir, ignore_errors=True)
@@ -3178,7 +3250,7 @@ def install_packages(names: List[str], root: Path = Path("/"), dry_run: bool = F
             if unreadable:
                 print(
                     f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
-                    "could not be read (check read permissions and that zstd is installed)",
+                    "could not be read (if they are owned by root with mode 0600, run: sudo chmod 0644 <repo>/*.omni; zstd is also required)",
                     file=sys.stderr,
                 )
             return 1
@@ -3280,7 +3352,7 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
                     if unreadable:
                         print(
                             f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
-                            "could not be read; zstd is required to read compressed .omni packages",
+                            "could not be read (if they are owned by root with mode 0600, run: sudo chmod 0644 <repo>/*.omni; zstd is required)",
                             file=sys.stderr,
                         )
                     return 1
@@ -3290,7 +3362,7 @@ def install_local_package(pkg_path: Path, root: Path = Path("/"), dry_run: bool 
                 if unreadable:
                     print(
                         f"omni: warning: {unreadable} package file(s) in the OmniOS repos "
-                        "could not be read; zstd is required to read compressed .omni packages",
+                        "could not be read (if they are owned by root with mode 0600, run: sudo chmod 0644 <repo>/*.omni; zstd is required)",
                         file=sys.stderr,
                     )
                 return 1

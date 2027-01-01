@@ -2036,3 +2036,54 @@ class TestOmniOSSecurityAndReviewFixes(unittest.TestCase):
         blocked = [d for d in decisions if d.action == "blocked"]
         self.assertEqual(len(blocked), 1)
         self.assertIn("signature verification failed", blocked[0].reason)
+
+
+class TestOmniOSDeepAuditFixes(unittest.TestCase):
+    """Regression tests from the 2027-01-01 deep audit."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.root = _root_with_repo(self.tmp)
+        self.repo = Path((self.root / "etc/omni/repos.conf").read_text().strip())
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def test_version_constraint_not_satisfied_by_old_repo(self):
+        _make_pkg(self.repo, "libfoo", "1.0", files={"usr/lib/libfoo.so": b"x"})
+        _make_pkg(self.repo, "app", "1.0", depends=["libfoo>=99.0"],
+                  files={"usr/bin/app": b"hi"})
+        with self.assertRaises(Exception):
+            omnios.resolve(["app"], self.root)
+
+    def test_version_constraint_satisfied(self):
+        _make_pkg(self.repo, "libfoo", "2.5", files={"usr/lib/libfoo.so": b"x"})
+        _make_pkg(self.repo, "app", "1.0", depends=["libfoo>=2.0"],
+                  files={"usr/bin/app": b"hi"})
+        plan = omnios.resolve(["app"], self.root)
+        self.assertEqual([p["pkgname"] for p in plan], ["libfoo", "app"])
+
+    def test_partial_install_notice_on_late_failure(self):
+        # dep installs fine, dependent fails its scriptlet -> the user must
+        # be told the dep landed (instead of silently leaving it).
+        _make_pkg(self.repo, "lib", "1.0", files={"usr/lib/lib.so": b"L"})
+        pkgpath = self.repo / "appfail-1.0.omni"
+        with tarfile.open(pkgpath, "w:gz") as tf:
+            data = b"pkgname=appfail\npkgver=1.0\narch=x86_64\ndepends=lib\n"
+            ti = tarfile.TarInfo(".PKGINFO"); ti.size = len(data); tf.addfile(ti, io.BytesIO(data))
+            script = b"post_install() { return 3; }\n"
+            ti = tarfile.TarInfo(".INSTALL"); ti.size = len(script); tf.addfile(ti, io.BytesIO(script))
+            ti = tarfile.TarInfo("usr/bin/appfail"); ti.size = 3; ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(b"APP"))
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            with self.assertRaises(RuntimeError):
+                omnios.install_packages(["appfail"], root=self.root)
+        err = buf.getvalue()
+        self.assertIn("remain in place", err)
+        self.assertIn("lib", err)
+        db = omnios.load_db(self.root)
+        self.assertIn("lib", db)
+        self.assertNotIn("appfail", db)
+
