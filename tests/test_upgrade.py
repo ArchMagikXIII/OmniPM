@@ -103,6 +103,21 @@ class TestConffilesAndUpgrade(unittest.TestCase):
                 "packages": [{"name": "app", "version": "1.0", "file": "../evil.omni", "sha256": valid_sha}],
             })
 
+    def test_adopt_recognises_kernel_cachyos_packages(self):
+        # Regression: adopt only looked for linux-* names, so a system
+        # running kernel-cachyos-rc fell back to the uname label and
+        # later tripped the manifest kernel identity check.
+        import json as _json
+        dbdir = self.root / "var/lib/omni"
+        dbdir.mkdir(parents=True, exist_ok=True)
+        db = {}
+        if (dbdir / "installed.json").is_file():
+            db = _json.loads((dbdir / "installed.json").read_text())
+        db["kernel-cachyos-rc"] = {"version": "7.4.rc5-2", "files": []}
+        (dbdir / "installed.json").write_text(_json.dumps(db))
+        state = upgrade.adopt_current_generation(self.root)
+        self.assertEqual(state["kernel"], "7.4.rc5-2")
+
     def test_generation_set_semantics(self):
         """Catalog packages are not installed unless the manifest adds them."""
         sha = "a" * 64

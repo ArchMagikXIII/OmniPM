@@ -108,7 +108,7 @@ def adopt_current_generation(root: Path = Path("/")) -> Dict[str, Any]:
         )
     db = omnios.load_db(root)
     kernel = ""
-    for kname in ("linux-omnios", "linux-cachyos", "linux-cachyos-rc", "linux"):
+    for kname in ("kernel-cachyos-rc", "kernel-cachyos", "linux-omnios", "linux-cachyos", "linux-cachyos-rc", "linux"):
         entry = db.get(kname)
         if isinstance(entry, dict) and entry.get("version"):
             kernel = str(entry["version"])
