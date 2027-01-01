@@ -69,6 +69,34 @@ class TestSymbolSkew(unittest.TestCase):
         joined = " ".join(warns)
         self.assertNotIn("gtk_enum_list_item_get_value", joined)
 
+class TestFullPackageScan(unittest.TestCase):
+    def test_scan_targets_include_libraries_not_just_bins(self):
+        # FDM regression: libQt6XcbQpa.so (a bundled library, not a
+        # launch binary) needs libxcb-cursor.so.0 -- repair must scan
+        # every ELF the package shipped, not just usr/bin launchers.
+        import json as _json
+        db = "/var/lib/omni/installed.json"
+        if not os.path.isfile(db) or not os.path.isfile("/opt/freedownloadmanager/lib/libQt6XcbQpa.so.6"):
+            self.skipTest("freedownloadmanager not installed on this host")
+        with open(db, encoding="utf-8") as fh:
+            entry = _json.load(fh)["freedownloadmanager"]
+        from omni.sonamefix import elf_targets_from_paths, missing_sonames_for_files, _OPTIONAL_PLUGIN_SONAMES
+        targets = elf_targets_from_paths(entry["files"], "/")
+        self.assertIn("/opt/freedownloadmanager/lib/libQt6XcbQpa.so.6", [str(t) for t in targets])
+        missing = [m for m in missing_sonames_for_files(targets, "/") if m not in _OPTIONAL_PLUGIN_SONAMES]
+        for want in ("libxcb-cursor.so.0", "libxcb-image.so.0", "libxcb-keysyms.so.1"):
+            if want not in missing:
+                self.skipTest(f"{want} already present on this host")
+        self.assertIn("libxcb-cursor.so.0", missing)
+
+    def test_symlinked_launcher_resolves_before_skew(self):
+        if not os.path.islink("/usr/bin/fdm"):
+            self.skipTest("fdm symlink not present")
+        from omni.sonamefix import elf_targets_from_paths
+        got = elf_targets_from_paths(["usr/bin/fdm"], "/")
+        self.assertEqual([str(g) for g in got], ["/opt/freedownloadmanager/fdm"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

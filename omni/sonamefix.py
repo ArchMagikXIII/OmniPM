@@ -291,6 +291,38 @@ def package_launch_targets(pkg_path: object, root: object = "/", limit: int = 5)
     return launch_targets_from_files(rels, root, limit=limit)
 
 
+def elf_targets_from_paths(paths, root="/", limit=400):
+    """Every installed ELF file (binaries AND libraries/plugins).
+
+    Repair must scan bundled libraries too: FDM's libQt6XcbQpa.so
+    needs libxcb-cursor/image/keysyms even though `fdm` itself loads
+    fine until the xcb platform plugin is dlopen()ed. Scanning only
+    launch binaries missed exactly those.
+    """
+    root_path = Path(str(root or "/"))
+    out = []
+    for p in paths:
+        text = str(p)
+        dest = Path(text) if text.startswith("/") else root_path / text
+        try:
+            if not dest.is_file():
+                continue
+            with open(dest, "rb") as fh:
+                if fh.read(4) != b"\x7fELF":
+                    continue
+        except OSError:
+            continue
+        # Resolve symlinks so $ORIGIN/RUNPATH math uses the real dir
+        # (e.g. /usr/bin/fdm -> /opt/freedownloadmanager/fdm).
+        try:
+            out.append(dest.resolve())
+        except OSError:
+            out.append(dest)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def soft_launch_error(
     binary: Path,
     *,
@@ -368,6 +400,17 @@ def _compat_name(soname: str) -> str:
 # libva package ships libva/libva-drm/libva-x11/libva-wayland/libva-glx;
 # Debian's libva2 does the same. Without this, libva-drm.so.2 only ever
 # tried nonexistent libva-drm/va-drm packages and repair gave up.
+# Sonames needed only by OPTIONAL plugins (Qt sqldrivers load lazily
+# via dlopen per-database-driver). Absence must not trigger repair or
+# skew warnings -- FDM ships ibase/mimer/mysql/oci/odbc/psql plugins
+# whose backends most users never have.
+_OPTIONAL_PLUGIN_SONAMES = {
+    "libfbclient.so.2", "libmimerapi.so", "libmysqlclient.so.21",
+    "libclntsh.so.23.1", "libodbc.so.2", "libodbcinst.so.2",
+    "libpq.so.5", "libsqlite3.so.0",
+}
+
+
 _SONAME_PROVIDER_MAP = {
     "libva-drm": "libva",
     "libva-x11": "libva",
@@ -854,16 +897,20 @@ def verify_and_repair_package(
         "launches": [],
     }
     local_names: set = set()
+    scan_targets: List[Path] = []
     if files is not None:
         targets = launch_targets_from_files(files, root)
+        scan_targets = elf_targets_from_paths(list(files), root)
     elif pkg_path is not None:
         members = package_members(pkg_path)
         local_names = {rel.rsplit("/", 1)[-1] for rel, _is_bin in members if rel}
         targets = package_launch_targets(pkg_path, root)
+        rels = [rel for rel, _is_bin in members if rel]
+        scan_targets = elf_targets_from_paths(rels, root)
     else:
         targets = []
     local_names.discard("")
-    if not targets:
+    if not targets and not scan_targets:
         return result
     live_root = Path(str(root or "/")).resolve() == Path("/").resolve()
     missing: List[str] = []
@@ -914,13 +961,23 @@ def verify_and_repair_package(
             for soname in target_missing:
                 if soname not in missing:
                     missing.append(soname)
+    # Merge the full-package ELF scan: bundled libraries/plugins can
+    # need sonames the launch binaries never touch directly (FDM's
+    # libQt6XcbQpa needs libxcb-cursor/image/keysyms at plugin load).
+    if scan_targets:
+        for soname in missing_sonames_for_files(scan_targets, root, provided=local_names):
+            if soname in _OPTIONAL_PLUGIN_SONAMES:
+                continue
+            if soname not in missing:
+                missing.append(soname)
+    missing = [x for x in missing if x not in _OPTIONAL_PLUGIN_SONAMES]
     root_path = Path(str(root or "/"))
     try:
-        skew_files: List[object] = []
-        if files is not None:
-            skew_files = [root_path / rel if not str(rel).startswith("/") else rel for rel in files]
-        else:
-            skew_files = list(targets)
+        skew_files: List[object] = list(scan_targets) if scan_targets else list(targets)
+        # Symlinked launchers (/usr/bin/fdm -> /opt/.../fdm) were
+        # skew-checked via their link dir, missing $ORIGIN/lib RUNPATH
+        # resolution -- elf_targets_from_paths resolves symlinks.
+        skew_files = [f for f in skew_files if "sqldrivers" not in str(f)]
         for _w in symbol_skew_warnings(skew_files, root, provided=local_names):
             log(_w)
     except Exception:
