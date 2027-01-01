@@ -289,7 +289,7 @@ class TestUpdatePlanCli(unittest.TestCase):
                 "omni.cli._build_update_plan",
                 return_value=([], ["Update plan:", "  pkga: 1.0 -> 2.0 upgrade"]),
             ),
-            mock.patch("omni.cli._update_steps") as steps,
+            mock.patch("omni.cli._update_steps", return_value=[("System update", [["sudo", "pacman", "-Syu"]])]) as steps,
             mock.patch("omni.cli._self_update_available", return_value=False),
             mock.patch("omni.cli._has_converted_installs", return_value=False),
             mock.patch("omni.cli._native_installed_packages", return_value=[]),
@@ -298,7 +298,9 @@ class TestUpdatePlanCli(unittest.TestCase):
             rc = cmd_update(types.SimpleNamespace(yes=False, plan=True))
         self.assertEqual(rc, 0)
         self.assertIn("pkga: 1.0 -> 2.0 upgrade", buf.getvalue())
-        steps.assert_not_called()
+        # Block 3: --plan renders the step list (never executes steps).
+        self.assertIn("Steps that would run:", buf.getvalue())
+        steps.assert_called_once()
 
 
 if __name__ == "__main__":

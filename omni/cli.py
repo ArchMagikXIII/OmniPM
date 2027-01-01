@@ -1955,7 +1955,23 @@ def _npm_update_cmd() -> List[str]:
     return ["sudo", "npm", "update", "-g", "--prefix", prefix]
 
 
-def _update_steps(info, yes: bool = False) -> List[tuple[str, List[List[str]]]]:
+# Block 3: update-step opt-outs. Keys are canonical step ids; each may be
+# skipped via --skip-<id> on `omni update` or OMNI_UPDATE_SKIP_<ID>=1.
+# The system update step itself is never skippable (it is the point).
+_UPDATE_STEP_IDS = ("aur", "fwupd", "ollama", "npm", "snap", "pipx",
+                    "flatpak", "self", "converted")
+
+
+def _update_skip_set(explicit=()) -> set:
+    """Canonical ids of update steps to skip: explicit plus env opt-outs."""
+    skip = {str(s).strip().lower().replace("-", "_") for s in (explicit or ())}
+    for sid in _UPDATE_STEP_IDS:
+        if _env_truthy("OMNI_UPDATE_SKIP_" + sid.upper()):
+            skip.add(sid)
+    return skip - {"system"}
+
+
+def _update_steps(info, yes: bool = False, skip=(), blocked_names=()) -> List[tuple[str, List[List[str]]]]:
     """Whole-system update steps as (label, [argv, ...]) in topgrade order.
 
     Only ecosystems actually present on the host are included: native system
@@ -1967,14 +1983,20 @@ def _update_steps(info, yes: bool = False) -> List[tuple[str, List[List[str]]]]:
     steps: List[tuple[str, List[List[str]]]] = []
     mgrs = set(info.package_managers)
     family = info.distro_family
+    skip_set = _update_skip_set(skip)
+    blocked_names = tuple(blocked_names or ())
 
     if family == "arch" or (family == "unknown" and ("pacman" in mgrs or "yay" in mgrs or "paru" in mgrs)):
-        # yay/paru already perform a full repo+AUR upgrade; don't also run pacman -Syu.
         yes_flag = ["--noconfirm"] if yes else []
-        if "yay" in mgrs:
-            steps.append(("System update", [["yay", "-Syu", *yes_flag]]))
-        elif "paru" in mgrs:
-            steps.append(("System update", [["paru", "-Syu", *yes_flag]]))
+        # Block 3: a blanket yay/paru -Syu would upgrade plan-blocked
+        # packages anyway. When anything is blocked, fall back to pacman
+        # for official repos and leave AUR alone this run; --skip-aur
+        # does the same without blocked packages.
+        use_helper = (("yay" in mgrs or "paru" in mgrs)
+                      and "aur" not in skip_set and not blocked_names)
+        if use_helper:
+            helper = "yay" if "yay" in mgrs else "paru"
+            steps.append(("System update", [[helper, "-Syu", *yes_flag]]))
         elif "pacman" in mgrs:
             steps.append(("System update", [["sudo", "pacman", "-Syu", *yes_flag]]))
     elif family == "debian" and ("apt" in mgrs or "apt-get" in mgrs):
@@ -1998,7 +2020,7 @@ def _update_steps(info, yes: bool = False) -> List[tuple[str, List[List[str]]]]:
         # pacdiff is always interactive; skip it in -y/automated updates.
         steps.append(("Configuration update", [["pacdiff"]]))
     flatpak_yes = ["--noninteractive"] if yes else []
-    if shutil.which("flatpak"):
+    if shutil.which("flatpak") and "flatpak" not in skip_set:
         if _flatpak_has_remotes("--user"):
             steps.append(
                 ("Flatpak User Packages", [["flatpak", "update", *flatpak_yes, "--user"]])
@@ -2007,15 +2029,15 @@ def _update_steps(info, yes: bool = False) -> List[tuple[str, List[List[str]]]]:
             steps.append(
                 ("Flatpak System Packages", [["flatpak", "update", *flatpak_yes, "--system"]])
             )
-    if shutil.which("snap"):
+    if shutil.which("snap") and "snap" not in skip_set:
         steps.append(("Snap", [["sudo", "snap", "refresh"]]))
-    if shutil.which("pipx"):
+    if shutil.which("pipx") and "pipx" not in skip_set:
         steps.append(("pipx", [["pipx", "upgrade-all"]]))
-    if shutil.which("npm"):
+    if shutil.which("npm") and "npm" not in skip_set:
         steps.append(("Node Package Manager", [_npm_update_cmd()]))
     if shutil.which("tldr"):
         steps.append(("tldr", [["tldr", "--update"]]))
-    if shutil.which("fwupdmgr"):
+    if shutil.which("fwupdmgr") and "fwupd" not in skip_set:
         fwupd_update = ["fwupdmgr", "update"] + (["-y"] if yes else [])
         steps.append(
             ("fwupd", [["fwupdmgr", "refresh", "--force"], fwupd_update])
@@ -2024,7 +2046,7 @@ def _update_steps(info, yes: bool = False) -> List[tuple[str, List[List[str]]]]:
         steps.append(("micro", [["micro", "-plugin", "update"]]))
     if shutil.which("opencode"):
         steps.append(("OpenCode", [["opencode", "plugin", "update"]]))
-    models = _ollama_models()
+    models = [] if "ollama" in skip_set else _ollama_models()
     if models:
         steps.append(("Ollama", [["ollama", "pull", model] for model in models]))
     return steps
@@ -2810,7 +2832,11 @@ def _native_installed_packages() -> List[Tuple[str, str]]:
 
 
 def _build_update_plan(info: Any) -> Tuple[List[Any], List[str]]:
-    """Build the per-package update plan (newest source + conflict checks)."""
+    """Build the per-package update plan (newest source + conflict checks).
+
+    Block 3: a plan-build failure is reported on stderr and returned as
+    a sentinel line so cmd_update can mark the plan as failed/blind
+    instead of silently proceeding with an empty plan."""
     try:
         from .bridge import get_package_origins, list_installs
         from .updates import format_plan, plan_updates
@@ -2819,8 +2845,9 @@ def _build_update_plan(info: Any) -> Tuple[List[Any], List[str]]:
         origins = get_package_origins()
         decisions = plan_updates(info, converted=converted, origins=origins)
         return decisions, format_plan(decisions)
-    except Exception:
-        return [], []
+    except Exception as e:
+        print(f"[omni] warning: update plan could not be built: {e}", file=sys.stderr)
+        return [], [f"[omni] plan unavailable: {e}"]
 
 
 def _snapshot_before_update() -> Optional[str]:
@@ -2845,18 +2872,43 @@ def cmd_update(args: argparse.Namespace) -> int:
     Omni-native package listing — then a summary of every step."""
     info = detect_system()
     _plan_decisions, plan_lines = _build_update_plan(info)
+    plan_unavailable = bool(plan_lines) and plan_lines[0].startswith("[omni] plan unavailable")
+    blocked_decisions = [d for d in (_plan_decisions or []) if getattr(d, "action", "") == "blocked"]
+    blocked_names = tuple(str(getattr(d, "name", "")) for d in blocked_decisions if getattr(d, "name", None))
+    skip_flags = tuple(sid for sid in _UPDATE_STEP_IDS if getattr(args, "skip_" + sid, False))
+    skip_set = _update_skip_set(skip_flags)
 
     if getattr(args, "plan", False):
+        # Block 3 honesty: --plan shows EVERY step that would run (nothing
+        # silently omitted) and exits 1 when decisions are blocked or the
+        # plan could not be built, instead of a cheerful 0.
         if plan_lines:
             for line in plan_lines:
                 print(line)
         else:
             print("No installed packages found to plan updates for.")
-        return 0
+        steps = _update_steps(info, yes=bool(args.yes), skip=skip_set, blocked_names=blocked_names)
+        print("Steps that would run:")
+        any_step = False
+        if _self_update_available() and "self" not in skip_set:
+            print("  Self update")
+            any_step = True
+        for lbl, cmds in steps:
+            any_step = True
+            rendered = "; ".join(shlex.join(c) for c in cmds)
+            print(f"  {lbl}: {rendered}")
+        if _has_converted_installs() and "converted" not in skip_set:
+            print("  Converted packages: rebuild/reinstall converted installs")
+            any_step = True
+        if not any_step:
+            print("  (no steps)")
+        if blocked_names:
+            print(f"Blocked (will not be upgraded by the plan step): {', '.join(blocked_names)}")
+        return 1 if (plan_unavailable or blocked_names) else 0
 
-    steps = _update_steps(info, yes=bool(args.yes))
-    self_available = _self_update_available()
-    has_converted = _has_converted_installs()
+    steps = _update_steps(info, yes=bool(args.yes), skip=skip_set, blocked_names=blocked_names)
+    self_available = _self_update_available() and "self" not in skip_set
+    has_converted = _has_converted_installs() and "converted" not in skip_set
     native_packages = _native_installed_packages()
     omnios_upgrade_decisions = [
         d for d in _plan_decisions
@@ -2893,7 +2945,26 @@ def cmd_update(args: argparse.Namespace) -> int:
         print("\n[Omni-native packages]")
         for pkg_name, version in native_packages:
             print(f"  {pkg_name} {version}".rstrip())
-        print("Omni-native packages are listed here; they are upgraded by `omni update` like other packages (rolling).")
+        print("Omni-native packages are listed here only; `omni update` does not upgrade them (no native rolling updater yet).")
+    if blocked_names:
+        print(f"\nBlocked packages (not upgraded by omni): {', '.join(blocked_names)}")
+    # Block 3: show the exact steps about to run before confirming.
+    print("\nSteps that will run:")
+    _shown = False
+    if self_available:
+        print("  Self update")
+        _shown = True
+    for _lbl, _cmds in steps:
+        _shown = True
+        print(f"  {_lbl}: {'; '.join(shlex.join(c) for c in _cmds)}")
+    if omnios_upgrades:
+        print(f"  OmniOS packages: {', '.join(omnios_upgrades)}")
+        _shown = True
+    if has_converted:
+        print("  Converted packages: rebuild/reinstall converted installs")
+        _shown = True
+    if not _shown:
+        print("  (none)")
     if not args.yes:
         if not sys.stdin.isatty():
             # still run in non-interactive contexts only when explicitly confirmed by flag
@@ -2923,16 +2994,28 @@ def cmd_update(args: argparse.Namespace) -> int:
     if args.yes:
         update_env = dict(os.environ)
         update_env.setdefault("DEBIAN_FRONTEND", "noninteractive")
+    # Block 3: per-step timeout (env-overridable) so one hung tool cannot
+    # hang the whole update forever.
+    try:
+        _step_timeout = int(os.environ.get("OMNI_UPDATE_STEP_TIMEOUT", "1800"))
+    except ValueError:
+        _step_timeout = 1800
+    if _step_timeout <= 0:
+        _step_timeout = 1800
     for name, cmds in steps:
         print(f"\n[{name}]")
         step_ok = True
         for cmd in cmds:
-            run_kwargs: dict[str, Any] = {}
+            run_kwargs: dict[str, Any] = {"timeout": _step_timeout}
             if args.yes:
                 run_kwargs["stdin"] = subprocess.DEVNULL
                 run_kwargs["env"] = update_env
             try:
                 p = subprocess.run(cmd, **run_kwargs)
+            except subprocess.TimeoutExpired:
+                print(f"[omni] {name} step timed out after {_step_timeout}s: {shlex.join(cmd)}")
+                step_ok = False
+                continue
             except (OSError, subprocess.SubprocessError) as e:
                 print(f"[omni] {name} step failed to run: {e}")
                 step_ok = False
@@ -2986,8 +3069,13 @@ def cmd_update(args: argparse.Namespace) -> int:
         print(f"{name}: {'OK' if ok else 'FAILED'}")
     if native_packages:
         listed = ", ".join(f"{n} {v}".rstrip() for n, v in native_packages)
-        print(f"Omni-native packages (not upgraded): {listed}")
-    return 0 if all(ok for _name, ok in results) else 1
+        # Block 3: native packages are listed, never upgraded by update —
+        # say so once, honestly (no contradictory "upgraded" claim).
+        print(f"Omni-native packages (listed, not upgraded by update): {listed}")
+    if blocked_names:
+        print(f"Blocked packages (not upgraded): {', '.join(blocked_names)}")
+    _summary_ok = all(ok for _name, ok in results)
+    return 0 if (_summary_ok and not plan_unavailable) else 1
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
@@ -5713,9 +5801,12 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--json", action="store_true", help="Output JSON")
     m.set_defaults(func=cmd_mappings)
 
-    u = sub.add_parser("update", help="Update system packages across detected package managers (like topgrade)")
+    u = sub.add_parser("update", help="Show and run every update step (opt out per step with --skip-*, or OMNI_UPDATE_SKIP_*=1)")
     u.add_argument("-y", "--yes", action="store_true", help="Do not prompt / pass non-interactive flags where supported")
-    u.add_argument("--plan", action="store_true", help="Show the update plan (source, newest version, conflict checks) without updating")
+    u.add_argument("--plan", action="store_true", help="Show the full update plan (steps + packages) without updating; exits 1 when packages are blocked or the plan could not be built")
+    for _sid in _UPDATE_STEP_IDS:
+        u.add_argument("--skip-" + _sid.replace("_", "-"), action="store_true",
+                       help=f"Skip the {_sid} update step (or set OMNI_UPDATE_SKIP_{_sid.upper()}=1)")
     u.set_defaults(func=cmd_update)
 
     ug = sub.add_parser("upgrade", help="Rolling system upgrade: update OmniOS to the newest package versions in the signed repos (alias of `omni update` on OmniOS; --manifest keeps signed-manifest mode)")

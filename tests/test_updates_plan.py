@@ -17,8 +17,13 @@ class FakeInfo:
 
 
 class TestVersionKey(unittest.TestCase):
-    def test_epoch_ignored(self):
-        self.assertEqual(version_key("1:2.0"), version_key("2.0"))
+    def test_epoch_is_significant(self):
+        self.assertGreater(version_key("1:0.1"), version_key("2.0"))
+        self.assertGreater(version_key("2:1.0"), version_key("1:9.9"))
+
+    def test_tilde_prerelease_sorts_below_release(self):
+        self.assertLess(version_key("1.0~rc1"), version_key("1.0"))
+        self.assertLess(version_key("1.0~rc1"), version_key("1.0~rc2"))
 
     def test_numeric_ordering(self):
         self.assertLess(version_key("1.9"), version_key("1.10"))

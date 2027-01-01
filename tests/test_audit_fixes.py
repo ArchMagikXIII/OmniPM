@@ -711,6 +711,7 @@ class DryRunAndSafetyTests(unittest.TestCase):
             mock.patch.object(cli, "_self_update_available", return_value=False),
             mock.patch.object(cli, "_has_converted_installs", return_value=False),
             mock.patch.object(cli, "_native_installed_packages", return_value=[]),
+            mock.patch.object(cli, "_build_update_plan", return_value=([], [])),
             mock.patch.object(
                 cli,
                 "_snapshot_before_update",
@@ -881,6 +882,7 @@ class DryRunAndSafetyTests(unittest.TestCase):
             mock.patch.object(cli, "_self_update_available", return_value=False),
             mock.patch.object(cli, "_has_converted_installs", return_value=False),
             mock.patch.object(cli, "_native_installed_packages", return_value=[]),
+            mock.patch.object(cli, "_build_update_plan", return_value=([], [])),
             mock.patch.object(cli, "_snapshot_before_update", return_value=None),
             mock.patch.object(cli.subprocess, "run", side_effect=fake_run),
             contextlib.redirect_stdout(io.StringIO()),

@@ -18,11 +18,27 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 
 def version_key(version: str) -> tuple:
-    """Tolerant version ordering key (epochs ignored, numeric parts sorted)."""
+    """Tolerant version ordering key with epoch and prerelease handling.
+
+    Epoch (``1:2.0``) is the most significant component and never dropped:
+    ``1:0.1`` sorts above ``2.0``. A ``~`` suffix marks a prerelease and
+    sorts *below* the plain release (``1.0~rc1 < 1.0``), matching Debian/
+    RPM conventions instead of treating ``rc`` as a newer segment.
+    """
     v = (version or "").strip()
+    epoch = 0
     if ":" in v and v.split(":", 1)[0].isdigit():
-        v = v.split(":", 1)[1]
-    key: List[tuple] = []
+        epoch_s, v = v.split(":", 1)
+        epoch = int(epoch_s)
+    tilde = "~" in v
+    # The epoch tuple (2, epoch) sorts above every (0/1, ...) segment.
+    # A "~" prerelease marker must sit BEFORE the release segments so
+    # 1.0~rc1 < 1.0 (segments differ at the marker position); appending
+    # it after the segments would make it a mere suffix and 1.0~rc1 > 1.0
+    # by tuple length. Marker (0, -1) sorts below any real segment.
+    key: List[tuple] = [(2, epoch, "")]
+    if tilde:
+        key.append((0, -1, ""))
     for part in re.split(r"[^0-9A-Za-z]+", v):
         if not part:
             continue
@@ -212,7 +228,21 @@ def collect_installed(
             foreign=foreign,
         )
 
-    if family == "arch" or "pacman" in managers:
+    # Family wins over binary presence: a Debian host with a stray pacman on
+    # PATH must collect via dpkg, not pacman. Only when the family is
+    # unknown do manager binaries (in _family_from preference order) decide.
+    _FAMILY_MANAGERS = {
+        "arch": ("pacman",),
+        "debian": ("dpkg-query", "apt"),
+        "fedora": ("rpm", "dnf"),
+        "void": ("xbps-query", "xbps-install"),
+        "suse": ("rpm",),
+        "omnios": ("omni",),
+    }
+    _want = _FAMILY_MANAGERS.get(family)
+    def _has(*names: str) -> bool:
+        return any(n in managers or _which(n) for n in names)
+    if family == "arch" or (family == "unknown" and _want is None and _has("pacman")) or (family == "unknown" and "pacman" in managers):
         code, out, _err = _run(["pacman", "-Q"])
         if code != 0 and not out.strip():
             return packages
@@ -237,7 +267,7 @@ def collect_installed(
             packages.append(build(name, version, is_foreign, default_kind))
         return packages
 
-    if family == "debian" or "apt" in managers or "dpkg-query" in managers:
+    if family == "debian" or (family == "unknown" and _has("dpkg-query", "apt")):
         if not _which("dpkg-query"):
             return packages
         code, out, _err = _run(
@@ -251,7 +281,7 @@ def collect_installed(
                 packages.append(build(parts[0], parts[1], False, "debian"))
         return packages
 
-    if family == "fedora" or "dnf" in managers:
+    if family == "fedora" or (family == "unknown" and _has("rpm", "dnf")):
         if not _which("rpm"):
             return packages
         code, out, _err = _run(["rpm", "-qa", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\n"], timeout=60)
@@ -263,7 +293,7 @@ def collect_installed(
                 packages.append(build(parts[0], parts[1], False, "fedora"))
         return packages
 
-    if family == "void" or "xbps-install" in managers:
+    if family == "void" or (family == "unknown" and _has("xbps-query", "xbps-install")):
         if not _which("xbps-query"):
             return packages
         code, out, _err = _run(["xbps-query", "-l"], timeout=60)

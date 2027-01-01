@@ -11,6 +11,7 @@ from unittest import mock
 import omni.mappings as mappings_module
 from omni import backend
 from omni import cli as cli_module
+from omni import updates
 from omni import bridge as bridge_module
 from omni.cli import (
     _fetch_aur_git_url,
@@ -659,7 +660,7 @@ class TestCliSafetyAndParsing(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("[Omni-native packages]", out)
         self.assertIn("hello 1.0-1", out)
-        self.assertIn("Omni-native packages (not upgraded): hello 1.0-1", out)
+        self.assertIn("Omni-native packages (listed, not upgraded by update): hello 1.0-1", out)
 
     def test_cmd_update_lists_native_before_noninteractive_gate(self):
         buf = io.StringIO()
@@ -1169,3 +1170,108 @@ class ToolchainVersionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBlock3UpdateBlastRadius(unittest.TestCase):
+    """Block 3: opt-outs, --plan honesty, timeouts, blocked != blanket."""
+
+    def _info(self, family="arch", managers=("pacman",)):
+        return SystemInfo(distro_family=family, package_managers=list(managers),
+                          primary_manager=(list(managers)[0] if managers else None))
+
+    def test_skip_flags_and_env(self):
+        with mock.patch.dict(os.environ, {"OMNI_UPDATE_SKIP_FWUPD": "1"}):
+            self.assertIn("fwupd", cli_module._update_skip_set(["aur"]))
+            self.assertIn("aur", cli_module._update_skip_set(["aur"]))
+            self.assertNotIn("system", cli_module._update_skip_set(["system"]))
+
+    def test_update_steps_skip_fwupd_and_ollama(self):
+        info = self._info("unknown", ())
+        def fake_which(t):
+            return t in ("fwupdmgr", "ollama")
+        with mock.patch("omni.cli.shutil.which", side_effect=fake_which), mock.patch(
+            "omni.cli._ollama_models", return_value=["llama3"]
+        ):
+            labels = [n for n, _ in cli_module._update_steps(info, skip=("fwupd", "ollama"))]
+        self.assertEqual(labels, [])
+
+    def test_blocked_names_disable_blanket_helper(self):
+        info = self._info("arch", ("pacman", "yay"))
+        steps = cli_module._update_steps(info, blocked_names=("evilpkg",))
+        cmds = [c for _n, cs in steps for c in cs]
+        self.assertIn(["sudo", "pacman", "-Syu"], cmds)
+        self.assertNotIn(["yay", "-Syu"], cmds)
+        steps2 = cli_module._update_steps(info)
+        cmds2 = [c for _n, cs in steps2 for c in cs]
+        self.assertIn(["yay", "-Syu"], cmds2)
+
+    def test_skip_aur_uses_pacman(self):
+        info = self._info("arch", ("pacman", "yay"))
+        steps = cli_module._update_steps(info, skip=("aur",))
+        cmds = [c for _n, cs in steps for c in cs]
+        self.assertIn(["sudo", "pacman", "-Syu"], cmds)
+
+    def test_plan_lists_steps_and_returns_1_when_blocked(self):
+        decision = updates.UpdateDecision("app", "1.0", "blocked", "2.0", "arch", reason="conflict")
+        buf = io.StringIO()
+        info = self._info("arch", ("pacman",))
+        with mock.patch("omni.cli.detect_system", return_value=info), mock.patch(
+            "omni.cli._build_update_plan", return_value=([decision], ["Update plan:"])
+        ), mock.patch("omni.cli._update_steps", return_value=[("System update", [["sudo", "pacman", "-Syu"]])]), mock.patch(
+            "omni.cli._self_update_available", return_value=False
+        ), mock.patch("omni.cli._has_converted_installs", return_value=False), contextlib.redirect_stdout(buf):
+            rc = cli_module.cmd_update(types.SimpleNamespace(yes=False, plan=True))
+        out = buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("Steps that would run:", out)
+        self.assertIn("pacman", out)
+        self.assertIn("Blocked", out)
+
+    def test_plan_unavailable_returns_1(self):
+        buf = io.StringIO()
+        info = self._info("arch", ("pacman",))
+        with mock.patch("omni.cli.detect_system", return_value=info), mock.patch(
+            "omni.cli._build_update_plan", return_value=([], ["[omni] plan unavailable: boom"])
+        ), mock.patch("omni.cli._update_steps", return_value=[]), mock.patch(
+            "omni.cli._self_update_available", return_value=False
+        ), mock.patch("omni.cli._has_converted_installs", return_value=False), contextlib.redirect_stdout(buf):
+            rc = cli_module.cmd_update(types.SimpleNamespace(yes=False, plan=True))
+        self.assertEqual(rc, 1)
+
+    def test_step_timeout_is_passed_and_handled(self):
+        import subprocess as sp
+        calls = []
+        def fake_run(cmd, **kw):
+            calls.append(kw)
+            raise sp.TimeoutExpired(cmd, kw.get("timeout", 0))
+        info = object()
+        buf = io.StringIO()
+        with mock.patch("omni.cli.detect_system", return_value=info), mock.patch(
+            "omni.cli._build_update_plan", return_value=([], [])
+        ), mock.patch("omni.cli._update_steps", return_value=[("System update", [["fake-syscmd"]])]), mock.patch(
+            "omni.cli._self_update_available", return_value=False
+        ), mock.patch("omni.cli._has_converted_installs", return_value=False), mock.patch(
+            "omni.cli._native_installed_packages", return_value=[]
+        ), mock.patch("omni.cli._snapshot_before_update", return_value=None), mock.patch(
+            "omni.cli.subprocess.run", side_effect=fake_run
+        ), mock.patch.dict(os.environ, {"OMNI_UPDATE_STEP_TIMEOUT": "5"}), contextlib.redirect_stdout(buf):
+            rc = cli_module.cmd_update(types.SimpleNamespace(yes=True))
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls[0].get("timeout"), 5)
+        self.assertIn("timed out after 5s", buf.getvalue())
+
+    def test_collect_installed_family_wins_over_pacman_binary(self):
+        # Debian host with a stray pacman on PATH must use dpkg, not pacman.
+        info = SystemInfo(distro_family="debian", package_managers=["apt", "pacman"], primary_manager="apt")
+        def fake_run(cmd, timeout=30):
+            if cmd and cmd[0] == "dpkg-query":
+                return 0, "libc6 2.39\n", ""
+            if cmd and cmd[0] == "pacman":
+                raise AssertionError("pacman must not be used on a debian host")
+            return 1, "", ""
+        with mock.patch.object(updates, "_run", side_effect=fake_run), mock.patch.object(
+            updates, "_which", side_effect=lambda n: n in ("dpkg-query", "pacman")
+        ):
+            pkgs = updates.collect_installed(info)
+        kinds = {p.name: p.source_kind for p in pkgs}
+        self.assertEqual(kinds.get("libc6"), "debian")
