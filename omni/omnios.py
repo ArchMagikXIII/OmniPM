@@ -210,7 +210,9 @@ def _load_pkginfo_disk_cache(path: Path) -> None:
             clean = {str(k): v for k, v in info.items() if isinstance(k, str)}
             _PKGINFO_CACHE[(abs_text, mtime_ns, size, tool)] = _copy_pkginfo(clean)
         else:
-            _PKGINFO_CACHE[(abs_text, mtime_ns, size, tool)] = None
+            # Stored failure from an older version: drop it so the file
+            # is re-read instead of staying "unreadable" forever.
+            pruned = True
     if pruned:
         _PKGINFO_DISK_DIRTY = True
 
@@ -382,8 +384,15 @@ def read_pkginfo(pkg_path: Path) -> Optional[Dict[str, object]]:
     abs_path = key[0]
     for old_key in [k for k in _PKGINFO_CACHE if k[0] == abs_path and k != key]:
         del _PKGINFO_CACHE[old_key]
-    _PKGINFO_CACHE[key] = info
-    _PKGINFO_DISK_DIRTY = True
+    # Never cache a failure: a transient permission/IO error must not
+    # poison the persistent cache (146 root-owned 0600 packages stayed
+    # "unreadable" forever even after chmod, because mtime/size were
+    # unchanged and the cached None was trusted).
+    if info is not None:
+        _PKGINFO_CACHE[key] = info
+        _PKGINFO_DISK_DIRTY = True
+    else:
+        _PKGINFO_CACHE.pop(key, None)
     return _copy_pkginfo(info) if info is not None else None
 
 
