@@ -304,6 +304,87 @@ def _ensure_aur_prerequisites(args: argparse.Namespace) -> int:
 
 _AUR_NATIVE_TOOLS = ("bash", "gcc", "g++", "make", "cmake", "ninja", "git", "curl", "tar", "zstd")
 
+# Arch build-prerequisite names that are satisfied by an existing native
+# toolchain under a different package/binary name on OmniOS. Values are
+# (required commands, native package alternatives). In particular Arch
+# `rustup` must not be converted and installed over an OmniOS `cargo`
+# package: its payload owns /usr/bin/cargo and would steal rustc/cargo.
+_AUR_NATIVE_PREREQ_ALIASES: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
+    "rustup": (("cargo", "rustc"), ("cargo", "rust", "rustc")),
+    "rust": (("cargo", "rustc"), ("cargo", "rustc", "rustup")),
+    "cargo": (("cargo",), ("rust", "rustc", "rustup")),
+    "rustc": (("rustc",), ("rust", "cargo", "rustup")),
+}
+
+
+def _aur_native_prereq_available(name: str) -> bool:
+    """True when an Arch prereq is already satisfied by host commands."""
+    if shutil.which(name):
+        return True
+    aliases = _AUR_NATIVE_PREREQ_ALIASES.get(name)
+    if not aliases:
+        return False
+    cmds, _pkgs = aliases
+    return bool(cmds) and all(shutil.which(cmd) for cmd in cmds)
+
+
+def _aur_native_prereq_provider(
+    name: str,
+    db: Dict[str, Any],
+    idx: Dict[str, Any],
+) -> Tuple[bool, Optional[str]]:
+    """Return (satisfied, native repo package) for an Arch prereq alias."""
+    aliases = _AUR_NATIVE_PREREQ_ALIASES.get(name)
+    if not aliases:
+        return False, None
+    _cmds, pkgs = aliases
+    installed_provides = set()
+    for entry in db.values():
+        if isinstance(entry, dict):
+            for prov in entry.get("provides") or []:
+                installed_provides.add(str(prov).split(">")[0].split("<")[0].split("=")[0].strip())
+    for pkg in pkgs:
+        if pkg in db or pkg in installed_provides:
+            return True, None
+    for pkg in pkgs:
+        info = idx.get(pkg)
+        if isinstance(info, dict):
+            return False, str(info.get("pkgname") or pkg)
+    return False, None
+
+
+def _omnios_package_file_conflict(
+    pkg_path: str,
+    root: str = "/",
+) -> Optional[Tuple[str, str]]:
+    """Return (rel, owner) if a .omni payload overwrites another package's file."""
+    from pathlib import Path as _P
+    from . import omnios
+
+    db = omnios.load_db(_P(root or "/"))
+    info = omnios.read_pkginfo(_P(pkg_path)) or {}
+    name = str(info.get("pkgname") or "")
+    owners: Dict[str, str] = {}
+    for owner, entry in db.items():
+        if not isinstance(entry, dict) or owner == name:
+            continue
+        for rel in entry.get("files") or []:
+            owners[omnios._canon_rel(str(rel))] = str(owner)
+    try:
+        with omnios._tar_open(_P(pkg_path)) as tf:
+            for member in tf.getmembers():
+                if member.isdir():
+                    continue
+                rel = omnios._canon_rel(member.name)
+                if rel in (".PKGINFO", ".INSTALL"):
+                    continue
+                owner = owners.get(rel)
+                if owner and owner != name:
+                    return rel, owner
+    except Exception:
+        return None
+    return None
+
 
 def _ensure_aur_native_prerequisites(args: argparse.Namespace) -> int:
     if os.geteuid() == 0:
@@ -363,7 +444,7 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
         return 1
     archs = (meta.get("arch") or "x86_64").split()
     arch = "x86_64" if "x86_64" in archs else (archs[0] if archs else "x86_64")
-    missing = [t for t in (meta.get("makedepends") or "").split() if shutil.which(t) is None]
+    missing = [t for t in (meta.get("makedepends") or "").split() if not _aur_native_prereq_available(t)]
     # Auto-install build prerequisites (makedepends + runtime depends
     # whose -dev files CGO/pkg-config builds need, e.g. cliamp needs
     # flac.pc/libmpg123.pc). Refusing with "install them yourself" made
@@ -375,6 +456,7 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
         + [(d.split(">")[0].split("<")[0].split("=")[0].strip()) for d in (meta.get("depends") or "").split()]
     ))
     _want = [w for w in _want if w and w not in ("glibc", "gcc-libs", "libstdc++")]
+    _satisfied_prereqs = set()
     if _want and not getattr(args, "dry_run", False):
         try:
             from .omnios import load_db as _ldb, _repo_package_index as _rpi, _dep_base
@@ -385,12 +467,23 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
             _dbnow = _ldb(_P("/"))
             _idx = _rpi(_P("/"))
             for _w in _want:
-                if shutil.which(_w):
+                if _aur_native_prereq_available(_w):
                     continue
                 _ent = _dbnow.get(_w)
                 if isinstance(_ent, dict):
+                    _satisfied_prereqs.add(_w)
                     continue
                 if any(_w in {_dep_base(_pr) for _pr in (e.get("provides") or [])} for e in _dbnow.values() if isinstance(e, dict)):
+                    _satisfied_prereqs.add(_w)
+                    continue
+                _alias_ok, _alias_pkg = _aur_native_prereq_provider(_w, _dbnow, _idx)
+                if _alias_ok:
+                    _satisfied_prereqs.add(_w)
+                    continue
+                if _alias_pkg:
+                    _satisfied_prereqs.add(_w)
+                    if _alias_pkg not in _todo:
+                        _todo.append(_alias_pkg)
                     continue
                 if _w in _idx:
                     _todo.append(_w)
@@ -409,6 +502,14 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
                         if _srcpath:
                             _res = _c2o(str(_srcpath), out_dir=_dl)
                             if _res.ok and _res.target_package:
+                                _conflict = _omnios_package_file_conflict(str(_res.target_package), root="/")
+                                if _conflict:
+                                    print(
+                                        f"[omni] Skipping converted {_w} for {base}: "
+                                        f"/{_conflict[0]} is owned by {_conflict[1]}; "
+                                        "keeping the existing package."
+                                    )
+                                    continue
                                 print(f"[omni] Installing {_w} (converted from Arch) for {base}...")
                                 # Convert the package's OWN missing deps
                                 # too (yt-dlp -> yt-dlp-ejs -> deno):
@@ -443,7 +544,7 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
                 print(f"[omni] Could not install build prerequisites for {base}; refusing to guess. Install them (e.g. `omni install <name>`) and retry.")
                 return 1
     if missing:
-        _still = [t for t in missing if shutil.which(t) is None]
+        _still = [t for t in missing if not _aur_native_prereq_available(t) and t not in _satisfied_prereqs]
         if _still:
             print(f"[omni] Missing makedepends for {base}: {', '.join(_still)}. Install them (e.g. `omni install <name>`) and retry. Refusing to guess.")
             return 1
