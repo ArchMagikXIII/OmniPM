@@ -1092,7 +1092,6 @@ def cmd_install(args: argparse.Namespace) -> int:
                     root=install_root,
                     dry_run=bool(args.dry_run),
                     force=bool(getattr(args, "force", False)),
-                    allow_replace=True,
                     allow_base=bool(getattr(args, "allow_base", False)),
                 )
         # Not in OmniOS repos: warn when repo files exist but cannot be read.
@@ -2908,8 +2907,6 @@ def cmd_update(args: argparse.Namespace) -> int:
             dry_run=False,
             force=False,
             expected_versions=omnios_expected_versions or None,
-            allow_replace=True,
-            allow_base=True,
             **extra_kwargs,
         )
         results.append(("OmniOS packages", rc == 0))
@@ -3056,8 +3053,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     extra = {"expected_hashes": expected_hashes} if expected_hashes else {}
     rc = _omnios_install_command(
         names, root=str(root), dry_run=False, force=False,
-        expected_versions=expected_versions or None,
-        allow_replace=True, allow_base=True, **extra,
+        expected_versions=expected_versions or None, **extra,
     )
     if rc == 0:
         try:
@@ -3259,7 +3255,7 @@ def _cmd_self_update_omnios(args: argparse.Namespace) -> int:
         [_OMNIPM_PACKAGE], root="/", dry_run=False, force=False,
         expected_versions=expected_versions,
         expected_hashes=extra or None,
-        allow_replace=True, allow_base=True,
+        allow_replace=True,
     )
 
 

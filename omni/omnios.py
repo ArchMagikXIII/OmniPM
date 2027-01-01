@@ -74,6 +74,83 @@ def _norm(name: str) -> str:
     return name[2:] if name.startswith("./") else name
 
 
+def _canon_rel(name: object) -> str:
+    """Canonical relative path: collapse ./ // and .. segments.
+
+    ``_norm`` strips only one leading ``./`` (so ``././etc/...`` survives
+    string prefix checks); every security check must run on this form.
+    Absolute or escaping paths keep a leading ``/``/``../`` so callers can
+    refuse them instead of silently re-rooting them.
+    """
+    text = str(name or "")
+    absolute = text.startswith("/")
+    for _ in range(8):
+        if text.startswith("./"):
+            text = text[2:]
+        elif text.startswith("/") and not absolute:
+            text = text[1:]
+        else:
+            break
+    out = posixpath.normpath(text)
+    if absolute:
+        out = "/" + out.lstrip("/")
+    return out
+
+
+# Paths no package may overwrite, whatever rights it was granted (keys,
+# generation state, repo config, OMNIPM pin). Mirrors upgrade.py's list;
+# omnipm (the omni package itself) is exempt only for usr/bin/omni below.
+PROTECTED_PREFIXES = ("etc/omni/keys/",)
+PROTECTED_FILES = frozenset({
+    "etc/omni/generation.json",
+    "etc/omni/repos.conf",
+    "etc/omni/omnipm-commit",
+})
+# Packages allowed to ship the omni binary itself.
+_OMNI_OWNERS = frozenset({"omni", "omnipm"})
+
+
+def _is_protected_path(rel: str, pkgname: str) -> bool:
+    """True when canonical *rel* is off-limits to package *pkgname*."""
+    canon = _canon_rel(rel)
+    if canon.startswith(("/", "../")) or canon in ("..", "."):
+        return True
+    if canon.startswith(PROTECTED_PREFIXES):
+        return True
+    if canon in PROTECTED_FILES:
+        return True
+    if canon == "usr/bin/omni" and str(pkgname) not in _OMNI_OWNERS:
+        return True
+    return False
+
+
+def _dest_rel_inside_root(root: Path, rel: str) -> str:
+    """Resolve parent symlinks of ``root/rel``; return the root-relative
+    canonical path actually written, refusing escapes outside *root*.
+
+    A package may legitimately ship ``usr/lib64 -> lib`` etc., so parents
+    that resolve inside the root are fine — but a symlinked parent planted
+    by an earlier package (``usr/esc -> /etc/omni/keys``) must make the
+    *canonical* destination subject to protected-path checks. Raises
+    ValueError when the resolved parent is outside the root.
+    """
+    canon = _canon_rel(rel)
+    if canon.startswith(("/", "../")) or canon in ("..", "."):
+        raise ValueError(f"omni: refusing unsafe path: {rel!r}")
+    root_resolved = Path(root).resolve()
+    dest = root_resolved / canon
+    parent_resolved = dest.parent.resolve()
+    if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
+        raise ValueError(f"omni: refusing path that escapes root: /{canon}")
+    try:
+        return str(parent_resolved.relative_to(root_resolved) / dest.name)
+    except ValueError:
+        if parent_resolved == root_resolved:
+            return dest.name
+        raise ValueError(f"omni: refusing path that escapes root: /{canon}")
+
+
+
 _BIN_REL_PREFIXES = (
     "bin/",
     "sbin/",
@@ -915,6 +992,8 @@ def _parse_index_meta(text: str) -> Dict[str, Dict[str, object]]:
         arch = str(obj.get("arch") or "").strip()
         if arch:
             entry["arch"] = arch
+        if obj.get("base") is True:
+            entry["base"] = True
         meta[fname] = entry
     return meta
 
@@ -1792,6 +1871,8 @@ def _iter_repo_packages(root: Path, fetch_remote: bool = True,
                     }
                     if entry.get("arch"):
                         info["arch"] = entry["arch"]
+                    if entry.get("base") is True:
+                        info["signed_base"] = True
                 if info.get("pkgname"):
                     info["file"] = str(pkg)
                     info["repo"] = str(d)
@@ -2776,13 +2857,26 @@ def _check_pkg_arch(info: Dict[str, object], root: Path) -> None:
     )
 
 
+def _plan_entry_base_rights(info: Dict[str, object], allow_base: bool) -> bool:
+    """Per-package base rights: explicit grant, or the signed-repo ``base``
+    mark (``signed_base``) propagated from the verified index/manifest."""
+    if allow_base:
+        return True
+    return info.get("signed_base") is True
+
+
 def _refuse_base_packages(plan: List[Dict[str, object]],
                           allow_base: bool = False) -> None:
-    """Refuse packages that are (or claim to provide) an OmniOS base package."""
+    """Refuse packages that are (or claim to provide) an OmniOS base package.
+
+    Base rights are per-package: a package may install a BASE_PACKAGES name
+    only via the explicit allow_base grant or when the verified repo marks
+    it ``signed_base`` — the old blanket grant let any signed package do so.
+    """
     for info in plan:
         name = _dep_base(info.get("pkgname"))
         if name in BASE_PACKAGES:
-            if allow_base:
+            if _plan_entry_base_rights(info, allow_base):
                 continue
             raise ValueError(
                 f"omni: refusing to install {name}: it is part of the OmniOS "
@@ -2949,7 +3043,11 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
         name = str(info["pkgname"])
         version = str(info.get("pkgver", ""))
         # A base-system package replaces files that the base seed did not track.
-        replacing_base = bool(allow_base and _dep_base(name) in BASE_PACKAGES)
+        # Rights are per-package (Block 2): the blanket flags remain as the
+        # *caller's* grant, but a base name also needs its own signed mark
+        # unless the caller explicitly granted allow_base.
+        _base_rights = _plan_entry_base_rights(info, allow_base)
+        replacing_base = bool(_base_rights and _dep_base(name) in BASE_PACKAGES)
         may_replace = bool(force or allow_replace or replacing_base)
         upgrading = name in db
         old_entry = db.get(name)
@@ -3032,11 +3130,21 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                 for m in members:
                     if m.isdir():
                         continue
-                    rel = posixpath.normpath(_norm(m.name))
-                    if rel.startswith("etc/omni/keys/"):
+                    rel = _canon_rel(m.name)
+                    if _is_protected_path(rel, name):
                         raise ValueError(
                             f"omni: refusing to install {name}: it would "
-                            f"overwrite trusted signing key path /{rel}"
+                            f"overwrite protected path /{rel} "
+                            f"(signing keys / omni state are managed only by omni)"
+                        )
+                    # Symlinked-parent canonical check: resolve parents
+                    # planted by earlier packages and re-run the protected
+                    # check on the path that will actually be written.
+                    real_rel = _dest_rel_inside_root(root, rel)
+                    if _is_protected_path(real_rel, name):
+                        raise ValueError(
+                            f"omni: refusing to install {name}: path /{rel} "
+                            f"resolves through a symlink to protected path /{real_rel}"
                         )
                     conflicting_owners = [
                         o for o in file_owners.get(rel, []) if o != name
@@ -3133,6 +3241,15 @@ def _execute_plan(plan: List[Dict[str, object]], root: Path, force: bool = False
                         continue
                     dest = root / rel
                     ensure_parent(dest)
+                    # Re-run protected checks on the resolved destination:
+                    # an earlier member of this (or a prior) package may
+                    # have planted a symlinked parent.
+                    real_rel = _dest_rel_inside_root(root, rel)
+                    if _is_protected_path(real_rel, name):
+                        raise ValueError(
+                            f"omni: refusing to write {name}: /{rel} resolves "
+                            f"through a symlink to protected path /{real_rel}"
+                        )
                     parent_resolved = dest.parent.resolve()
                     root_resolved = root.resolve()
                     if parent_resolved != root_resolved and root_resolved not in parent_resolved.parents:
@@ -3575,6 +3692,21 @@ def _remove_packages_unlocked(names: List[str], root: Path = Path("/"), dry_run:
             print(
                 f"omni: refusing to remove {name}: it is part of the OmniOS "
                 "base system and is not managed by omni"
+            )
+            rc = 1
+            continue
+        entry0 = db.get(name)
+        if isinstance(entry0, dict) and entry0.get("base"):
+            print(
+                f"omni: refusing to remove {name}: it is a base-system seed "
+                "package and is not managed by omni"
+            )
+            rc = 1
+            continue
+        if _dep_base(name) in ("omni", "omnipm"):
+            print(
+                f"omni: refusing to remove {name}: omnipm is the package "
+                "manager itself; install/remove it via `omni self-update`"
             )
             rc = 1
             continue

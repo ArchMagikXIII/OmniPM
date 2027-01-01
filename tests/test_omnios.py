@@ -950,14 +950,13 @@ class TestOmniOSInstallFixes(unittest.TestCase):
         ):
             rc = cli_module.cmd_update(_types.SimpleNamespace(yes=True, plan=False))
         self.assertEqual(rc, 0, buf.getvalue())
+        # Block 2: no blanket allow_replace/allow_base in the daily path.
         install_cmd.assert_called_once_with(
             ["app"],
             root="/",
             dry_run=False,
             force=False,
             expected_versions={"app": "2.0"},
-            allow_replace=True,
-            allow_base=True,
         )
         self.assertIn("[OmniOS packages]", buf.getvalue())
 
@@ -2255,3 +2254,107 @@ class TestBlock1CacheTamper(unittest.TestCase):
         self.assertIsNone(omnios._existing_remote_cache(self.root, url))
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertIsNone(omnios._fetch_repo(self.root, url, refresh=False))
+
+
+class TestBlock2ProtectedPaths(unittest.TestCase):
+    """Block 2: blanket-rights drop + canonical protected paths."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.tmp = Path(self._td.name)
+        self.root = self.tmp / "root"
+        self.repo = self.tmp / "repo"
+        (self.root / "etc/omni").mkdir(parents=True)
+        self.repo.mkdir()
+        (self.root / "etc/omni/repos.conf").write_text(f"{self.repo}\n")
+
+    def _expect_refused(self, name, files):
+        _make_pkg(self.repo, name, "1.0", files=files)
+        with self.assertRaises(ValueError):
+            omnios.install_packages([name], root=self.root)
+        self.assertEqual(omnios.load_db(self.root), {})
+
+    def test_canon_collapses_dotdot_and_dots(self):
+        self.assertEqual(omnios._canon_rel("./usr/./bin/x"), "usr/bin/x")
+        self.assertEqual(omnios._canon_rel("usr//bin/x"), "usr/bin/x")
+        self.assertEqual(omnios._canon_rel("usr/lib/../bin/x"), "usr/bin/x")
+        self.assertTrue(omnios._canon_rel("/etc/passwd").startswith("/"))
+        self.assertTrue(omnios._is_protected_path("././etc/omni/generation.json", "evil"))
+        self.assertTrue(omnios._is_protected_path("etc/omni/../omni/repos.conf", "evil"))
+        self.assertTrue(omnios._is_protected_path("etc/omni/keys/release.pub", "evil"))
+        self.assertTrue(omnios._is_protected_path("usr/./bin/omni", "evilpkg"))
+        self.assertFalse(omnios._is_protected_path("usr/bin/omni", "omnipm"))
+        self.assertFalse(omnios._is_protected_path("usr/bin/other", "evilpkg"))
+
+    def test_protected_variants_refused(self):
+        for i, path in enumerate([
+            "etc/omni/keys/evil.pub",
+            "etc/omni/generation.json",
+            "etc/omni/repos.conf",
+            "etc/omni/omnipm-commit",
+            "usr/bin/omni",
+        ]):
+            with self.subTest(path=path):
+                self._expect_refused(f"evil{i}", {path: b"x"})
+
+    def test_dotdot_protected_variants_refused(self):
+        # tarfile names reaching _canon_rel via ./ prefixes and .. collapse.
+        self._expect_refused("dotdot", {"etc/omni/../omni/generation.json": b"x"})
+        self._expect_refused("dot1", {"./etc/omni/keys/k.pub": b"x"})
+
+    def test_omnipm_may_ship_usr_bin_omni(self):
+        _make_pkg(self.repo, "omnipm", "9.9", files={"usr/bin/omni": b"#!/bin/sh\n"})
+        self.assertEqual(omnios.install_packages(["omnipm"], root=self.root), 0)
+        self.assertTrue((self.root / "usr/bin/omni").is_file())
+
+    def test_symlinked_parent_to_protected_refused(self):
+        # Package A plants usr/esc -> /etc/omni/keys (inside root, resolves
+        # to etc/omni/keys). Package B writes through it.
+        pkgA = self.repo / "planter-1.0.omni"
+        with tarfile.open(pkgA, "w:gz") as tf:
+            data = b"pkgname=planter\npkgver=1.0\narch=x86_64\n"
+            ti = tarfile.TarInfo(".PKGINFO"); ti.size = len(data); ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(data))
+            sym = tarfile.TarInfo("usr/esc"); sym.type = tarfile.SYMTYPE
+            sym.linkname = "../etc/omni/keys"
+            tf.addfile(sym)
+        self.assertEqual(omnios.install_packages(["planter"], root=self.root), 0)
+        _make_pkg(self.repo, "writer", "1.0", files={"usr/esc/evil.key": b"x"})
+        with self.assertRaises(ValueError):
+            omnios.install_packages(["writer"], root=self.root)
+        self.assertFalse((self.root / "etc/omni/keys/evil.key").exists())
+        db = omnios.load_db(self.root)
+        self.assertIn("planter", db)
+        self.assertNotIn("writer", db)
+
+    def test_remove_refuses_omnipm_and_base_seed(self):
+        _make_pkg(self.repo, "omnipm", "9.9", files={"usr/bin/omni": b"x"})
+        self.assertEqual(omnios.install_packages(["omnipm"], root=self.root), 0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(omnios.remove_packages(["omnipm"], root=self.root), 1)
+        self.assertIn("refusing to remove omnipm", out.getvalue())
+        (self.root / "var/lib/omni").mkdir(parents=True, exist_ok=True)
+        db = omnios.load_db(self.root)
+        db["baseseed"] = {"version": "base", "files": [], "base": True}
+        (self.root / "var/lib/omni/installed.json").write_text(json.dumps(db))
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            self.assertEqual(omnios.remove_packages(["baseseed"], root=self.root), 1)
+        self.assertIn("base-system seed", out2.getvalue())
+
+    def test_per_package_base_rights_require_signed_mark(self):
+        # No grant, no signed mark -> refused even for a BASE name.
+        _make_pkg(self.repo, "glibc", "2.44", files={"usr/lib64/libc.so.6": b"x"})
+        with self.assertRaises(ValueError):
+            omnios.install_packages(["glibc"], root=self.root)
+        # Explicit allow_base still works (CLI --allow-base / generation).
+        self.assertEqual(omnios.install_packages(["glibc"], root=self.root, allow_base=True), 0)
+
+    def test_signed_base_mark_grants_per_package(self):
+        plan = [{"pkgname": "glibc", "pkgver": "2.44", "signed_base": True}]
+        omnios._refuse_base_packages(plan, allow_base=False)  # must not raise
+        plan2 = [{"pkgname": "glibc", "pkgver": "2.44"}]
+        with self.assertRaises(ValueError):
+            omnios._refuse_base_packages(plan2, allow_base=False)
