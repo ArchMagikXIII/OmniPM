@@ -407,14 +407,14 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
                 print(f"[omni] Failed to extract {_src}: {_err.decode('utf-8','ignore').strip()[-300:]}")
                 return 1
 
-    phase = "set -e\nsource ./PKGBUILD\ncd \"$srcdir\"\ndeclare -F prepare >/dev/null && prepare\ndeclare -F build >/dev/null && build\n"
+    phase = "set -e\nsource ./PKGBUILD\ncd \"$srcdir\"\nif declare -F prepare >/dev/null; then prepare; fi\nif declare -F build >/dev/null; then build; fi\n"
     phase_path = os.path.join(build_dir, ".omni-aur-build.sh")
     with open(phase_path, "w", encoding="utf-8") as f:
         f.write(phase)
     # makepkg semantics: run optional verify() after staging sources.
     _verify_phase = os.path.join(build_dir, ".omni-aur-verify.sh")
     with open(_verify_phase, "w", encoding="utf-8") as _vf:
-        _vf.write("set -e\nsource ./PKGBUILD\ncd \"$srcdir\"\ndeclare -F verify >/dev/null && verify\n")
+        _vf.write("set -e\nsource ./PKGBUILD\ncd \"$srcdir\"\nif declare -F verify >/dev/null; then verify; fi\n")
     _vr = subprocess.run(["bash", _verify_phase], cwd=build_dir, env=env, timeout=600)
     if _vr.returncode != 0:
         print(f"AUR verify() failed for {base} (exit {_vr.returncode}); refusing to build.")
@@ -438,7 +438,7 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
             f"pkgname={name}\n"
             f"pkgdir={pkgdir}\n"
             f"srcdir={srcdir}\n"
-            f"declare -F {fn} >/dev/null && {fn} || package\n"
+            f"if declare -F {fn} >/dev/null; then {fn}; else package; fi\n"
         )
         pkg_path = os.path.join(build_dir, f".omni-aur-package-{name}.sh")
         with open(pkg_path, "w", encoding="utf-8") as f:
