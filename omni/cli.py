@@ -333,6 +333,8 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
         "p arch arch\n"
         "p depends depends\n"
         "p makedepends makedepends\n"
+        "p source source\n"
+        "p sha256sums sha256sums\n"
         "printf 'pkgver=%s\\n' \"$pkgver\"\n"
         "printf 'pkgrel=%s\\n' \"${pkgrel:-1}\"\n"
         "printf 'pkgdesc=%s\\n' \"${pkgdesc:-}\"\n"
@@ -372,10 +374,51 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
     os.makedirs(pkgdir_root, exist_ok=True)
     env = dict(os.environ)
     env.update({"srcdir": srcdir, "pkgdir": pkgdir_root, "startdir": build_dir, "CARCH": arch})
-    phase = "set -e\nsource ./PKGBUILD\ncd \"$srcdir\"\ndeclare -F prepare >/dev/null && prepare\nbuild\n"
+    # --- stage sources (makepkg: download remote, extract into $srcdir) ---
+    from .convert import _http_download_to_file as _dl_to_file, _safe_extract_archive as _safe_extract
+    _sums = (meta.get("sha256sums") or "").split()
+    for _i, _src in enumerate((meta.get("source") or "").split()):
+        _expected = _sums[_i] if _i < len(_sums) else ""
+        if "://" in _src or _src.startswith("git+"):
+            _fname = _src.rsplit("/", 1)[-1].split("#")[0] or f"source{_i}"
+            _dest = os.path.join(srcdir, _fname)
+            try:
+                _dl_to_file(_src, _dest, 2 * 1024 * 1024 * 1024, timeout=600)
+            except Exception as _e:
+                print(f"[omni] Failed to download source {_src}: {_e}")
+                return 1
+            if _expected and _expected != "SKIP":
+                import hashlib as _hl
+                _h = _hl.sha256(open(_dest, "rb").read()).hexdigest()
+                if _h.lower() != _expected.lower():
+                    print(f"[omni] SHA256 mismatch for {_fname}: expected {_expected}, got {_h}. Refusing.")
+                    return 1
+            _src_path = _dest
+        else:
+            _src_path = os.path.join(build_dir, _src)
+            if not os.path.isfile(_src_path):
+                print(f"[omni] Source file not in AUR clone: {_src}. Refusing to build.")
+                return 1
+            import shutil as _sh
+            _sh.copy2(_src_path, os.path.join(srcdir, os.path.basename(_src)))
+        if _src_path.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".zip", ".tar.zst", ".txz")):
+            _code, _o, _err = _safe_extract(os.path.abspath(_src_path), srcdir, label=f"AUR source {os.path.basename(_src_path)}")
+            if _code != 0:
+                print(f"[omni] Failed to extract {_src}: {_err.decode('utf-8','ignore').strip()[-300:]}")
+                return 1
+
+    phase = "set -e\nsource ./PKGBUILD\ncd \"$srcdir\"\ndeclare -F prepare >/dev/null && prepare\ndeclare -F build >/dev/null && build\n"
     phase_path = os.path.join(build_dir, ".omni-aur-build.sh")
     with open(phase_path, "w", encoding="utf-8") as f:
         f.write(phase)
+    # makepkg semantics: run optional verify() after staging sources.
+    _verify_phase = os.path.join(build_dir, ".omni-aur-verify.sh")
+    with open(_verify_phase, "w", encoding="utf-8") as _vf:
+        _vf.write("set -e\nsource ./PKGBUILD\ncd \"$srcdir\"\ndeclare -F verify >/dev/null && verify\n")
+    _vr = subprocess.run(["bash", _verify_phase], cwd=build_dir, env=env, timeout=600)
+    if _vr.returncode != 0:
+        print(f"AUR verify() failed for {base} (exit {_vr.returncode}); refusing to build.")
+        return _vr.returncode or 1
     built = subprocess.run(["bash", phase_path], cwd=build_dir, env=env, timeout=3600)
     if built.returncode != 0:
         print(f"AUR build phase failed for {base} (exit {built.returncode}).")
