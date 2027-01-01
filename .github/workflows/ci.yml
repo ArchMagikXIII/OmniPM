@@ -70,7 +70,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install tools
-        run: pacman -Syu --noconfirm git python libarchive zstd dpkg rpm
+        run: pacman -Syu --noconfirm git python libarchive zstd dpkg rpm debian-archive-keyring
       - uses: actions/checkout@v4
       - name: Convert real packages in every direction
         run: python3 scripts/real_conversions.py
