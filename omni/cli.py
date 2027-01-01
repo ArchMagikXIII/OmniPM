@@ -377,7 +377,7 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
     _want = [w for w in _want if w and w not in ("glibc", "gcc-libs", "libstdc++")]
     if _want and not getattr(args, "dry_run", False):
         try:
-            from .omnios import load_db as _ldb, _repo_package_index as _rpi
+            from .omnios import load_db as _ldb, _repo_package_index as _rpi, _dep_base
         except Exception:
             _ldb = None
         _todo = []
