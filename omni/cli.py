@@ -2555,7 +2555,7 @@ def _npm_update_cmd() -> List[str]:
 # skipped via --skip-<id> on `omni update` or OMNI_UPDATE_SKIP_<ID>=1.
 # The system update step itself is never skippable (it is the point).
 _UPDATE_STEP_IDS = ("aur", "fwupd", "ollama", "npm", "snap", "pipx",
-                    "flatpak", "self", "converted")
+                    "flatpak", "self", "converted", "repo-publish")
 
 
 def _update_skip_set(explicit=()) -> set:
@@ -3462,6 +3462,28 @@ def _snapshot_before_update() -> Optional[str]:
     return str(snap) if snap else None
 
 
+def _publish_harvested_before_snapshot(args) -> bool:
+    """Publish harvested converted packages before the Btrfs snapshot.
+
+    Opt-in maintainer step (OMNI_REPO_PUBLISH=1, --skip-repo-publish /
+    OMNI_UPDATE_SKIP_REPO_PUBLISH=1 to skip). Runs BEFORE
+    _snapshot_before_update so the snapshot captures the post-publish
+    system state. Never aborts the update; returns True when the
+    publish step itself succeeded or was skipped/disabled."""
+    try:
+        from .repo_publish import publish_enabled, publish_pending
+        if not publish_enabled():
+            return True
+        if getattr(args, "skip_repo_publish", False) or "repo_publish" in _update_skip_set(()):
+            print("[omni] Repo publish skipped (--skip-repo-publish)")
+            return True
+        rec = publish_pending(plan_only=bool(getattr(args, "plan", False)))
+        return rec.get("status") in ("published", "none", "plan", "disabled", "unavailable")
+    except Exception as e:
+        print(f"[omni] Warning: repo publish check failed (continuing update): {e}", file=sys.stderr)
+        return False
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     """Whole-system update, topgrade-style: self, system, config, Flatpak,
     Snap, pipx, npm globals, tldr, Ollama models, converted packages, and
@@ -3471,7 +3493,7 @@ def cmd_update(args: argparse.Namespace) -> int:
     plan_unavailable = bool(plan_lines) and plan_lines[0].startswith("[omni] plan unavailable")
     blocked_decisions = [d for d in (_plan_decisions or []) if getattr(d, "action", "") == "blocked"]
     blocked_names = tuple(str(getattr(d, "name", "")) for d in blocked_decisions if getattr(d, "name", None))
-    skip_flags = tuple(sid for sid in _UPDATE_STEP_IDS if getattr(args, "skip_" + sid, False))
+    skip_flags = tuple(sid for sid in _UPDATE_STEP_IDS if getattr(args, "skip_" + sid.replace("-", "_"), False))
     skip_set = _update_skip_set(skip_flags)
 
     if getattr(args, "plan", False):
@@ -3496,6 +3518,13 @@ def cmd_update(args: argparse.Namespace) -> int:
         if _has_converted_installs() and "converted" not in skip_set:
             print("  Converted packages: rebuild/reinstall converted installs")
             any_step = True
+        try:
+            from .repo_publish import publish_enabled as _rp_enabled, publish_pending as _rp_plan
+            if _rp_enabled() and "repo_publish" not in skip_set:
+                print("  Repo publish: publish harvested converted packages (before snapshot)")
+                any_step = True
+        except Exception:
+            pass
         if not any_step:
             print("  (no steps)")
         if blocked_names:
@@ -3570,6 +3599,9 @@ def cmd_update(args: argparse.Namespace) -> int:
         if not ok:
             print("Aborted.")
             return 0
+
+    # Publish harvested conversions BEFORE the snapshot (maintainer repos).
+    _publish_harvested_before_snapshot(args)
 
     snap_path = _snapshot_before_update()
     if snap_path:
@@ -3769,6 +3801,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         if not _confirm("Apply this rolling upgrade now? [y/N] "):
             print("Aborted.")
             return 0
+    _publish_harvested_before_snapshot(args)
     snap_path = _snapshot_before_update()
     if snap_path:
         print(f"\n[Snapshot] Btrfs snapshot saved: {snap_path}")

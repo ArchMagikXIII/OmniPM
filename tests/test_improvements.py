@@ -1619,3 +1619,40 @@ class RepoHarvestTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"OMNI_REPO_HARVEST_DIR": str(harvest), "OMNI_REPO_HARVEST": "1"}):
                 empty = self._make_omni(pathlib.Path(td) / "b", name="emptypkg", payload=False)
                 self.assertEqual(stage_converted_package(empty)["status"], "refused")
+class RepoPublishTests(unittest.TestCase):
+    def _make_omni(self, root, name="hellonew", version="1.2-3"):
+        from omni import omnios as _om
+        staging = pathlib.Path(root) / "stage"
+        (staging / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+        (staging / "usr" / "bin" / "hello").write_text("#!/bin/sh\necho hi\n")
+        return _om.build_omnios_package(staging, pathlib.Path(root) / "out", name=name, version=version, arch="x86_64", description="test", depends=["glibc"])
+
+    def test_pending_only_when_name_absent_from_catalog(self):
+        from omni.repo_publish import pending_packages
+        with tempfile.TemporaryDirectory() as td:
+            harvest = pathlib.Path(td) / "harvest"; harvest.mkdir()
+            with mock.patch.dict(os.environ, {"OMNI_REPO_HARVEST_DIR": str(harvest), "OMNI_REPO_HARVEST": "1"}):
+                pkg = self._make_omni(pathlib.Path(td) / "src")
+                import shutil as _sh; _sh.copy(pkg, harvest / pathlib.Path(pkg).name)
+                manifest = {"packages": [{"name": "otherpkg", "version": "1", "file": "other-1.omni", "sha256": "x"}]}
+                pending = pending_packages(manifest)
+                self.assertEqual([p["pkgname"] for p in pending], ["hellonew"])
+                manifest2 = {"packages": [{"name": "hellonew", "version": "1.2-3", "file": pathlib.Path(pkg).name, "sha256": "x"}]}
+                self.assertEqual(pending_packages(manifest2), [])
+
+    def test_publish_disabled_by_default(self):
+        from omni.repo_publish import publish_pending
+        with mock.patch.dict(os.environ, {"OMNI_REPO_PUBLISH": "0"}):
+            rec = publish_pending(plan_only=True)
+            self.assertEqual(rec["status"], "disabled")
+
+    def test_publish_plan_when_enabled(self):
+        from omni.repo_publish import publish_pending
+        with tempfile.TemporaryDirectory() as td:
+            harvest = pathlib.Path(td) / "harvest"; harvest.mkdir()
+            pkg = self._make_omni(pathlib.Path(td) / "src")
+            import shutil as _sh; _sh.copy(pkg, harvest / pathlib.Path(pkg).name)
+            env = {"OMNI_REPO_HARVEST_DIR": str(harvest), "OMNI_REPO_HARVEST": "1", "OMNI_REPO_PUBLISH": "1", "OMNIOS_ROOT": "/nonexistent-omnios-root"}
+            with mock.patch.dict(os.environ, env):
+                rec = publish_pending(plan_only=True)
+                self.assertIn(rec["status"], ("plan", "unavailable"))
