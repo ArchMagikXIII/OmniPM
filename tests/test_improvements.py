@@ -1577,3 +1577,45 @@ class TestBlock7CliHonesty(unittest.TestCase):
                 self.assertTrue(cli_module._scan_gate("x", "echo hi", yes=True))
             finally:
                 scan_mod.scan_text = orig
+class RepoHarvestTests(unittest.TestCase):
+    def _make_omni(self, root, name="hello", version="1.2-3", payload=True, body="hello"):
+        from omni import omnios as _om
+        staging = pathlib.Path(root) / "stage"
+        (staging / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+        if payload:
+            (staging / "usr" / "bin" / "hello").write_text("#!/bin/sh\necho " + body + "\n")
+        out = pathlib.Path(root) / "out"
+        return _om.build_omnios_package(staging, out, name=name, version=version, arch="x86_64", description="test", depends=["glibc"])
+
+    def test_stage_then_duplicate(self):
+        from omni.repo_harvest import stage_converted_package
+        with tempfile.TemporaryDirectory() as td:
+            harvest = pathlib.Path(td) / "harvest"
+            env = {"OMNI_REPO_HARVEST_DIR": str(harvest), "OMNI_REPO_HARVEST": "1"}
+            with mock.patch.dict(os.environ, env):
+                pkg = self._make_omni(pathlib.Path(td) / "src")
+                self.assertEqual(stage_converted_package(pkg)["status"], "staged")
+                self.assertEqual(stage_converted_package(pkg)["status"], "duplicate")
+                self.assertEqual(len(list(harvest.glob("*.omni"))), 1)
+
+    def test_existing_version_not_staged_alongside(self):
+        from omni.repo_harvest import stage_converted_package
+        with tempfile.TemporaryDirectory() as td:
+            harvest = pathlib.Path(td) / "harvest"
+            with mock.patch.dict(os.environ, {"OMNI_REPO_HARVEST_DIR": str(harvest), "OMNI_REPO_HARVEST": "1"}):
+                p1 = self._make_omni(pathlib.Path(td) / "a", version="1.0-1")
+                self.assertEqual(stage_converted_package(p1)["status"], "staged")
+                p2 = self._make_omni(pathlib.Path(td) / "b", version="2.0-1")
+                self.assertEqual(stage_converted_package(p2)["status"], "existing-version")
+                self.assertEqual(len(list(harvest.glob("*.omni"))), 1)
+
+    def test_disabled_and_empty_payload_refused(self):
+        from omni.repo_harvest import stage_converted_package
+        with tempfile.TemporaryDirectory() as td:
+            harvest = pathlib.Path(td) / "harvest"
+            with mock.patch.dict(os.environ, {"OMNI_REPO_HARVEST_DIR": str(harvest), "OMNI_REPO_HARVEST": "0"}):
+                pkg = self._make_omni(pathlib.Path(td) / "a")
+                self.assertEqual(stage_converted_package(pkg)["status"], "disabled")
+            with mock.patch.dict(os.environ, {"OMNI_REPO_HARVEST_DIR": str(harvest), "OMNI_REPO_HARVEST": "1"}):
+                empty = self._make_omni(pathlib.Path(td) / "b", name="emptypkg", payload=False)
+                self.assertEqual(stage_converted_package(empty)["status"], "refused")

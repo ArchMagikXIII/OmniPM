@@ -692,6 +692,11 @@ def _aur_native_build(args, build_dir: str, base: str, pkgbuild: str) -> int:
             print(f"Could not pack {name}: {e}")
             return 1
         packed.append(str(out_pkg))
+        try:
+            from .repo_harvest import stage_converted_package as _stage_harvest
+            _stage_harvest(out_pkg, reason="aur-native")
+        except Exception:
+            pass
         print(f"[omni] Packed {name} {version} -> {out_pkg}")
     rc = _omnios_install_local_files_command(packed, root="/", force=bool(getattr(args, "force", False)), allow_missing_deps=False, allow_base=False)
     return rc

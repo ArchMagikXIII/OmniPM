@@ -7695,6 +7695,16 @@ def _arch_install_to_omnios_script(bodies: Dict[str, str]) -> Optional[str]:
     return "#!/bin/sh\n" + prefix + "\n\n".join(blocks) + "\n"
 
 
+def _harvest_converted_omnios(pkg_path) -> None:
+    try:
+        from .repo_harvest import stage_converted_package
+        rec = stage_converted_package(pkg_path, reason="convert_to_omnios")
+        if rec.get("status") == "staged":
+            print(f"[omni] Staged converted package for the OmniOS repo: {rec.get('dest')}")
+    except Exception:
+        pass
+
+
 def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResult:
     """Convert a foreign package to an OmniOS-installable `.omni` archive.
 
@@ -7863,6 +7873,7 @@ def convert_to_omnios(source: str, out_dir: Optional[str] = None) -> ConvertResu
                 source_kind=kind,
                 error=f"Failed to build OmniOS package: {e}",
             )
+    _harvest_converted_omnios(target_pkg)
     notes.append(f"Built OmniOS package {os.path.basename(target_pkg)} (.omni with .PKGINFO).")
     return ConvertResult(
         ok=True,
